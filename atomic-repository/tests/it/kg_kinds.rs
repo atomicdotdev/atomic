@@ -790,7 +790,8 @@ fields:
     let intent = edges_between(&repo, &id, &intent_iri(&repo));
     assert_eq!(intent.len(), 1, "{intent:?}");
     let metadata = intent[0].metadata.as_ref().unwrap();
-    // `mentioned` declares no `edge`, so its own name is the label.
+    // `mentioned` declares no edge: the field name is its relation label, so
+    // the ref still projects as an edge the RDF adapter can see.
     assert_eq!(
         metadata["fields"],
         serde_json::json!(["implementsIntent", "mentioned", "tracks"])
