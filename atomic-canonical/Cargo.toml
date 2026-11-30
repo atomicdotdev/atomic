@@ -13,8 +13,7 @@ default = []
 dsse-export = ["dep:dsse"]
 
 [dependencies]
-atomic-audit = { workspace = true }
-dsse = { version = "=0.1.6", default-features = false, optional = true }
+dsse = { version = "=0.1.7", default-features = false, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 jcs-admit = { workspace = true }
@@ -25,6 +24,7 @@ thiserror = { workspace = true }
 data-encoding = { workspace = true }
 serde_json_canonicalizer = "0.3"
 atomic-identity = { workspace = true }
+atomic-audit = { workspace = true }
 
 [dev-dependencies]
 # The ingest-boundary test drives the real identity store, because the bytes

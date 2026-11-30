@@ -183,7 +183,7 @@ mod tests {
         let identity = Identity::new("author", &author);
         let native = attest_prov(&input(), &identity, &author);
         let exporter = KeyPair::generate();
-        let envelope = sign_provenance_export(&[native.clone()], &exporter).unwrap();
+        let envelope = sign_provenance_export(std::slice::from_ref(&native), &exporter).unwrap();
         let verified =
             verify_provenance_export(&envelope.to_json().unwrap(), &exporter.public).unwrap();
         let payload: Value = serde_json::from_slice(&verified.payload).unwrap();
