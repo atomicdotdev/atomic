@@ -129,6 +129,7 @@ pub use remote_cache::{
 pub(crate) mod prototype_context;
 mod revise;
 mod sandbox;
+mod schema_upgrade;
 mod semantic_closure;
 mod semantic_materialize;
 mod semantic_review;

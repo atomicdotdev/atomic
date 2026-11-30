@@ -11,7 +11,7 @@ use crate::commands::{
 use crate::error::{CliError, CliResult};
 use crate::output::{print_hint, print_info, print_success, print_warning};
 
-/// Diagnose and repair repository indexes.
+/// Diagnose and maintain repository storage and indexes.
 #[derive(Debug, Args)]
 pub struct Doctor {
     #[command(subcommand)]
@@ -21,6 +21,14 @@ pub struct Doctor {
 /// Doctor subcommands.
 #[derive(Debug, Subcommand)]
 pub enum DoctorCommands {
+    /// Initialize missing compatible additive storage without replaying history.
+    ///
+    /// Offline local maintenance; close other database users before applying.
+    /// Includes PENDING_UNTRACKS. Does not recover lost intent, enable semantic
+    /// formats, rebuild indexes, or perform legacy layout/data migrations.
+    #[command(name = "upgrade-schema")]
+    UpgradeSchema(UpgradeSchema),
+
     /// Rebuild the redb dependency index used by fast view filters.
     ///
     /// This scans stored `.change` files once and backfills `CHANGE_DEPS` so
@@ -106,6 +114,62 @@ pub enum DoctorCommands {
 /// Read-only working-copy consistency check.
 #[derive(Debug, Args, Default)]
 pub struct Check {}
+
+/// Explicit additive database schema maintenance.
+#[derive(Debug, Args, Default)]
+pub struct UpgradeSchema {
+    /// Inspect only; do not initialize tables or write metadata/lock files.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+impl Command for UpgradeSchema {
+    fn run(&self) -> CliResult<()> {
+        let path = std::env::current_dir()?;
+        let report = atomic_repository::Repository::upgrade_repository_schema(&path, self.dry_run)?;
+        print_info(&format!(
+            "Repository schema {}; this build supports through {} ({}).",
+            report.schema_version, report.supported_schema_version, report.build_version
+        ));
+        print_info(&format!(
+            "Created with: {}; migrated with: {}.",
+            report.created_with.as_deref().unwrap_or("unknown"),
+            report.migrated_with.as_deref().unwrap_or("unknown")
+        ));
+        for warning in &report.warnings {
+            print_warning(warning);
+        }
+        if !report.tables_to_add.is_empty() {
+            print_info(&format!(
+                "Tables to add: {}",
+                report.tables_to_add.join(", ")
+            ));
+        }
+        if !report.deferred_tables.is_empty() {
+            print_info(&format!(
+                "Absent domain-owned tables (not initialized; may be lazy or require their owner's migration): {}",
+                report.deferred_tables.join(", ")
+            ));
+        }
+        for blocker in &report.blockers {
+            print_warning(blocker);
+        }
+        if !report.blockers.is_empty() {
+            return Err(CliError::Internal(anyhow::anyhow!(
+                "schema upgrade blocked; no upgrade was applied"
+            )));
+        }
+        if self.dry_run {
+            print_info("Dry run: nothing was written. Run atomic doctor upgrade-schema to apply compatible additions.");
+        } else if report.tables_added.is_empty() {
+            print_success("Compatible additive storage is already current; nothing was written.");
+        } else {
+            print_success(&format!("Added tables: {}", report.tables_added.join(", ")));
+            print_hint("Schema/capability fences and existing rows were preserved. This does not certify graph or index integrity; use atomic doctor check for verification.");
+        }
+        Ok(())
+    }
+}
 
 /// Journaled working-copy registration reconciliation.
 #[derive(Debug, Args)]
@@ -240,6 +304,7 @@ pub struct MaterializeCrdt {
 impl Command for Doctor {
     fn run(&self) -> CliResult<()> {
         match &self.command {
+            DoctorCommands::UpgradeSchema(cmd) => cmd.run(),
             DoctorCommands::RepairDependencyIndex(cmd) => cmd.run(),
             DoctorCommands::RepairNativeIndexes(cmd) => cmd.run(),
             DoctorCommands::RepairPathClaims(cmd) => cmd.run(),
@@ -576,6 +641,28 @@ impl Command for MaterializeCrdt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_schema_parses_dry_run_without_changing_check() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            doctor: Doctor,
+        }
+        let parsed = Cli::try_parse_from(["doctor", "upgrade-schema", "--dry-run"]).unwrap();
+        assert!(matches!(
+            parsed.doctor.command,
+            DoctorCommands::UpgradeSchema(UpgradeSchema { dry_run: true })
+        ));
+        let parsed = Cli::try_parse_from(["doctor", "upgrade-schema"]).unwrap();
+        assert!(matches!(
+            parsed.doctor.command,
+            DoctorCommands::UpgradeSchema(UpgradeSchema { dry_run: false })
+        ));
+        let parsed = Cli::try_parse_from(["doctor", "check"]).unwrap();
+        assert!(matches!(parsed.doctor.command, DoctorCommands::Check(_)));
+    }
 
     #[test]
     fn repair_dependency_index_defaults_to_non_force() {
