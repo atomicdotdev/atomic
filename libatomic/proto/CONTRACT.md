@@ -1,4 +1,8 @@
-# Atomic RPC contract — revision 2
+# Atomic RPC contract — revision 3
+
+Revision 3 replaces the legacy triage-review RPC with the shared current
+ReviewService AST. See [review migration](REVIEW-MIGRATION.md). Revision 2's
+fencing, effect and caller restrictions below remain in force.
 
 This specifies obligations for the generated adapters, middleware and domain
 handlers. The protobufs expose targets, fences and permitted effects;
@@ -31,8 +35,8 @@ that would incorrectly exclude the serving local atomicd.
 
 ## Middleware and request metadata
 
-- `GetCapabilities.protocol_version` is **2**. Every non-negotiation call must
-  carry `x-atomic-contract-version: 2` in gRPC metadata. Missing or mismatched
+- `GetCapabilities.protocol_version` is **3**. Every non-negotiation call must
+  carry `x-atomic-contract-version: 3` in gRPC metadata. Missing or mismatched
   versions fail before dispatch. The old draft's removed flags must never be
   ignored and then applied as writes. This is a behavioral incompatibility,
   even though removed field numbers are reserved rather than reused.

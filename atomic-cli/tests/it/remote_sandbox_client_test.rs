@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use libatomic::daemon::state::DaemonState;
 use libatomic::daemon::{
-    services, services_agent, services_maintenance, services_query, services_sandbox,
-    services_sync, services_tag, services_triage,
+    services, services_agent, services_maintenance, services_query, services_review,
+    services_sandbox, services_sync, services_tag, services_triage,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -173,6 +173,9 @@ fn serve() -> Server {
                 .add_service(sandbox)
                 .add_service(triage_service_server::TriageServiceServer::new(
                     services_triage::TriageImpl { state: s() },
+                ))
+                .add_service(review_service_server::ReviewServiceServer::new(
+                    services_review::ReviewImpl { state: s() },
                 ))
                 .serve_with_incoming_shutdown(
                     tokio_stream::wrappers::UnixListenerStream::new(listener),

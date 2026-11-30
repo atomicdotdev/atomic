@@ -344,6 +344,9 @@ fn run_single_insert(
         outcome.new_state,
         outcome.has_conflicts,
     );
+    if let Some(review) = &outcome.review_approval {
+        print_review_approval(review);
+    }
 
     // Update working copy if we inserted into its desired view.
     if is_current_view && !outcome.stats.applied_hashes.is_empty() {
@@ -419,6 +422,16 @@ fn run_promote_to_parent(repo: &Repository, workspace_view: &str, args: &Insert)
 
     // Dry run: list the changes and stop before mutating.
     if args.dry_run {
+        let preview = repo
+            .insert_from_view(
+                CrossViewInsertOptions::new(&source, &target)
+                    .with_dependencies(args.deps)
+                    .dry_run(true),
+            )
+            .map_err(CliError::Repository)?;
+        if let Some(review) = &preview.review_approval {
+            print_review_approval(review);
+        }
         println!();
         for (i, hash) in missing.iter().enumerate() {
             if let Ok(change) = repo.load_change(hash) {
@@ -810,6 +823,9 @@ pub(crate) fn print_conflict_summary_entries(entries: &[ConflictSummaryEntry]) {
 
 /// Print the outcome of a cross-view insert operation.
 pub(crate) fn print_cross_view_outcome(outcome: &CrossViewInsertOutcome, dry_run: bool) {
+    if let Some(review) = &outcome.review_approval {
+        print_review_approval(review);
+    }
     println!();
 
     if dry_run {
@@ -852,6 +868,13 @@ pub(crate) fn print_cross_view_outcome(outcome: &CrossViewInsertOutcome, dry_run
         println!();
         output::print_warning("Conflicts detected. Run 'atomic conflicts' to see details.");
     }
+}
+
+pub(crate) fn print_review_approval(review: &atomic_repository::NativeReviewEvidence) {
+    output::print_info(&format!(
+        "Approved content verified: review {} (approval {})",
+        review.review, review.approval
+    ));
 }
 
 // Tests

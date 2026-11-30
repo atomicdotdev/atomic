@@ -109,7 +109,7 @@ pub struct RiskAssessment {
     pub limitations: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RiskSummary {
     pub assessment: RiskAssessment,
     /// reviewer, findings, rule_model, or no_code; never independent approval.
@@ -124,7 +124,7 @@ pub struct RiskSummary {
     pub model: Option<atomic_audit::risk::RiskEvaluation>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NumberedFinding {
     pub number: u32,
     pub id: String,
@@ -136,7 +136,7 @@ pub struct NumberedFinding {
     pub comparison: Option<FindingComparison>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FindingComparison {
     /// new/existing/resolved/changed/unknown local observations, not a bug verdict.
     pub status: String,
@@ -145,7 +145,7 @@ pub struct FindingComparison {
     pub rationale: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CriterionReview {
     pub id: String,
     pub intent: String,
@@ -156,7 +156,7 @@ pub struct CriterionReview {
     pub source_hash: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PassStatus {
     NotApplicable,
@@ -165,14 +165,14 @@ pub enum PassStatus {
     Blocked,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PassResult {
     pub pass: ReviewPass,
     pub status: PassStatus,
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: String,
     pub kind: String,
@@ -180,14 +180,14 @@ pub struct GraphNode {
     pub properties: Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GraphEdge {
     pub from: String,
     pub relation: String,
     pub to: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewGraph {
     pub schema: String,
     pub scope: ReviewScope,

@@ -1,0 +1,241 @@
+//! Simple native insertion acceptance: explicit signed approval of content.
+//! Agent capture and remote/server authorization are separate concerns.
+
+use atomic_core::types::Hash;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use super::{Repository, RepositoryError};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeReviewEvidence {
+    pub approval: String,
+    pub review: String,
+    /// Verified resulting application content, including untouched target files.
+    pub content_hash: String,
+    pub signer: String,
+}
+
+pub(super) struct NativeInsertAdmission {
+    pub configured: bool,
+    pub approval: Option<NativeReviewEvidence>,
+}
+
+fn refused(message: impl std::fmt::Display) -> RepositoryError {
+    RepositoryError::InvalidOperation {
+        message: format!("native review: {message}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileContent {
+    kind: u8,
+    mode: u16,
+    hash: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentTransition {
+    path: Vec<u8>,
+    before: Option<FileContent>,
+    after: Option<FileContent>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ContentAcceptance {
+    schema: String,
+    approved_source_hash: String,
+    changes: Vec<ContentTransition>,
+}
+
+fn files(tree: &super::ProjectTree) -> BTreeMap<Vec<u8>, FileContent> {
+    tree.manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            !entry
+                .path
+                .as_bytes()
+                .split(|b| *b == b'/')
+                .any(|part| part == b".vault")
+        })
+        .map(|entry| {
+            (
+                entry.path.as_bytes().to_vec(),
+                FileContent {
+                    kind: entry.kind.as_byte(),
+                    mode: entry.mode,
+                    hash: entry.content_identity.to_string(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn changed_paths(
+    before: &BTreeMap<Vec<u8>, FileContent>,
+    after: &BTreeMap<Vec<u8>, FileContent>,
+) -> std::collections::BTreeSet<Vec<u8>> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect()
+}
+
+impl Repository {
+    /// Pair reviews approve file transitions, allowing unrelated target content
+    /// to advance without turning a history/metadata change into a review gate.
+    pub(super) fn review_content_acceptance(
+        &self,
+        subject: &super::review_workflow::ReviewSubject,
+    ) -> Result<Option<ContentAcceptance>, RepositoryError> {
+        let Some((target, _, _)) = &subject.target else {
+            return Ok(None);
+        };
+        let policy = super::ConversionPolicy::new(atomic_core::operation::GitHashAlgorithm::Sha1);
+        let before = files(&self.project_tree(target, &policy).map_err(refused)?);
+        let after = files(
+            &self
+                .project_tree(&subject.scope.view, &policy)
+                .map_err(refused)?,
+        );
+        let changes = changed_paths(&before, &after)
+            .into_iter()
+            .map(|path| ContentTransition {
+                before: before.get(&path).cloned(),
+                after: after.get(&path).cloned(),
+                path,
+            })
+            .collect();
+        Ok(Some(ContentAcceptance {
+            schema: "atomic.review-content.v1".into(),
+            approved_source_hash: subject.source_files_hash.clone(),
+            changes,
+        }))
+    }
+
+    /// Validate the actual prospective target content, not the source label,
+    /// change hashes, session lifecycle, or mutable intent completion metadata.
+    /// Called inside the existing common insertion/evidence lock before writes.
+    pub(super) fn native_review_for_insert(
+        &self,
+        target: &str,
+        selected: &[Hash],
+    ) -> Result<NativeInsertAdmission, RepositoryError> {
+        let approvals = self.review_workflow_approvals()?;
+        let published = !approvals.is_empty()
+            || self
+                .vault_list(super::review_workflow::PREFIX, None)?
+                .iter()
+                .any(|entry| entry.path.ends_with("/subject.md"));
+        // Ordinary native VCS use does not require opting into a review workflow
+        // or creating an agent session. A published workflow requires approval.
+        if !published {
+            return Ok(NativeInsertAdmission {
+                configured: false,
+                approval: None,
+            });
+        }
+        let mut roots: Vec<_> = self
+            .effective_history(Some(target))?
+            .into_iter()
+            .map(|entry| entry.hash)
+            .collect();
+        let present: std::collections::BTreeSet<_> = roots.iter().copied().collect();
+        if selected.iter().all(|hash| present.contains(hash)) {
+            return Ok(NativeInsertAdmission {
+                configured: true,
+                approval: None,
+            });
+        }
+        roots.extend(super::provenance_gate::reachable_closure(self, selected)?);
+        roots.sort();
+        roots.dedup();
+        let policy = super::ConversionPolicy::new(atomic_core::operation::GitHashAlgorithm::Sha1);
+        let tree = self
+            .project_tree_for_change_closure(target, &roots, &policy)
+            .map_err(|error| refused(format!("cannot verify the prospective content: {error}")))?;
+        let content_hash = super::review_workflow::application_content_hash(&tree)?;
+        let before = files(&self.project_tree(target, &policy).map_err(refused)?);
+        let after = files(&tree);
+        let changed = changed_paths(&before, &after);
+        if changed.is_empty() {
+            return Ok(NativeInsertAdmission {
+                configured: true,
+                approval: None,
+            });
+        }
+        if approvals.is_empty() {
+            return Err(refused("review is not approved; approve the review intent before insertion. No agent session or session-end attestation is required"));
+        }
+        let project = self.project_id()?.to_urn();
+        let mut accepted = Vec::new();
+        for approval in approvals {
+            let reference = approval["subject"]
+                .as_str()
+                .ok_or_else(|| refused("approval subject missing"))?;
+            let subject = self.retained_review_subject(reference)?;
+            if subject.scope.project != project || approval["reportHash"] != subject.report_hash {
+                return Err(refused(
+                    "approval and retained report belong to different projects or reports",
+                ));
+            }
+            let covers = if approval["content_acceptance"].is_null() {
+                subject.source_files_hash == content_hash
+            } else {
+                let content: ContentAcceptance =
+                    serde_json::from_value(approval["content_acceptance"].clone())
+                        .map_err(refused)?;
+                if content.schema != "atomic.review-content.v1"
+                    || content.approved_source_hash != subject.source_files_hash
+                {
+                    return Err(refused("approval content and retained report disagree"));
+                }
+                let mut allowed = BTreeMap::new();
+                for change in &content.changes {
+                    if allowed.insert(&change.path, change).is_some() {
+                        return Err(refused("duplicate approved content path"));
+                    }
+                }
+                content
+                    .changes
+                    .iter()
+                    .all(|change| after.get(&change.path) == change.after.as_ref())
+                    && changed.iter().all(|path| {
+                        allowed.get(path).is_some_and(|change| {
+                            before.get(path) == change.before.as_ref()
+                                && after.get(path) == change.after.as_ref()
+                        })
+                    })
+            };
+            if !covers {
+                continue;
+            }
+            accepted.push(NativeReviewEvidence {
+                approval: super::review_workflow::approval_hash(&approval)?,
+                review: approval["review"]
+                    .as_str()
+                    .ok_or_else(|| refused("approval review intent missing"))?
+                    .into(),
+                content_hash: content_hash.clone(),
+                signer: approval["approvedBy"]
+                    .as_str()
+                    .ok_or_else(|| refused("approval signer missing"))?
+                    .into(),
+            });
+        }
+        accepted.sort_by(|a, b| a.approval.cmp(&b.approval));
+        if let Some(approval) = accepted.into_iter().next() {
+            return Ok(NativeInsertAdmission {
+                configured: true,
+                approval: Some(approval),
+            });
+        }
+        Err(refused("approved content does not match the content this insertion would produce. Review and approve the changed content; do not restructure changes, create a session, or modify trust settings"))
+    }
+}

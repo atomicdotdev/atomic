@@ -1,6 +1,6 @@
 ---
 name: Review
-description: Review recorded work through native anti-slop, conformance and blast-radius passes, or explicitly attest evaluated readiness and accepted degradation for a source-to-target insertion.
+description: Inspect recorded work, create and fill a CLI-generated review intent, and hand its HTML evidence and checklist to a human for explicit approval.
 ---
 
 # Review
@@ -235,52 +235,77 @@ certainty needs substantial work, report the risk, confidence and coverage gap
 instead. Stop after the three bounded passes (or explicit blockers), with a
 concise graph/findings summary and observed verification. No automatic fix phase.
 
-## Native publication: evaluation and accountable accepted degradation
+## Prepare a review intent for human approval
 
-A view argument alone remains a local snapshot audit. Invoke publication only
-when explicitly requested, using the same source-to-target direction:
+A view argument alone remains a local snapshot audit. When asked to publish or
+prepare work for human review, **create and fill the review intent**, rather than
+stopping at a report or an unfilled scaffold. Follow the complete
+[review-intent workflow](references/review-intent.md), using the existing CLI:
 
 ```sh
-atomic review publish --from draft --to dev --dry-run --json
-atomic review publish --from draft --to dev --evaluation evaluated-review.json --identity reviewer --yes
-atomic review publish --from draft --to dev --evaluation evaluated-review.json --identity reviewer --html
-atomic review publish inspect
+atomic review publish --from draft --to dev --json
+atomic review publish --view draft --json
+atomic review publish --change <hash> --findings <observations.json> --json
 ```
 
-Publication is native semantic/audit evaluation plus an existing local identity's
-attestation. It does not execute an agent, model or runner, create an ephemeral
-identity/delegation, enroll a key, insert or push. It is independent of whether a
-company uses Copilot or another recording integration. `--view draft` is a
-single-source convenience, using its parent when a destination is not supplied;
-publication collections, runner/provider flags and agent-job resume are not this
-workflow. `--cancel UUID` is cleanup-only for an owned job from the former agent
-publisher; it cannot resume or create one.
+Use the returned `review.intent`, `review.path`, `review.subject` and
+`review.report_hash`. Reuse an explicitly supplied review intent; do not create a
+feature/bug intent, hand-author the review scaffold, or duplicate review work.
+The generated review stays `in_progress`; linked work stays `needs-review`.
 
-The dry-run emits the complete report, stable report/scope digests, outstanding
-issues and an unfilled `evaluation_template`. A user must evaluate each of
-`anti_slop`, `intent_conformance`, and `blast_radius_risk`, with a nonempty
-rationale and one disposition: `ready`, `accepted_degradation`, or `not_ready`.
-Outstanding findings, unmet/unknown criteria, elevated risk and grouped coverage
-gaps require explicit issue IDs and rationales under `accepted_degradations`.
-No wildcard or `--yes` acceptance exists. `--yes` only confirms retention of an
-already explicit evaluation. Do not fabricate the user's evaluation or consent.
+Read the retained report and the generated Markdown, then fill the agent-owned
+criteria with real `verifiedBy` and `evidence` attributes and mark corresponding
+tasks `status=done` only after assessment. Preserve generated IDs, definitions,
+`reviews` links and pinned subject. Do not add `why`, constraint or scope
+sections. Do not convert unknown coverage into passing implementation claims.
+Leave human approval and high/critical acceptance items untouched. Persist edits
+with `atomic vault sync`, then inspect with `atomic intent show <review-intent-id>`.
 
-The evaluation file can be the edited dry-run envelope (fill only its
-`evaluation_template`) or that template alone. Its digests must match a fresh
-native review. Accepted code-quality degradation stays visible and linked to the
-attested report; native evidence readiness remains `not_ready`, not a fabricated
-clean or independent approval. `not_ready` decisions can also be retained to
-document rejection and never authorize insertion. Signer trust, scope drift,
-original provenance/integrity failures and unknown signing keys are not waivable
-code degradation. Existing explicit retrospective `prepare/sign/record` tools
-retain their own proof and review-intent requirements.
+### Human-readable handoff
 
-Native decisions are immutable retained artifacts. An applicable decision is
-revalidated under the existing shared-insertion boundary, and its hash is linked
-from insertion operation evidence. Moving either view, changing intent context,
-an untrusted/tampered report, incomplete acceptance or a `not_ready` disposition
-refuses reuse. Replace a current evaluation only with explicit `--supersedes HASH`;
-do not rewrite historical evidence. Existing original-capture gates still apply.
+Generate the existing HTML review for the same source/target, or provide its exact
+command so the human can open it:
+
+```sh
+atomic review --from draft --to dev --html
+```
+
+For a saved HTML file without opening a browser:
+
+```sh
+atomic review --from draft --to dev --html --no-open --output <artifact-path>/review.html
+```
+
+Use `atomic intent show <review-intent-id>` for the review intent's human-readable
+checklist. For a snapshot or change, use the matching `atomic review --view <view>
+--html` or `atomic review --change <hash> --html` selector instead of inventing a
+destination. Keep HTML/export artifacts outside candidate files. HTML generation
+does not grant approval; if source context changes, do not present a regenerated
+report as the original pinned evidence.
+
+Finish by returning the review ID/path, linked work, evidence completed or
+blocked, high/critical items needing acceptance, the HTML path or command, and
+the exact human approval command:
+
+```sh
+atomic review publish <review-intent-id> --approve --identity <local-identity>
+```
+
+Only when needed, show one `--accept-finding 'F<number>=<human rationale>'` per
+outstanding high/critical finding. The human supplies the rationale; the agent
+must not accept it for them. Omitting `--identity` uses the configured default.
+Do not run approval, mark human criteria met, or mark the review/linked work done
+as part of preparing this handoff. A generic review request is not authorization
+to approve on the human's behalf. No extra agent/model phase is started.
+
+Existing explicit `--evaluation FILE` and retrospective `prepare/sign/record`
+routes remain compatibility tools with their existing policy requirements. They
+are not the ordinary review-intent workflow. Local native insertion consumes the
+explicit signed approval of content without an agent session, session-end proof,
+allowlist or separate authority grant. Re-recording and vault metadata do not
+invalidate content approval. Changed content needs review, not history repair.
+Remote/server authorization and strict original-capture verification remain
+separate; review approval does not itself insert, push or grant remote access.
 
 Never change work-intent criteria to hide code shortcomings, silently weaken
 policy, or treat a signature as proof that tests ran or code is defect-free.

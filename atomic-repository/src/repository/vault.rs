@@ -14,9 +14,76 @@ fn retained_review_evidence(path: &str) -> bool {
     path.starts_with(super::publication_review::PREFIX)
         || path.starts_with(super::review_decision::PREFIX)
         || path.starts_with(super::review_authorization::PREFIX)
+        || path.starts_with(super::review_workflow::PREFIX)
 }
 
 impl Repository {
+    /// Commit a review's leased source, attestation and lifecycle writes together.
+    /// A concurrent edit rejects the entire batch, including every status update.
+    pub(super) fn vault_review_batch(
+        &self,
+        writes: &[(String, Option<VaultEntry>, VaultEntry)],
+    ) -> Result<(), RepositoryError> {
+        use atomic_core::pristine::{VaultMutTxnT, VaultTxnT};
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut txn = self.pristine.write_txn()?;
+        let mut manifest = txn.get_vault_manifest()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for (path, expected, entry) in writes {
+            if !seen.insert(path) {
+                return Err(RepositoryError::InvalidOperation {
+                    message: "duplicate review write target".into(),
+                });
+            }
+            let observed = txn.get_vault_entry(path)?;
+            fn lease(entry: &VaultEntry) -> (&[u8], &str, VaultEntryType) {
+                (
+                    &entry.content_bytes,
+                    &entry.frontmatter_json,
+                    entry.entry_type,
+                )
+            }
+            if observed.as_ref().map(lease) != expected.as_ref().map(lease) {
+                return Err(RepositoryError::InvalidOperation {
+                    message: format!("review source changed concurrently: {path}"),
+                });
+            }
+            if retained_review_evidence(path)
+                && observed
+                    .as_ref()
+                    .is_some_and(|old| lease(old) != lease(entry))
+            {
+                return Err(RepositoryError::InvalidOperation {
+                    message: "retained review evidence is immutable".into(),
+                });
+            }
+            txn.put_vault_entry(path, entry)?;
+            update_manifest_for_store(&mut manifest, path, entry, observed.as_ref(), &now);
+            if entry.entry_type == VaultEntryType::Intent {
+                let fm: serde_json::Value =
+                    serde_json::from_str(&entry.frontmatter_json).map_err(|e| {
+                        RepositoryError::InvalidOperation {
+                            message: e.to_string(),
+                        }
+                    })?;
+                let summary = manifest
+                    .intents
+                    .values_mut()
+                    .find(|s| s.vault_path == *path)
+                    .ok_or_else(|| RepositoryError::InvalidOperation {
+                        message: format!("review intent summary missing: {path}"),
+                    })?;
+                summary.status = fm["status"].as_str().unwrap_or("").into();
+                summary.assignee = fm["assignee"].as_str().map(str::to_owned);
+                summary.done_substance_hash = fm["doneSubstanceHash"].as_str().map(str::to_owned);
+                summary.done_lapsed_reason = None;
+            }
+        }
+        txn.put_vault_manifest(&manifest)?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Path to the vault directory (`.vault/` at the project root).
     pub fn vault_dir(&self) -> PathBuf {
         self.root.join(VAULT_DIR)
@@ -675,6 +742,11 @@ impl Repository {
         // Also check for deleted entries (in redb but not on disk)
         let all_entries = self.vault_list("", None)?;
         for meta in all_entries {
+            // This workflow retains reports/approvals without a working-copy
+            // export. Legacy approval/withdrawal deletion checks stay unchanged.
+            if meta.path.starts_with(super::review_workflow::PREFIX) {
+                continue;
+            }
             let disk_path = vault_dir.join(&meta.path);
             if !disk_path.exists() {
                 changes.push(VaultFileChange {
@@ -690,8 +762,10 @@ impl Repository {
     }
 
     /// How one vault file (`rel_path`, vault-relative, with `file_content`)
-    /// differs from its stored entry — `None` when it doesn't.
-    fn vault_file_change(
+    /// differs from its stored entry — `None` when it doesn't. Approval uses
+    /// this same authored-content comparison; generated export metadata is not
+    /// an edit merely because sync has advanced the database timestamps.
+    pub(super) fn vault_file_change(
         &self,
         rel_path_str: String,
         file_content: &str,
@@ -1616,7 +1690,13 @@ fn parse_yaml_value(s: &str) -> serde_json::Value {
 
 /// Infer the vault entry type from its path.
 fn infer_entry_type(path: &str) -> VaultEntryType {
-    if path.starts_with("goals/") {
+    if path.starts_with(super::review_workflow::PREFIX) {
+        if path.ends_with("/subject.md") {
+            VaultEntryType::ToolResult
+        } else {
+            VaultEntryType::Attestation
+        }
+    } else if path.starts_with("goals/") {
         if path.contains("toolu_") || path.ends_with("_tool.md") {
             VaultEntryType::ToolResult
         } else {

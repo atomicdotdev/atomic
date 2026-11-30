@@ -1,21 +1,11 @@
 //! Local recorded-source inspection and accountable native review publication.
 //!
-//! The command owns execution; skills only select the scope and explain results.
+//! The CLI owns parsing and output; libatomic's review service owns the AST builder.
 
-mod analysis;
-mod graph;
-mod html;
-mod impact;
-mod incremental;
-mod metric_output;
-mod presentation;
+pub(crate) mod incremental;
 mod progress;
 mod publish;
-mod risk;
-mod risk_facts;
-mod terminal;
-mod view_comparison;
-mod view_snapshot;
+use libatomic::review::html;
 
 use crate::commands::Command;
 use crate::error::CliResult;
@@ -33,7 +23,7 @@ pub struct Review {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Attest a native source-to-target review and explicit risk evaluation; no LLM.
+    /// Open a directive review intent, or explicitly approve one with a local identity.
     Publish(publish::PublishArgs),
 }
 
@@ -88,6 +78,107 @@ mod tests {
     #[test]
     fn inspection_selectors_cannot_leak_into_publication() {
         assert!(Cli::try_parse_from(["review", "--intent", "work", "publish"]).is_err());
+    }
+
+    #[test]
+    fn approval_always_names_a_review_and_acceptances_are_explicit() {
+        assert!(Cli::try_parse_from(["review", "publish", "--approve"]).is_err());
+        assert!(Cli::try_parse_from(["review", "publish", "review-id"]).is_err());
+        assert!(Cli::try_parse_from([
+            "review",
+            "publish",
+            "review-id",
+            "--approve",
+            "--identity",
+            "lee",
+            "--accept-finding",
+            "F2=Accepted with mitigation"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "review",
+            "publish",
+            "review-id",
+            "--approve",
+            "--view",
+            "draft"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "review",
+            "publish",
+            "--view",
+            "draft",
+            "--accept-finding",
+            "F2=reason"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["review", "publish", "--change", "HASH"]).is_ok());
+    }
+
+    #[test]
+    fn review_preparation_skill_uses_existing_html_and_explicit_human_handoff() {
+        let skill = include_str!("../../../skills/review/SKILL.md");
+        let workflow = include_str!("../../../skills/review/references/review-intent.md");
+        assert!(skill.contains("references/review-intent.md"));
+        for required in [
+            "atomic intent list --review --json",
+            "review.path",
+            "review.report_hash",
+            "atomic vault sync",
+            "atomic intent show <review-id>",
+            "atomic intent validate <review-id>",
+            "Leave unmet/open for the human",
+            "The review stays `in_progress`",
+            "--accept-finding 'F<number>=<human rationale>'",
+            "atomic review --from <source> --to <target> --html",
+        ] {
+            assert!(
+                workflow.contains(required),
+                "missing review preparation contract: {required}"
+            );
+        }
+        for args in [
+            vec![
+                "review", "publish", "--from", "draft", "--to", "dev", "--json",
+            ],
+            vec!["review", "publish", "--view", "draft", "--json"],
+            vec![
+                "review",
+                "publish",
+                "--change",
+                "HASH",
+                "--findings",
+                "observations.json",
+                "--json",
+            ],
+            vec!["review", "--from", "draft", "--to", "dev", "--html"],
+            vec![
+                "review",
+                "--from",
+                "draft",
+                "--to",
+                "dev",
+                "--html",
+                "--no-open",
+                "--output",
+                "review.html",
+            ],
+            vec!["review", "--view", "draft", "--html"],
+            vec![
+                "review",
+                "--change",
+                "HASH",
+                "--findings",
+                "observations.json",
+                "--html",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.clone()).is_ok(),
+                "invalid documented command: {args:?}"
+            );
+        }
     }
 
     #[test]

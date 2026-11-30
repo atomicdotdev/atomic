@@ -936,7 +936,7 @@ enum Commands {
     Triage(Triage),
 
     /// Review recorded work, or attest native source-to-target readiness and accepted risk.
-    Review(Review),
+    Review(Box<Review>),
 
     /// Generate a shell completion script.
     ///
@@ -1152,6 +1152,20 @@ mod agent_help_tests {
     #[test]
     fn clap_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn boxed_review_command_preserves_approval_arguments() {
+        let cli = Cli::try_parse_from([
+            "atomic",
+            "review",
+            "publish",
+            "intent:review-fixture",
+            "--approve",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Review(_)));
     }
 
     /// The agent-help walk must produce a structurally valid clap tree.

@@ -20,7 +20,7 @@ from grpc_tools import protoc
 SANDBOX_METHODS = {
     "DaemonService": {"Health", "GetCapabilities"},
     "SandboxService": {
-        "Materialize", "GetFileStates", "GetChanges", "SubmitChange", "PublishProvenance",
+        "Materialize", "GetFileStates", "GetChanges", "SubmitChange", "PublishProvenance", "SubmitAttestation",
     },
     "ProvenanceService": {
         "ReserveTurn", "AppendEnvelopes", "PrepareCheckpoint", "LoadFrozenEnvelopes",
@@ -78,6 +78,7 @@ def main():
         options = importlib.import_module("atomic.common.options_pb2")
         common = importlib.import_module("atomic.common.common_pb2")
         check(common.CONTRACT_VERSION_2 == 2, "Contract revision 2 constant changed")
+        check(common.CONTRACT_VERSION_3 == 3, "Review service migration requires contract revision 3")
         descriptors = descriptor_pb2.FileDescriptorSet.FromString(descriptor_path.read_bytes())
         messages = {
             f".atomic.{message.name}": message
@@ -131,7 +132,7 @@ def main():
                 check(not effects & (workspace | {options.RPC_EFFECT_DAEMON_WRITE}), f"{label}: sandbox mutates host/daemon state")
             if options.RPC_EFFECT_WORKSPACE_WRITE in effects:
                 check("working-copy.write" in capabilities, f"{label}: workspace write lacks workspace permission")
-        check(observed_sandbox == SANDBOX_METHODS, "Sandbox method allowlist differs from reviewed contract")
+        check(observed_sandbox == SANDBOX_METHODS, f"Sandbox method allowlist differs from reviewed contract: actual={observed_sandbox!r}, expected={SANDBOX_METHODS!r}")
 
         def field(message, name, kind):
             fields = messages[f".atomic.{message}"].field
@@ -143,6 +144,9 @@ def main():
             for number in numbers:
                 check(number not in active and any(r.start <= number < r.end for r in msg.reserved_range), f"{name}: retired field {number} not reserved")
         field("SubmitChangeRequest", "expected_snapshot", "ViewSnapshot")
+        field("GenerateReviewResponse", "report", "VersionedBytes")
+        check(("TriageService", "GenerateTriageReview") not in methods, "Legacy review RPC must be replaced, not duplicated")
+        check(".atomic.GenerateTriageReviewRequest" not in messages and ".atomic.GenerateTriageReviewResponse" not in messages, "Retired triage report messages remain exposed")
         field("InsertChangesRequest", "expected_snapshot", "ViewSnapshot")
         field("PublishProvenanceRequest", "turn", "SessionTurn")
         field("ResolveRepositoryResponse", "workspace", "WorkspaceInfo")
@@ -164,7 +168,8 @@ def main():
             "ViewService": {"CreateView", "DeleteView", "SetViewScope"},
             "RepositoryMutationService": {"InsertChanges", "Unrecord"},
             "ProvenanceService": {"ForkSession"},
-            "TriageService": {"ListTriageCandidates", "GenerateTriageReview"},
+            "TriageService": {"ListTriageCandidates"},
+            "ReviewService": {"GenerateReview"},
             "MaintenanceService": {"CheckRepository"},
         }.items():
             for name in names:

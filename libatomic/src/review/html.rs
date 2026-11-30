@@ -1,8 +1,8 @@
 //! Offline review artifact. All source reads are pinned to the selected change,
 //! and exported text is data, never trusted HTML or executable JavaScript.
 
+use super::error::{ReviewError as CliError, ReviewResult as CliResult};
 use super::{incremental::IncrementalReport, presentation};
-use crate::error::{CliError, CliResult};
 use atomic_canonical::review_finding::SourceSide;
 use atomic_canonical::review_graph::ReviewGraph;
 use atomic_core::types::{Base32, Hash};
@@ -43,11 +43,11 @@ struct Request {
     findings: bool,
 }
 
-pub(super) fn render(repo: &Repository, report: &IncrementalReport) -> CliResult<String> {
+pub fn render(repo: &Repository, report: &IncrementalReport) -> CliResult<String> {
     render_with_decision(repo, report, None)
 }
 
-pub(super) fn render_published(
+pub fn render_published(
     repo: &Repository,
     report: &IncrementalReport,
     decision: &atomic_canonical::review_decision::ReviewDecision,

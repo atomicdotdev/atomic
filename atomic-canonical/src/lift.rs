@@ -35,6 +35,7 @@ pub(crate) const LIFTED_INTENT_DIRECTIVES: &[&str] = &[
     "ref",
     "file-ref",
     "verification",
+    "review-subject",
 ];
 
 /// Lift an intent from its frontmatter spine and markdown body.
@@ -98,6 +99,23 @@ pub fn lift_intent(frontmatter: &Map<String, Value>, body: &str) -> Result<Canon
             }
             "ref" => {
                 deps.push(lift_ref(d)?);
+            }
+            "review-subject" => {
+                let to = d
+                    .attr("to")
+                    .filter(|s| s.starts_with("urn:atomic:review-subject:"))
+                    .ok_or_else(|| {
+                        CanonicalError::Lift(
+                            "review-subject requires a retained subject URN in 'to'".into(),
+                        )
+                    })?;
+                deps.push(Ref {
+                    type_: None,
+                    id: None,
+                    to: to.into(),
+                    edge: "reviewSubject".into(),
+                    declaration_evidence: None,
+                });
             }
             // `file-ref` is nested-only (consumed inside `task`); at top level
             // it carries no meaning, so it is a recognized no-op. `verification`

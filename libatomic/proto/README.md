@@ -37,11 +37,13 @@ stream, conflicts) · repository_mutation (record/insert/revise/unrecord/
 add/remove/move/restore/stash) · view · tag · vault (intents/memories/goals as
 ONE entity model) · knowledge (11 query verbs → 2 RPCs) · attestation
 (prepare/signed external signing) · sync (push/pull/remotes/project binding)
-· git_interop · triage · maintenance · reactor (CONTRACT DRAFT — server lands
+· git_interop · triage (candidate discovery) · review (current recorded-source AST)
+· maintenance · reactor (CONTRACT DRAFT — server lands
 Phase 3).
 
-94 RPCs across 15 services. **Contract version 2**: this hardening changes draft
-behavior; removed field numbers are reserved. Older draft clients MUST fail
+105 RPCs across 16 services. **Contract version 3** replaces the legacy triage
+review endpoint; see [review migration](REVIEW-MIGRATION.md). Earlier hardening
+and reserved field numbers remain intact. Older draft clients MUST fail
 version negotiation, not send an ignored `dry_run`/`drop_after` field to a writer.
 See [CONTRACT.md](CONTRACT.md) for normative middleware/domain requirements.
 

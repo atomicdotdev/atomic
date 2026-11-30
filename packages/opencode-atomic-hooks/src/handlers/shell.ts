@@ -18,6 +18,7 @@
  * |------------------------|------------|--------------------------------------|
  * | `ATOMIC_AGENT`         | `opencode` | Identifies which AI agent is active  |
  * | `ATOMIC_AGENT_VERSION` | `1.0.0`    | Plugin version for debugging/compat  |
+ * | `ATOMIC_SESSION_ID`    | per shell | Agent-neutral session context for CLI work starts |
  *
  * These variables are read by the Atomic CLI's recording workflow to:
  *
@@ -33,7 +34,7 @@
  *
  * The factory pattern is used for consistency with other handlers,
  * even though this handler has minimal dependencies. This allows
- * future extensions (e.g., injecting session-specific env vars)
+ * future extensions
  * without changing the public API.
  *
  * ## Example
@@ -54,6 +55,7 @@
  */
 
 import { AGENT_NAME, PLUGIN_VERSION } from "../constants"
+import { sessionEnvironmentCommand } from "./session-context"
 
 // =============================================================================
 // Types
@@ -128,6 +130,22 @@ export function createShellHandler(config?: Partial<ShellHandlerConfig>) {
   return async (_input: ShellEnvInput, output: ShellEnvOutput): Promise<void> => {
     output.env.ATOMIC_AGENT = agentName
     output.env.ATOMIC_AGENT_VERSION = version
+    // Translate the host's per-invocation context at the adapter boundary. The
+    // Atomic CLI must not know about host-specific environment variable names.
+    // An empty value rejects work start rather than reusing an inherited parent
+    // session when this invocation has no identity.
+    output.env.ATOMIC_SESSION_ID = output.env.OPENCODE_SESSION_ID ?? ""
+  }
+}
+
+/** V2 supplies its native session variable only when spawning the child, after
+ * create.before. Resolve it in that child's shell, not in shared plugin state. */
+export function createSessionShellHandler(config?: Partial<ShellHandlerConfig>) {
+  return (event: { command: string; shell: string; env: Record<string, string | undefined> }): void => {
+    event.env.ATOMIC_AGENT = config?.agentName ?? AGENT_NAME
+    event.env.ATOMIC_AGENT_VERSION = config?.version ?? PLUGIN_VERSION
+    event.env.ATOMIC_SESSION_ID = ""
+    event.command = sessionEnvironmentCommand(event.command, event.shell, "OPENCODE_SESSION_ID")
   }
 }
 

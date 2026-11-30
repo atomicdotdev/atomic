@@ -12,7 +12,7 @@ impl Service {
             let mut request = Request::new(request);
             request
                 .metadata_mut()
-                .insert("x-atomic-contract-version", "2".parse().unwrap());
+                .insert("x-atomic-contract-version", libatomic::CONTRACT_VERSION.to_string().parse().unwrap());
             match backend {
                 Backend::Local(state) => services_maintenance::MaintenanceImpl { state }
                     .compact_database(request)
@@ -25,7 +25,7 @@ impl Service {
                         .get_capabilities(pb::GetCapabilitiesRequest {})
                         .await?
                         .into_inner();
-                    if capabilities.protocol_version != 2 {
+                    if capabilities.protocol_version != libatomic::CONTRACT_VERSION {
                         return Err(Status::failed_precondition(
                             "the running Reactor uses an incompatible service contract; update/restart it and retry",
                         ));

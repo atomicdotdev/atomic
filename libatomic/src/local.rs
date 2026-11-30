@@ -42,7 +42,8 @@ use crate::daemon::{
 /// change insertion, configured remote registry management and authenticated push/pull,
 /// read-only restore previews (including recorded file bytes),
 /// read-only knowledge queries, vault get/list/context, attestation verification, and
-/// bounded evidence replay. View-scoped vault reads are not supported; unsupported
+/// bounded evidence replay and recorded-source review AST generation.
+/// View-scoped vault reads are not supported; unsupported
 /// methods fail explicitly with `Unimplemented`.
 #[derive(Clone)]
 pub struct LocalService {
@@ -89,6 +90,16 @@ impl LocalService {
     /// ```
     pub async fn call(&self, method: &str, request: &[u8]) -> Result<Vec<u8>, Status> {
         match method {
+            "/atomic.ReviewService/GenerateReview" => {
+                use crate::atomic::review_service_server::ReviewService;
+                let request = decode::<crate::atomic::GenerateReviewRequest>(request)?;
+                let response = crate::daemon::services_review::ReviewImpl {
+                    state: self.state.clone(),
+                }
+                .generate_review(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
             "/atomic.DaemonService/ResolveRepository" => {
                 let mut request = decode::<ResolveRepositoryRequest>(request)?;
                 // Filesystem discovery belongs to libatomic, not a foreign

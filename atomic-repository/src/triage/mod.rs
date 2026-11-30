@@ -6,7 +6,8 @@
 //! intent, attaches best-effort provenance, and mints a reproducible
 //! `urn:atomic:triage:<hash>` reference over the pinned inputs. Pure and
 //! read-only — it creates no records. The service layer's
-//! `GenerateTriageReview` serves it; the CLI renders its skins
+//! This legacy promotion-worklist model is not the current ReviewService AST;
+//! the current CLI/service review pipeline lives in libatomic::review. Its skins
 //! client-side; outpost reads it over its reactor.
 
 pub mod model;

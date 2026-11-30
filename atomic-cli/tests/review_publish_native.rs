@@ -77,6 +77,9 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
     fn plan(&self) -> Value {
+        // This suite exercises the explicit legacy evaluation route, not the
+        // directive-review workflow used by ordinary publish/dry-run.
+        let evaluation = self.global.path().join("evaluation.json");
         self.json(&[
             "review",
             "publish",
@@ -84,6 +87,8 @@ impl Fixture {
             "draft",
             "--to",
             &self.base,
+            "--evaluation",
+            evaluation.to_str().unwrap(),
             "--dry-run",
             "--json",
         ])

@@ -48,6 +48,9 @@ impl Fixture {
             .env("ATOMIC_NONINTERACTIVE", "1")
             .env_remove("ATOMIC_RPC")
             .env_remove("ATOMIC_SESSION_ID")
+            .env_remove("ATOMIC_AGENT")
+            .env_remove("ATOMIC_AGENT_VERSION")
+            .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ATOMIC_AGENT_IDENTITY");
         command
     }
@@ -127,11 +130,15 @@ fn ordinary_opencode_authoring_records_explicit_governing_intent() {
             "1",
         ]);
         if via_environment {
-            start.env("ATOMIC_SESSION_ID", session);
+            // Every adapter forwards its own session_id through the same
+            // environment contract; the CLI does not inspect the agent name.
+            start
+                .env("ATOMIC_SESSION_ID", session)
+                .env("ATOMIC_AGENT", "arbitrary-agent");
         } else {
             start.args(["--session-id", session]);
         }
-        success(start.output().unwrap());
+        assert!(success(start.output().unwrap()).contains("Bound governing intent:"));
 
         let store = SessionStore::for_repo(f.root()).unwrap();
         assert!(store.load(session).unwrap().unwrap().managed_run.is_none());
@@ -176,6 +183,16 @@ fn ordinary_opencode_authoring_records_explicit_governing_intent() {
                 "the projection must see the real binding"
             );
         }
+        let hash = {
+            let repo = Repository::open_readonly(f.root()).unwrap();
+            let (_, turns) = repo.get_session_ledger(session).unwrap().unwrap();
+            use atomic_core::types::Base32;
+            turns[0].change_hashes[0].to_base32()
+        };
+        let review: serde_json::Value =
+            serde_json::from_str(&f.run(&["review", "--change", &hash, "--json"])).unwrap();
+        assert_eq!(review["changes"][0]["intent_context"]["status"], "recorded");
+        assert_eq!(review["changes"][0]["intent_context"]["plan_id"], uid);
         // A late declaration may not repair an already recorded turn.
         assert!(store.bind_turn_intent(session, Some(1), &uid).is_err());
         f.hook(session, "user-prompt");
@@ -190,6 +207,100 @@ fn ordinary_opencode_authoring_records_explicit_governing_intent() {
             "never inherit the prior turn's intent"
         );
     }
+}
+
+#[test]
+fn agent_work_start_without_common_context_fails_before_status_mutation() {
+    for agent in ["first-agent", "second-agent"] {
+        let f = Fixture::new();
+        let session = "not-inferred-by-recency";
+        f.hook(session, "session-start");
+        f.hook(session, "user-prompt");
+        let (id, _) = f.new_intent();
+        let output = f
+            .command()
+            .args(["intent", "update", &id, "--status", "in_progress"])
+            .env("ATOMIC_AGENT", agent)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no session context"));
+        let repo = Repository::open_readonly(f.root()).unwrap();
+        assert_eq!(
+            repo.vault_manifest().unwrap().intents[&id].status,
+            "backlog"
+        );
+        assert!(SessionStore::for_repo(f.root())
+            .unwrap()
+            .turn_intent_binding(session, 1)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn empty_or_foreign_session_context_cannot_update_status() {
+    let f = Fixture::new();
+    let session = "active-session";
+    f.hook(session, "session-start");
+    f.hook(session, "user-prompt");
+    let (id, _) = f.new_intent();
+    for context in ["", " ", "session-not-in-this-repository"] {
+        let output = f
+            .command()
+            .args(["intent", "update", &id, "--status", "in_progress"])
+            .env("ATOMIC_AGENT", "any-agent")
+            .env("ATOMIC_SESSION_ID", context)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "unexpected success for {context:?}"
+        );
+        let repo = Repository::open_readonly(f.root()).unwrap();
+        assert_eq!(
+            repo.vault_manifest().unwrap().intents[&id].status,
+            "backlog"
+        );
+    }
+}
+
+#[test]
+fn explicit_session_selection_overrides_stale_ambient_context() {
+    let f = Fixture::new();
+    let session = "explicit-active-session";
+    f.hook(session, "session-start");
+    f.hook(session, "user-prompt");
+    let (id, uid) = f.new_intent();
+    success(
+        f.command()
+            .args([
+                "intent",
+                "update",
+                &id,
+                "--status",
+                "in_progress",
+                "--session-id",
+                session,
+            ])
+            .env("ATOMIC_AGENT", "any-agent")
+            .env("ATOMIC_SESSION_ID", "stale-ambient-session")
+            .output()
+            .unwrap(),
+    );
+    let store = SessionStore::for_repo(f.root()).unwrap();
+    assert_eq!(
+        store
+            .turn_intent_binding(session, 1)
+            .unwrap()
+            .unwrap()
+            .intent_uid,
+        uid
+    );
+    assert!(store
+        .turn_intent_binding("stale-ambient-session", 1)
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -239,6 +350,79 @@ fn binding_rejects_conflicts_stale_turns_and_concurrent_recording() {
 }
 
 #[test]
+fn three_recorded_turns_keep_their_own_governing_intents_in_view_review() {
+    let f = Fixture::new();
+    let base = Repository::open_readonly(f.root())
+        .unwrap()
+        .current_view()
+        .to_string();
+    let session = "three-turn-agent-session";
+    f.hook(session, "session-start");
+    let mut expected = Vec::new();
+    for turn in 1..=3 {
+        f.hook(session, "user-prompt");
+        let (id, uid) = f.new_intent();
+        let path = f.root().join(format!(".vault/intents/{uid}/intent.md"));
+        let scaffold = fs::read_to_string(&path).unwrap();
+        let spine = scaffold.split(":::why").next().unwrap();
+        fs::write(&path, format!("{spine}:::why\nDeliver greeting revision {turn}.\n:::\n:::acceptance-criterion{{#{uid}-ac-1 status=unmet}}\nGreeting revision {turn} exists.\n:::\n:::task{{#{uid}-1 status=open criteria={uid}-ac-1}}\nImplement revision {turn}.\n::file-ref{{path=greeting.txt}}\n:::\n")).unwrap();
+        f.run(&["vault", "sync"]);
+        let receipt = success(
+            f.command()
+                .args(["intent", "update", &id, "--status", "in_progress"])
+                .env("ATOMIC_AGENT", "any-agent")
+                .env("ATOMIC_SESSION_ID", session)
+                .output()
+                .unwrap(),
+        );
+        assert!(receipt.contains("Bound governing intent:"));
+        let content = format!("Hello revision {turn}!\n");
+        fs::write(f.root().join("greeting.txt"), &content).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root().join("greeting.txt")).unwrap(),
+            content
+        );
+        let done = fs::read_to_string(&path)
+            .unwrap()
+            .replace(
+                "status=unmet",
+                "status=met verifiedBy=fixture evidence=content-assertion",
+            )
+            .replace("status=open", "status=done");
+        fs::write(&path, done).unwrap();
+        f.run(&["vault", "sync"]);
+        f.run(&["intent", "update", &id, "--status", "needs-review"]);
+        f.run(&["intent", "attest", &id]);
+        assert_eq!(f.hook(session, "stop")["recorded"], true);
+        expected.push(uid);
+    }
+    let view = Repository::open_readonly(f.root())
+        .unwrap()
+        .current_view()
+        .to_string();
+    let review: serde_json::Value =
+        serde_json::from_str(&f.run(&["review", "--from", &view, "--to", &base, "--json"]))
+            .unwrap();
+    let changes = review["view_comparison"]["conformance"]["changes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(changes.len(), 3);
+    let mut actual = Vec::new();
+    for change in changes {
+        assert_eq!(change["intent_context"]["status"], "recorded");
+        actual.push(
+            change["intent_context"]["plan_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn status_and_corecorded_intent_file_do_not_invent_governance() {
     let f = Fixture::new();
     let session = "status-only-session";
@@ -285,4 +469,161 @@ fn managed_work_item_capture_remains_available_without_a_declaration() {
     let (_, turns) = repo.get_session_ledger(session).unwrap().unwrap();
     assert_eq!(turns[0].plan_id.as_deref(), Some(uid.as_str()));
     assert!(store.turn_intent_binding(session, 1).unwrap().is_none());
+}
+
+#[test]
+fn human_approval_allows_native_insert_while_coding_session_remains_open_and_unattested() {
+    let f = Fixture::new();
+    let base = Repository::open_readonly(f.root())
+        .unwrap()
+        .current_view()
+        .to_string();
+    let session = "approved-open-coding-session";
+    f.hook(session, "session-start");
+    f.hook(session, "user-prompt");
+    let (id, uid) = f.new_intent();
+    let path = f.root().join(format!(".vault/intents/{uid}/intent.md"));
+    let scaffold = fs::read_to_string(&path).unwrap();
+    let spine = scaffold.split(":::why").next().unwrap();
+    fs::write(&path, format!("{spine}:::why\nDeliver the greeting.\n:::\n:::acceptance-criterion{{#{uid}-ac-1 status=unmet}}\nThe greeting exists.\n:::\n:::task{{#{uid}-1 status=open criteria={uid}-ac-1}}\nImplement greeting.\n::file-ref{{path=greeting.txt}}\n:::\n")).unwrap();
+    f.run(&["vault", "sync"]);
+    success(
+        f.command()
+            .args(["intent", "update", &id, "--status", "in_progress"])
+            .env("ATOMIC_AGENT", "any-agent")
+            .env("ATOMIC_SESSION_ID", session)
+            .output()
+            .unwrap(),
+    );
+    fs::write(f.root().join("greeting.txt"), "Hello, reviewed world!\n").unwrap();
+    let done = fs::read_to_string(&path)
+        .unwrap()
+        .replace(
+            "status=unmet",
+            "status=met verifiedBy=fixture evidence=observed-greeting",
+        )
+        .replace("status=open", "status=done");
+    fs::write(path, done).unwrap();
+    f.run(&["vault", "sync"]);
+    f.run(&["intent", "update", &id, "--status", "needs-review"]);
+    f.run(&["intent", "attest", &id]);
+    assert_eq!(f.hook(session, "stop")["recorded"], true);
+    let source = Repository::open_readonly(f.root())
+        .unwrap()
+        .current_view()
+        .to_string();
+    let review = prepare_review(&f, &source, &base);
+    f.run(&["review", "publish", &review, "--approve"]);
+    let store = SessionStore::for_repo(f.root()).unwrap();
+    assert!(store.load(session).unwrap().unwrap().ended_at.is_none());
+    let target_before = Repository::open_readonly(f.root())
+        .unwrap()
+        .get_view_info(&base)
+        .unwrap()
+        .state;
+    let preview = f.run(&["insert", "--dry-run"]);
+    assert!(preview.contains("Approved content verified"), "{preview}");
+    assert_eq!(
+        Repository::open_readonly(f.root())
+            .unwrap()
+            .get_view_info(&base)
+            .unwrap()
+            .state,
+        target_before
+    );
+    let inserted = f.run(&["insert", "view", &source, "--to", &base]);
+    assert!(inserted.contains("Approved content verified"), "{inserted}");
+    let repo = Repository::open_readonly(f.root()).unwrap();
+    assert_eq!(
+        repo.get_file_content_on_view("greeting.txt", &base)
+            .unwrap()
+            .unwrap(),
+        b"Hello, reviewed world!\n"
+    );
+    assert!(store.load(session).unwrap().unwrap().ended_at.is_none());
+    let (_, turns) = repo.get_session_ledger(session).unwrap().unwrap();
+    assert_eq!(
+        turns.len(),
+        1,
+        "review and insertion did not require a second agent turn"
+    );
+}
+
+fn prepare_review(f: &Fixture, source: &str, target: &str) -> String {
+    let opened: serde_json::Value = serde_json::from_str(&f.run(&[
+        "review", "publish", "--from", source, "--to", target, "--json",
+    ]))
+    .unwrap();
+    let review = opened["review"]["intent"].as_str().unwrap();
+    let review_path = f
+        .root()
+        .join(".vault")
+        .join(opened["review"]["path"].as_str().unwrap());
+    let mut prepared = String::new();
+    for line in fs::read_to_string(&review_path).unwrap().lines() {
+        let human = line.contains("-ac-approval ")
+            || line.contains("-task-approval ")
+            || line.contains("-ac-finding-")
+            || line.contains("-task-finding-");
+        let line = if line.starts_with(":::acceptance-criterion") && !human {
+            line.replace(
+                "status=unmet",
+                "status=met verifiedBy=fixture evidence=assessed-retained-report",
+            )
+        } else if line.starts_with(":::task") && !human {
+            line.replace("status=open", "status=done")
+        } else {
+            line.to_string()
+        };
+        prepared.push_str(&line);
+        prepared.push('\n');
+    }
+    fs::write(review_path, prepared).unwrap();
+    f.run(&["vault", "sync"]);
+    review.to_string()
+}
+
+#[test]
+fn human_only_review_approval_and_native_insertion_create_no_agent_session() {
+    let f = Fixture::new();
+    let base = Repository::open_readonly(f.root())
+        .unwrap()
+        .current_view()
+        .to_string();
+    f.run(&["view", "create", "human-work", "--draft", "--parent", &base]);
+    f.run(&["view", "switch", "human-work"]);
+    let (id, uid) = f.new_intent();
+    let path = f.root().join(format!(".vault/intents/{uid}/intent.md"));
+    let scaffold = fs::read_to_string(&path).unwrap();
+    let spine = scaffold.split(":::why").next().unwrap();
+    fs::write(&path, format!("{spine}:::why\nHuman-authored greeting.\n:::\n:::acceptance-criterion{{#{uid}-ac-1 status=unmet}}\nThe greeting exists.\n:::\n:::task{{#{uid}-1 status=open criteria={uid}-ac-1}}\nImplement greeting.\n:::\n")).unwrap();
+    f.run(&["vault", "sync"]);
+    f.run(&["intent", "update", &id, "--status", "in_progress"]);
+    fs::write(f.root().join("greeting.txt"), "Human-reviewed greeting.\n").unwrap();
+    let done = fs::read_to_string(&path)
+        .unwrap()
+        .replace(
+            "status=unmet",
+            "status=met verifiedBy=fixture evidence=written-greeting",
+        )
+        .replace("status=open", "status=done");
+    fs::write(path, done).unwrap();
+    f.run(&["vault", "sync"]);
+    f.run(&["intent", "update", &id, "--status", "needs-review"]);
+    f.run(&["intent", "attest", &id]);
+    f.run(&["add", "greeting.txt"]);
+    f.run(&["record", "--all", "-m", "Human-authored change"]);
+    assert!(!f.root().join(".atomic/sessions").exists());
+    let review = prepare_review(&f, "human-work", &base);
+    f.run(&["review", "publish", &review, "--approve"]);
+    let inserted = f.run(&["insert", "view", "human-work", "--to", &base]);
+    assert!(inserted.contains("Approved content verified"), "{inserted}");
+    assert!(!f.root().join(".atomic/sessions").exists());
+    let repo = Repository::open_readonly(f.root()).unwrap();
+    assert_eq!(
+        repo.get_file_content_on_view("greeting.txt", &base)
+            .unwrap()
+            .unwrap(),
+        b"Human-reviewed greeting.\n"
+    );
 }

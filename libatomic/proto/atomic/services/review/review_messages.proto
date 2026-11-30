@@ -1,0 +1,25 @@
+syntax = "proto3";
+package atomic;
+import "atomic/common/common.proto";
+
+message GenerateReviewRequest {
+  RepositoryRef repository = 1;
+  // Selectors are mutually exclusive, except the required from/to pair.
+  // Omitted selectors use explicit session context or the latest recorded change.
+  optional string turn = 2;
+  optional string intent = 3;
+  optional string change = 4;
+  optional string view = 5;
+  optional string from_view = 6;
+  optional string to_view = 7;
+  // Client-owned JSON documents, never server-side paths. Missing differs from empty.
+  optional bytes findings = 8; // maximum 1 MiB
+  optional bytes risk_profile = 9; // maximum 64 KiB
+  optional string session_id = 10;
+}
+
+message GenerateReviewResponse {
+  // Schema atomic.review.report.v1. JSON is libatomic::review::ReviewReport,
+  // including selection, graph, analysis, view comparison and verification pins.
+  VersionedBytes report = 1;
+}

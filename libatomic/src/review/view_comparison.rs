@@ -1,19 +1,23 @@
 //! Two pinned recorded view states, compared locally without switching either.
 
 mod conformance;
-pub(super) use conformance::{collect_view, Conformance};
+pub(super) use conformance::collect_view;
+pub use conformance::{
+    ComparedCriterion, Conformance, Declaration, GovernanceChange, IntentScope, ScopedIntent,
+    TaskEvidence,
+};
 mod findings;
 mod impact;
 mod metrics;
 
 pub(super) use impact::{changed_paths, inspect as inspect_impact};
 
+use super::error::{ReviewError as CliError, ReviewResult as CliResult};
 use super::incremental::{IncrementalArgs, IncrementalReport, Selection, ViewInspection};
-use crate::error::{CliError, CliResult};
 use atomic_canonical::{review_finding::AnalysisReport, review_graph::FindingComparison};
 use atomic_core::types::{Base32, Hash};
 use atomic_repository::Repository;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,7 +80,7 @@ fn invalid(message: impl Into<String>) -> CliError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewPin {
     pub view: String,
     pub state: String,
@@ -94,7 +98,7 @@ impl From<&ViewInspection> for ViewPin {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ComparedFile {
     pub source_ref: String,
     pub path: String,
@@ -111,7 +115,7 @@ pub struct ComparedFile {
     pub finding_states: BTreeMap<String, FindingComparison>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ViewComparison {
     pub source_ref: String,
     /// Proposed source and insertion destination (CLI direction).
@@ -279,7 +283,7 @@ pub(super) fn resolve(repo: &Repository, args: &IncrementalArgs) -> CliResult<In
     )?;
     verify(repo, &comparison)?;
     after.schema_version = 5;
-    after.purpose = "local_view_comparison_review";
+    after.purpose = "local_view_comparison_review".into();
     after.selection=Selection { kind:"view_comparison".into(),value:Some(format!("{from} -> {to}")),reason:"From is the proposed source view; To is the insertion destination. Measurements compare target-before with source-after, using both complete recorded corpora.".into() };
     after.source["from_view"] = json!(from);
     after.source["from_state"] = json!(comparison.from.state);

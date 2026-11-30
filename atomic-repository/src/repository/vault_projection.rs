@@ -94,6 +94,35 @@ impl VaultProjection {
                         .to_owned();
                     (iri::mint_goal(&project, &name), C::Goal, "goal", name)
                 }
+                VaultEntryType::ToolResult
+                    if meta.path.starts_with(super::review_workflow::PREFIX)
+                        && meta.path.ends_with("/subject.md") =>
+                {
+                    let evidence: super::review_workflow::ReviewSubject =
+                        serde_json::from_slice(&entry.content_bytes).map_err(|e| {
+                            RepositoryError::InvalidOperation {
+                                message: format!("invalid review subject: {e}"),
+                            }
+                        })?;
+                    let subject = evidence.urn()?;
+                    if meta.path
+                        != format!(
+                            "{}{}/subject.md",
+                            super::review_workflow::PREFIX,
+                            evidence.hash()?
+                        )
+                    {
+                        return Err(RepositoryError::InvalidOperation {
+                            message: "review subject address mismatch".into(),
+                        });
+                    }
+                    (
+                        subject,
+                        C::ReviewSubject,
+                        "review-subject",
+                        evidence.hash()?,
+                    )
+                }
                 VaultEntryType::ToolResult => (
                     iri::mint_tool_result(&project, &meta.path),
                     C::ToolResult,
@@ -461,6 +490,7 @@ impl VaultProjection {
                             "blockedBy" => P::BlockedBy,
                             "remediates" => P::Remediates,
                             "reviews" => P::Reviews,
+                            "reviewSubject" => P::ReviewSubjectLink,
                             "declaresImplementation" => P::DeclaresImplementation,
                             _ => P::References,
                         };
@@ -535,6 +565,48 @@ impl VaultProjection {
         // not a mutable source entry and not a session `.attest` object. Read
         // typed fields without expanding or rewriting its historical context.
         let mut graph = KgSubgraph::default();
+        if path.starts_with(&format!("{}approvals/", super::review_workflow::PREFIX)) {
+            let approval = super::review_workflow::verified_approval(&entry.content_bytes)?;
+            if approval["project"] != self.project.to_urn() {
+                return Err(RepositoryError::InvalidOperation {
+                    message: "foreign review approval project".into(),
+                });
+            }
+            let id = format!(
+                "urn:atomic:attestation:blake3-256:{}",
+                super::review_workflow::approval_hash(&approval)?
+            );
+            let signer = approval["approvedBy"].as_str().ok_or_else(|| {
+                RepositoryError::InvalidOperation {
+                    message: "approval identity missing".into(),
+                }
+            })?;
+            let identity = iri::mint_identity(&self.project, signer);
+            graph.nodes.push(KgNode::new(&id, C::ReviewApproval, "Review approval", "vault")
+                .with_metadata(serde_json::json!({"derived_from_vault_path":path,"report_hash":approval["reportHash"],"outcome":"approved"})));
+            graph.nodes.push(KgNode::new(
+                &identity,
+                C::Identity,
+                signer,
+                "vault_reference",
+            ));
+            for predicate in [P::ApprovedBy, P::SignedBy] {
+                graph.edges.push(KgEdge::new(&id, &identity, predicate));
+            }
+            for (field, predicate) in [
+                ("review", P::ApprovesReview),
+                ("subject", P::ReviewsClosure),
+            ] {
+                if let Some(target) = approval[field].as_str() {
+                    self.link(&mut graph, &id, target, predicate, path);
+                }
+            }
+            for edge in &mut graph.edges {
+                edge.metadata.get_or_insert_with(|| serde_json::json!({}))
+                    ["derived_from_vault_path"] = serde_json::json!(path);
+            }
+            return Ok(graph);
+        }
         let document = if let Ok(node) =
             serde_json::from_slice::<atomic_canonical::CanonicalNode>(&entry.content_bytes)
         {
@@ -556,6 +628,7 @@ impl VaultProjection {
                     "blockedBy" => P::BlockedBy,
                     "remediates" => P::Remediates,
                     "reviews" => P::Reviews,
+                    "reviewSubject" => P::ReviewSubjectLink,
                     _ => P::References,
                 };
                 references.push((reference.to, predicate));

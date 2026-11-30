@@ -261,11 +261,14 @@ mod history;
 mod insert;
 mod kg_attestation;
 mod kg_rebuild;
+mod native_review;
 mod project_identity;
 pub mod provenance_gate;
 mod provenance_summary;
 pub mod publication_review;
 pub mod review_decision;
+pub mod review_workflow;
+pub use native_review::NativeReviewEvidence;
 pub use review_decision::ReviewDecisionEvidence;
 pub mod review_authorization;
 pub use project_identity::{

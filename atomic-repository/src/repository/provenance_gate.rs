@@ -1609,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_insertion_is_refused_and_draft_insertion_is_not_gated() {
+    fn native_insert_is_session_independent_but_strict_publication_still_refuses_missing_capture() {
         let (_dir, mut repo) = create_temp_repo();
         // Ensure a Shared target exists (Repository::init seeds the default
         // view lazily; create it explicitly so the test is self-contained).
@@ -1623,18 +1623,20 @@ mod tests {
         let hash = repo.save_change(&change).expect("save");
         // No evidence at all: the strongest refusal case.
 
-        // Shared target: refused before mutation, nothing recorded.
+        // Explicit strict publication keeps the original capture policy. Native
+        // local insertion is a different boundary and must not require a chat.
         let error = repo
-            .insert_change(&hash, crate::InsertOptions::default().view("main"))
-            .expect_err("shared insertion must refuse");
+            .enforce_publication_gate("strict publication", &[hash], None, None)
+            .expect_err("strict publication still refuses missing capture");
         assert!(
             matches!(error, RepositoryError::PublicationGateRefused { .. }),
             "{error:?}"
         );
 
-        // Draft target: the gate does not apply; insertion proceeds.
-        let _draft = crate::CrossViewInsertOptions::new("main", "gate-draft");
-        repo.create_view("gate-draft").expect("draft view");
+        repo.insert_change(&hash, crate::InsertOptions::default().view("main"))
+            .expect("native insertion does not depend on agent capture");
+        repo.create_draft_view("gate-draft", "main")
+            .expect("draft view");
         let outcome = repo.insert_change(&hash, crate::InsertOptions::default().view("gate-draft"));
         assert!(outcome.is_ok(), "draft insertion is not gated: {error:?}");
     }
@@ -1643,7 +1645,8 @@ mod tests {
     /// somewhere else (a clone, a server read-model). The decision to publish
     /// was made, and gated, on the machine that pushed it; the replica holds
     /// none of that machine's session evidence and must not re-decide it.
-    /// Publishing from the replica is still gated.
+    /// Strict remote publication from the replica is still gated; local native
+    /// view insertion does not pretend it is original capture verification.
     #[test]
     fn manifest_replay_into_a_shared_view_is_not_a_publication() {
         use crate::manifest::ViewManifest;
@@ -1665,18 +1668,20 @@ mod tests {
             .save_change(&managed_change("new local work"))
             .expect("save");
         let error = repo
-            .insert_change(&local, crate::InsertOptions::default().view("main"))
-            .expect_err("publishing from the replica must still refuse");
+            .enforce_publication_gate("strict replica publication", &[local], None, None)
+            .expect_err("strict publication from the replica must still refuse");
         assert!(
             matches!(error, RepositoryError::PublicationGateRefused { .. }),
             "{error:?}"
         );
+        repo.insert_change(&local, crate::InsertOptions::default().view("main"))
+            .expect("native local insertion remains independent of capture");
     }
 
     /// A pull reconciles the remote's manifest into a view that already
     /// exists here. What it adds was published, and gated, on the machine
     /// that pushed it, so adding it to the local view is not a publication
-    /// either. Publishing from this repository is still gated.
+    /// either. Strict remote publication from this repository is still gated.
     #[test]
     fn manifest_reconciliation_into_a_shared_view_is_not_a_publication() {
         use crate::manifest::ViewManifest;
@@ -1712,12 +1717,14 @@ mod tests {
             .save_change(&managed_change("new local work"))
             .expect("save");
         let error = repo
-            .insert_change(&local, crate::InsertOptions::default().view("main"))
-            .expect_err("publishing after a pull must still refuse");
+            .enforce_publication_gate("strict publication after pull", &[local], None, None)
+            .expect_err("strict publication after a pull must still refuse");
         assert!(
             matches!(error, RepositoryError::PublicationGateRefused { .. }),
             "{error:?}"
         );
+        repo.insert_change(&local, crate::InsertOptions::default().view("main"))
+            .expect("native local insertion does not require the remote agent session");
     }
 
     /// A DID signer written into the clone's repo-local identity store

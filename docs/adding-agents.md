@@ -303,11 +303,29 @@ test -d .atomic || test -f .atomic-sandbox && atomic agent hooks <agent> <verb> 
 
 ### Correlation and hook diagnostics
 
+Register lifecycle and tool callbacks even when the agent opens an empty
+directory. Do not permanently disable an adapter because `.atomic` is absent at
+plugin setup: the user may run `atomic init` within that same session. Defer
+Atomic operations until repository readiness, retain prompt context per session,
+and recheck readiness after tools complete. The first callback after successful
+initialization must start the session/turn before subsequent work-start commands.
+Do not create repository metadata merely to enable logging. Activation failures
+must retain their context for retry instead of silently proceeding unbound.
+
 Give each session a stable ID and preserve `parent_session_id` in the event's
 `raw_json` when the agent exposes parent/child relationships. Bridges can also
 pass `ATOMIC_SESSION_ID` and `ATOMIC_PARENT_SESSION_ID` in the hook process's
 environment. The typed `agent receive` entry point resolves the caller's parent
 ID and carries it explicitly on the service request.
+
+The same `session_id` must also reach each **agent tool shell** as
+`ATOMIC_SESSION_ID`, or be passed explicitly to work-start commands with
+`--session-id`. This is a common contract for every agent: translate native host
+context in the adapter, not in Atomic's core CLI. Forwarding it only to lifecycle
+hooks is insufficient. Use per-invocation environment/command context, never a
+shared "latest session" variable. Where a host assembles its native environment
+after shell hooks, normalize it at execution time using the selected shell's
+syntax. See [governing-intent capture](./intent-graph.md#capture-governance-when-work-starts).
 
 Native hooks and typed dispatch already emit shared operational diagnostics;
 adapters use this reporting path automatically. Check `atomic agent status`

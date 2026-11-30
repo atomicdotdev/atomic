@@ -23,7 +23,7 @@ completion engine are load-bearing surfaces.
 
 ---
 
-## 1. Method inventory (94 RPCs / 15 services, contract revision 2)
+## 1. Method inventory (105 RPCs / 16 services, contract revision 3)
 
 | Service | RPCs | Scopes |
 |---|---|---|
@@ -39,7 +39,8 @@ completion engine are load-bearing surfaces.
 | AttestationService | PrepareAttestation, RecordAttestation, VerifyAttestation, ListAttestations | all BOTH |
 | SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject | all LOCAL |
 | GitInteropService | ImportFromGit, PreviewGitImport, PushToGit | LOCAL |
-| TriageService | ListTriageCandidates, GenerateTriageReview | BOTH |
+| TriageService | ListTriageCandidates | BOTH |
+| ReviewService | GenerateReview | BOTH |
 | MaintenanceService | Repair, CheckRepository, ReindexWorkspace, CompactDatabase | LOCAL, BOTH, LOCAL, LOCAL |
 | ReactorService | Publish, PublishStream, Subscribe, Replay, CheckpointConsumer | all BOTH (contract draft) |
 
@@ -160,7 +161,8 @@ daemon, never the write queue.
 | `view switch` | direct-RW | ViewService.SwitchView |
 | `view delete` | direct-RW | ViewService.DeleteView |
 | `view list [-v] [--remote]` | direct-RW | ViewService.ListViews — `--remote` = same RPC with hosted authority (D7 routing) |
-| `triage candidates/review` | direct-RW | TriageService.ListTriageCandidates / GenerateTriageReview |
+| `triage candidates` | read-only | TriageService.ListTriageCandidates |
+| `review` / `triage review` migration alias | read-only | ReviewService.GenerateReview |
 | `provenance show/trace` | direct-RW handle, read semantics | ProvenanceService.GetProvenance / ExportProvenance |
 | `query search/neighbors/callers/entities/graph/embed/enrich/reindex/plan/ask` | direct-RW | KnowledgeService.QueryGraph (oneof kind; plan + ask included) / MaintainKnowledgeGraph (embed/enrich/reindex) |
 | `query code` / `query index` | none (file index) | QueryGraph content_search reads a view-scoped index; local file-index construction remains client-side, never inside a read RPC |
@@ -304,7 +306,8 @@ bodies only call read methods. The daemon must serve them read-only.
 | `query search/neighbors/callers/entities/graph/plan/ask` | read-only | KnowledgeService.QueryGraph (knowledge.read) |
 | `intent verify` | read-only (id-arg; path-arg needs no redb) | VerifyAttestation (attestation.read) |
 | `memory show/list/validate/verify` | read-only | vault.read / VerifyAttestation |
-| `triage candidates` / `triage review` (all output modes) | read-only (review doc'd "pure and read-only", triage/project.rs:1-7) | TriageService (triage.read) |
+| `triage candidates` | read-only | TriageService (triage.read) |
+| `review` / `triage review` alias | read-only | ReviewService (review.read); [migration](REVIEW-MIGRATION.md) |
 | `doctor check` | read-only ("Read-only… Mutates nothing", doctor.rs:36-46) | MaintenanceService.CheckRepository (read execution) |
 | dynamic completion (`COMPLETE=`) | read-only | ListViews + Log |
 
@@ -327,7 +330,7 @@ triage_candidate_set, status.
 
 ## 10. Contract hardening after the read/write and sandbox audit
 
-The authoritative behavior is [CONTRACT.md](CONTRACT.md), revision 2. Old draft
+The authoritative behavior is [CONTRACT.md](CONTRACT.md), revision 3. Old draft
 behavior must fail version negotiation; reserved protobuf fields alone do not
 prevent an old dry-run caller's flag being ignored by a new apply handler.
 

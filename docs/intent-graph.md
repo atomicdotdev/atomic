@@ -170,15 +170,25 @@ semantic graph can project the captured association. This works for ordinary,
 unmanaged sessions. Managed runs without an explicit declaration retain their
 existing work-item capture.
 
-Integrations can inject `ATOMIC_SESSION_ID` into each session's shell environment
-instead of passing `--session-id`. `--turn` is optional but recommended to reject
-delayed commands. The integration must complete `session-start` and `user-prompt`
-hooks **before** executing the work-start command, and must not use a process-wide
-session variable shared by concurrent sessions. Without a flag or environment
-context, an update remains a human/status-only operation; Atomic never chooses a
-session by recency or by scanning active sessions. The separately installed
-`atomic-opencode` integration needs to supply this context; changing the CLI does
-not update installed plugin code.
+Every agent integration uses the same contract: pass `--session-id` explicitly,
+or export the current invocation's `session_id` as `ATOMIC_SESSION_ID` in the
+agent's tool shell. The CLI does not interpret host-specific environment names.
+Each adapter must normalize its own host context; setting an ID only on the
+hook subprocess does not make it available to later tool-shell commands.
+
+`--turn` is optional but recommended to reject delayed commands. The integration
+must complete `session-start` and `user-prompt` hooks **before** executing the
+work-start command. Do not use process-global mutable session state: concurrent
+sessions and child sessions must receive their own per-invocation context.
+
+Successful binding prints `Bound governing intent: ... (session ..., turn ...)`.
+Verify that receipt before starting implementation. If `ATOMIC_AGENT` identifies
+an agent but no session context is supplied, work start fails before changing
+status instead of silently recording unbound work. Empty context also fails.
+An explicit `--session-id` overrides ambient context, but existing local-session,
+active-turn, managed-work and freeze guards still apply. With no agent marker or
+session context, plain human/status-only updates remain supported; Atomic never
+chooses a session by recency or by scanning active sessions.
 
 Declarations are stored at
 `.atomic/sessions/<session-id>/intent-<hook-turn>.json`, independently of mutable

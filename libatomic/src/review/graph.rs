@@ -1,7 +1,6 @@
 //! Three-pass, report-local graph over exact inspection inputs. Never changes ACs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Component, Path};
 
 use atomic_canonical::review_finding::{
@@ -17,8 +16,8 @@ use atomic_repository::Repository;
 use atomic_semantic::ParserRegistry;
 use serde_json::{json, Value};
 
+use super::error::{ReviewError as CliError, ReviewResult as CliResult};
 use super::incremental::{ChangeInspection, IncrementalReport};
-use crate::error::{CliError, CliResult};
 
 fn invalid(message: impl Into<String>) -> CliError {
     CliError::InvalidArgument {
@@ -128,18 +127,14 @@ fn catalog(report: &IncrementalReport) -> Vec<IntentCriteria> {
 pub(super) fn build(
     repo: &Repository,
     report: &IncrementalReport,
-    input: Option<&Path>,
-    risk_profile: Option<&Path>,
+    input: Option<&[u8]>,
+    risk_profile: Option<&[u8]>,
 ) -> CliResult<ReviewGraph> {
-    let profile = if let Some(path) = risk_profile {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(64 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
+    let profile = if let Some(bytes) = risk_profile {
         if bytes.len() > 64 * 1024 {
             return Err(invalid("risk profile exceeds 64 KiB"));
         }
-        serde_json::from_slice::<atomic_audit::risk::RiskProfile>(&bytes)
+        serde_json::from_slice::<atomic_audit::risk::RiskProfile>(bytes)
             .map_err(|error| invalid(format!("invalid risk profile: {error}")))?
     } else {
         atomic_audit::risk::RiskProfile::default()
@@ -197,15 +192,11 @@ pub(super) fn build(
         })
         .collect();
     let mut risk_assessment = None;
-    if let Some(path) = input {
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
+    if let Some(bytes) = input {
         if bytes.len() > 1024 * 1024 {
             return Err(invalid("review findings input exceeds 1 MiB"));
         }
-        let mut imported: FindingsInput = serde_json::from_slice(&bytes)
+        let mut imported: FindingsInput = serde_json::from_slice(bytes)
             .map_err(|error| invalid(format!("invalid review findings input: {error}")))?;
         if imported.schema != INPUT_SCHEMA || imported.scope != scope {
             return Err(invalid("review findings scope/schema is stale or differs from the selected roots, source view or intent revisions"));

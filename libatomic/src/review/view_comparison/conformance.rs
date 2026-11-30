@@ -6,30 +6,31 @@ use atomic_canonical::{
 };
 use atomic_core::types::{Base32, Hash};
 use atomic_repository::{intent_bridge as bridge, Repository};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::ViewComparison;
-use crate::error::{CliError, CliResult};
+use crate::review::error::{ReviewError as CliError, ReviewResult as CliResult};
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Conformance {
     pub scope: Option<IntentScope>,
     pub intents: Vec<ScopedIntent>,
     pub changes: Vec<GovernanceChange>,
     pub criteria: Vec<ComparedCriterion>,
     pub diagnostics: Vec<String>,
-    #[serde(skip)]
+    // Required wire leases: dropping these during AST transport must not turn
+    // stale current-intent evidence into an apparently valid HTML export.
     current_sources: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct IntentScope {
     pub view: String,
     pub current_inventory_hash: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScopedIntent {
     pub id: String,
     pub human_key: String,
@@ -42,7 +43,7 @@ pub struct ScopedIntent {
     pub definition_error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct GovernanceChange {
     pub hash: String,
     /// added_to_after / removed_from_after; neither implies patch replay.
@@ -51,7 +52,7 @@ pub struct GovernanceChange {
     pub intent_context: Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ComparedCriterion {
     pub id: String,
     pub intent: String,
@@ -61,7 +62,7 @@ pub struct ComparedCriterion {
     pub current_context: Option<Declaration>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Declaration {
     pub text: String,
     pub status: String,
@@ -76,7 +77,7 @@ pub struct Declaration {
     pub tasks: Vec<TaskEvidence>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TaskEvidence {
     pub id: String,
     pub text: String,

@@ -30,7 +30,6 @@ path = "src/main.rs"
 [dependencies]
 # Internal crates
 atomic-agent = { workspace = true }
-atomic-audit = { workspace = true, features = ["structural"] }
 atomic-canonical = { workspace = true }
 atomic-core = { workspace = true }
 atomic-config = { workspace = true }
@@ -95,7 +94,6 @@ uuid = { version = "1.0", features = ["serde", "v4"] }
 # Utilities
 serde = { workspace = true }
 serde_json = { workspace = true }
-flate2 = "1.0"
 serde_yaml_ng = "0.10"
 toml = { workspace = true }
 redb = { workspace = true }
@@ -119,6 +117,8 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+atomic-audit = { workspace = true }
+flate2 = "1.0"
 serial_test = { workspace = true }
 # The remote-sandbox end-to-end test serves libatomic over a temp Unix socket.
 tokio-stream = { workspace = true, features = ["net"] }

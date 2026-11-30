@@ -20,6 +20,7 @@ napi = { version = "2", optional = true, default-features = false, features = ["
 napi-derive = { version = "2", optional = true }
 # Domain crates — the service layer executes on these.
 atomic-agent = { workspace = true }
+atomic-audit = { workspace = true, features = ["structural"] }
 atomic-canonical = { workspace = true }
 atomic-core = { workspace = true }
 atomic-identity = { workspace = true }
@@ -41,6 +42,10 @@ futures-core = "0.3"
 
 # Domain support.
 serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+flate2 = "1.0"
+serde_yaml_ng = "0.10"
 chrono = { workspace = true }
 blake3 = { workspace = true }
 data-encoding = { workspace = true }

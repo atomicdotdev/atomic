@@ -88,6 +88,55 @@ fn empty_or_partial_review_dataset_cannot_pass_vacuously() {
 }
 
 #[test]
+fn publication_subject_policy_does_not_target_open_or_human_approved_subjects() {
+    let data = format!(
+        r#"{}
+<urn:open-subject> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://atomic.dev/ns/workflow#ReviewSubject> .
+<urn:human-approval> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://atomic.dev/ns/workflow#ReviewApproval> .
+<urn:human-approval> <https://atomic.dev/ns/workflow#approvedBy> <urn:reviewer> .
+<urn:human-approval> <https://atomic.dev/ns/workflow#signedBy> <urn:reviewer> .
+<urn:human-approval> <https://atomic.dev/ns/workflow#approvesReview> <urn:review> .
+<urn:human-approval> <https://atomic.dev/ns/workflow#reviewsClosure> <urn:open-subject> .
+"#,
+        dataset()
+    );
+    let checked = report(&data);
+    assert!(checked.conforms, "{:#?}", checked.results);
+    assert_eq!(
+        checked
+            .target_coverage
+            .iter()
+            .find(|coverage| coverage.shape.ends_with("#Subject"))
+            .unwrap()
+            .evaluated,
+        1
+    );
+}
+
+#[test]
+fn selecting_only_approval_still_checks_nested_publication_subject_policy() {
+    let incomplete = dataset()
+        .lines()
+        .filter(|line| !line.contains("declaresImplementation"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let checked = validate_ntriples(
+        &incomplete,
+        "fixture",
+        &ValidationRequest {
+            profile: Profile::Review,
+            shape: Some("https://atomic.dev/ns/shapes/review/1.0.0#Approval".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!checked.conforms);
+    assert!(checked.results.iter().any(|result| result["result_path"]
+        .as_str()
+        .is_some_and(|path| path.ends_with("#reviewsClosure"))));
+}
+
+#[test]
 fn review_policy_is_executable_shacl_not_a_rust_status_check() {
     let data = dataset();
     let good = report(&data);

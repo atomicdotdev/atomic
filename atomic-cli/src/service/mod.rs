@@ -35,6 +35,7 @@ use libatomic::daemon::services;
 use libatomic::daemon::services_agent;
 use libatomic::daemon::services_maintenance;
 use libatomic::daemon::services_query;
+use libatomic::daemon::services_review;
 use libatomic::daemon::services_sandbox;
 use libatomic::daemon::services_sync;
 use libatomic::daemon::services_tag;
@@ -49,6 +50,7 @@ use libatomic::atomic::maintenance_service_server::MaintenanceService as _;
 use libatomic::atomic::provenance_service_server::ProvenanceService as _;
 use libatomic::atomic::repository_mutation_service_server::RepositoryMutationService as _;
 use libatomic::atomic::repository_query_service_server::RepositoryQueryService as _;
+use libatomic::atomic::review_service_server::ReviewService as _;
 use libatomic::atomic::sandbox_service_server::SandboxService as _;
 use libatomic::atomic::sync_service_server::SyncService as _;
 use libatomic::atomic::tag_service_server::TagService as _;
@@ -1056,7 +1058,7 @@ impl Service {
 }
 
 fn require_memory_create_options(capabilities: &pb::GetCapabilitiesResponse) -> Result<(), Status> {
-    if capabilities.protocol_version != 2
+    if capabilities.protocol_version != libatomic::CONTRACT_VERSION
         || !capabilities
             .features
             .iter()
@@ -1070,7 +1072,7 @@ fn require_memory_create_options(capabilities: &pb::GetCapabilitiesResponse) -> 
 }
 
 fn require_record_file_options(capabilities: &pb::GetCapabilitiesResponse) -> Result<(), Status> {
-    if capabilities.protocol_version != 2
+    if capabilities.protocol_version != libatomic::CONTRACT_VERSION
         || !capabilities
             .features
             .iter()
@@ -1090,7 +1092,7 @@ mod memory_create_option_tests {
     #[test]
     fn explicit_memory_options_require_advertised_capability() {
         let mut capabilities = pb::GetCapabilitiesResponse {
-            protocol_version: 2,
+            protocol_version: libatomic::CONTRACT_VERSION,
             ..Default::default()
         };
         assert!(require_memory_create_options(&capabilities).is_err());
@@ -1105,7 +1107,7 @@ mod memory_create_option_tests {
     #[test]
     fn record_file_options_require_advertised_capability() {
         let mut capabilities = pb::GetCapabilitiesResponse {
-            protocol_version: 2,
+            protocol_version: libatomic::CONTRACT_VERSION,
             ..Default::default()
         };
         assert!(require_record_file_options(&capabilities).is_err());
@@ -1991,22 +1993,26 @@ impl Service {
 // ---------------------------------------------------------------------------
 
 impl Service {
-    /// `GenerateTriageReview` — the canonical triage report, wire-carried
-    /// ("atomic.triage.report.v1"); the CLI renders its skins over it.
-    pub fn generate_triage_review(
+    /// The same current review AST over local and reactor backends.
+    pub fn generate_review(
         &self,
-        request: pb::GenerateTriageReviewRequest,
-    ) -> CliResult<pb::GenerateTriageReviewResponse> {
+        request: pb::GenerateReviewRequest,
+    ) -> CliResult<pb::GenerateReviewResponse> {
         self.call(move |backend| async move {
             match backend {
-                Backend::Local(state) => services_triage::TriageImpl { state }
-                    .generate_triage_review(Request::new(request))
+                Backend::Local(state) => services_review::ReviewImpl { state }
+                    .generate_review(Request::new(request))
                     .await
                     .map(|response| response.into_inner()),
                 Backend::Reactor(channel) => {
-                    let mut triage = pb::triage_service_client::TriageServiceClient::new(channel);
-                    triage
-                        .generate_triage_review(request)
+                    let mut review = pb::review_service_client::ReviewServiceClient::new(channel);
+                    let mut request = Request::new(request);
+                    request.metadata_mut().insert(
+                        "x-atomic-contract-version",
+                        libatomic::CONTRACT_VERSION.to_string().parse().unwrap(),
+                    );
+                    review
+                        .generate_review(request)
                         .await
                         .map(|response| response.into_inner())
                 }

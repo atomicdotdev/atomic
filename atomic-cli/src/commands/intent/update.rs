@@ -82,10 +82,16 @@ impl IntentUpdate {
             }
             return Ok(());
         }
-        let session_id = self
-            .session_id
-            .clone()
-            .or_else(|| std::env::var("ATOMIC_SESSION_ID").ok());
+        let session_id =
+            work_start_session(self.session_id.as_deref(), |name| {
+                match std::env::var(name) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(std::env::VarError::NotPresent) => Ok(None),
+                    Err(std::env::VarError::NotUnicode(_)) => Err(CliError::InvalidArgument {
+                        message: format!("{name} must contain a valid session context string"),
+                    }),
+                }
+            })?;
         let Some(session_id) = session_id else {
             if self.turn.is_some() {
                 return Err(CliError::InvalidArgument {
@@ -142,6 +148,108 @@ impl IntentUpdate {
             return Ok(Some(content));
         }
         Ok(None)
+    }
+}
+
+/// Resolve only context supplied by this invocation. Never choose a session by
+/// recency, process-global hook state, or a scan of active sessions.
+fn work_start_session(
+    explicit: Option<&str>,
+    environment: impl Fn(&str) -> CliResult<Option<String>>,
+) -> CliResult<Option<String>> {
+    let checked = |source: &str, value: &str| {
+        if value.trim().is_empty() || value.trim() != value {
+            Err(CliError::InvalidArgument {
+                message: format!(
+                    "{source} must name a nonempty session ID without surrounding whitespace"
+                ),
+            })
+        } else {
+            Ok(value.to_string())
+        }
+    };
+    // A deliberate selection overrides ambient context, including stale host
+    // variables inherited by nested tools. The store still validates the turn.
+    if let Some(session) = explicit {
+        return checked("--session-id", session).map(Some);
+    }
+    let atomic = environment("ATOMIC_SESSION_ID")?
+        .map(|value| checked("ATOMIC_SESSION_ID", &value))
+        .transpose()?;
+    if let Some(session) = atomic {
+        return Ok(Some(session));
+    }
+    if environment("ATOMIC_AGENT")?.is_some_and(|agent| !agent.trim().is_empty()) {
+        return Err(CliError::InvalidArgument {
+            message: "agent work start has no session context; pass --session-id or provide ATOMIC_SESSION_ID. The agent integration must forward the current session_id. No intent status or governing link was changed".into(),
+        });
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(explicit: Option<&str>, variables: &[(&str, &str)]) -> CliResult<Option<String>> {
+        work_start_session(explicit, |name| {
+            Ok(variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string()))
+        })
+    }
+
+    #[test]
+    fn binds_any_agents_explicit_session_context_without_inference() {
+        for variables in [
+            vec![("ATOMIC_SESSION_ID", "session")],
+            vec![
+                ("ATOMIC_SESSION_ID", "session"),
+                ("ATOMIC_AGENT", "agent-one"),
+            ],
+            vec![
+                ("ATOMIC_SESSION_ID", "session"),
+                ("ATOMIC_AGENT", "agent-two"),
+            ],
+        ] {
+            assert_eq!(
+                resolve(None, &variables).unwrap().as_deref(),
+                Some("session")
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_session_overrides_environment_without_reading_it() {
+        assert_eq!(
+            work_start_session(Some("explicit"), |_| panic!(
+                "explicit selection must not read ambient context"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("explicit")
+        );
+    }
+
+    #[test]
+    fn missing_agent_context_and_empty_ids_fail_closed() {
+        for variables in [
+            vec![("ATOMIC_AGENT", "opencode")],
+            vec![("ATOMIC_AGENT", "other-agent")],
+            vec![("ATOMIC_SESSION_ID", "")],
+            vec![("ATOMIC_SESSION_ID", " ")],
+            vec![("ATOMIC_SESSION_ID", " session ")],
+        ] {
+            assert!(resolve(None, &variables).is_err(), "{variables:?}");
+        }
+        assert!(resolve(Some(""), &[]).is_err());
+    }
+
+    #[test]
+    fn human_status_only_context_is_preserved() {
+        assert_eq!(resolve(None, &[]).unwrap(), None);
+        assert_eq!(resolve(None, &[("ATOMIC_AGENT", "")]).unwrap(), None);
     }
 }
 

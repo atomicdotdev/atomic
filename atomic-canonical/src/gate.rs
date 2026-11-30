@@ -168,6 +168,7 @@ pub fn validate_intent(node: &CanonicalNode) -> ValidationReport {
 
     // presence-enforced: a reason must exist (content left honest).
     match &node.why {
+        _ if node.kind == "review" => {}
         Some(w) if !w.trim().is_empty() => {}
         _ => out.push(Violation {
             focus_node: focus.clone(),
@@ -464,6 +465,24 @@ mod tests {
     use crate::vocab::NodeType;
     use atomic_identity::identity::Identity;
     use atomic_identity::keypair::KeyPair;
+
+    #[test]
+    fn review_uses_linked_work_instead_of_a_duplicate_why() {
+        let fm = serde_json::json!({"id":"R1","kind":"review","status":"in_progress"});
+        let body = "::ref{to=urn:atomic:intent:F1 edge=reviews}\n::ref{to=urn:atomic:intent:B1 edge=reviews}\n:::review-subject{to=urn:atomic:review-subject:PINNED}\nPinned evidence.\n:::\n:::acceptance-criterion{#r-ac-1 status=unmet}\nAssess evidence.\n:::\n:::task{#r-task-1 status=open criteria=r-ac-1}\nInspect the report.\n:::\n";
+        let node = crate::lift::lift_intent(fm.as_object().unwrap(), body).unwrap();
+        let pair = KeyPair::generate();
+        let identity = Identity::new("reviewer", &pair);
+        let signed = proof::attest(node, &identity, &pair);
+        assert!(validate_intent(&signed).conforms);
+        let mut feature = signed;
+        feature.kind = "feature".into();
+        feature.depends_on.clear();
+        assert!(validate_intent(&feature)
+            .results
+            .iter()
+            .any(|v| v.path.as_deref() == Some("why")));
+    }
 
     fn scope_item(id: &str, text: &str) -> ScopeItem {
         ScopeItem {

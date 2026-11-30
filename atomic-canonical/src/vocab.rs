@@ -118,6 +118,7 @@ pub const DIRECTIVE_NAMES: &[&str] = &[
     "file-ref", // leaf: a file the task touches
     "memory", // container: carries a memory's body text
     "verification", // leaf: a typed, merkle-pinned verification record on an AC
+    "review-subject", // pinned retained review evidence; not a work dependency
 ];
 
 /// Inline directive names (`:name[label]{attrs}` inside running prose).
@@ -192,6 +193,7 @@ pub const EDGE_NAMES: &[&str] = &[
     "attributedTo",
     "remediates",
     "reviews",
+    "reviewSubject",
     "declaresImplementation",
 ];
 

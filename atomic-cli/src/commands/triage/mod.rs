@@ -5,8 +5,7 @@
 //! but not `target`, plus their transitive dependency-closure additions, plus
 //! which of those additions are "baggage" (not covered by any intent).
 
-use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use clap_complete::engine::ArgValueCompleter;
@@ -17,18 +16,9 @@ use crate::commands::complete::complete_view_names;
 use crate::commands::{find_repository_root, Command};
 use crate::error::{CliError, CliResult};
 
-// The canonical report model and the projection that populates it live in
-// the repository layer now; these re-exports keep the renders (output.rs)
-// and every test reading the same.
-pub mod model {
-    pub use atomic_repository::triage::model::*;
-}
-pub mod output;
+// Candidate discovery stays here; review generation is a thin migration alias.
 pub(crate) mod publication_review;
 pub(crate) use publication_review::read as read_publication_review;
-pub mod project {
-    pub use atomic_repository::triage::report::{build_report, build_walkthrough, TaskFact};
-}
 
 /// Triage a feature view against a target before insert.
 ///
@@ -177,84 +167,6 @@ fn render_candidate_set(
     Ok(())
 }
 
-/// Write the rendered HTML to a file and (unless suppressed) open it in the
-/// default browser via a `file://` URL.
-fn write_and_open_html(
-    html: &str,
-    report: &model::TriageReport,
-    output: Option<&Path>,
-    open: bool,
-) -> CliResult<()> {
-    let path: PathBuf = match output {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let slug = |s: &str| -> String {
-                s.chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                    .collect()
-            };
-            std::env::temp_dir().join(format!(
-                "atomic-triage-{}-into-{}.html",
-                slug(&report.inputs.feature),
-                slug(&report.inputs.target),
-            ))
-        }
-    };
-
-    std::fs::write(&path, html)?;
-    let abs = std::fs::canonicalize(&path).unwrap_or(path);
-    let url = path_to_file_url(&abs);
-
-    println!("Wrote triage report to {}", abs.display());
-    println!("{}", url);
-
-    if open {
-        if let Err(e) = open_in_browser(&url) {
-            eprintln!("(could not open a browser: {e} — open the file:// URL above manually)");
-        }
-    }
-
-    Ok(())
-}
-
-/// Convert an absolute filesystem path into a `file://` URL (spaces encoded).
-fn path_to_file_url(path: &Path) -> String {
-    let s = path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace(' ', "%20");
-    if s.starts_with('/') {
-        format!("file://{}", s) // unix: file:///Users/…
-    } else {
-        format!("file:///{}", s) // windows: file:///C:/…
-    }
-}
-
-/// Spawn the platform's default opener for a URL, detached.
-fn open_in_browser(target: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = ProcessCommand::new("open");
-        c.arg(target);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = ProcessCommand::new("cmd");
-        c.args(["/C", "start", "", target]);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = ProcessCommand::new("xdg-open");
-        c.arg(target);
-        c
-    };
-
-    cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    Ok(())
-}
-
 /// Build the canonical triage report for a view relative to a target.
 #[derive(Debug, Parser)]
 #[command(after_help = "\
@@ -281,8 +193,9 @@ Examples:
   atomic triage review my-feature --into dev --html --output review.html
   atomic triage review my-feature --into dev --html --no-open
 
-  # Signed export for portability/compliance
-  atomic triage review my-feature --into dev --attest > review.signed.json")]
+Migration: use 'atomic review --from my-feature --to dev'. JSON and HTML use
+the current review AST. --walkthrough maps to review --details; legacy --attest
+exports are retired in favor of explicit 'atomic review publish'.")]
 pub struct TriageReview {
     /// The feature (source) view to review. Defaults to the current view.
     #[arg(
@@ -304,9 +217,7 @@ pub struct TriageReview {
     #[arg(long, conflicts_with = "html")]
     pub json: bool,
 
-    /// Print the guided walkthrough: the candidate changes grouped into
-    /// ordered semantic layers (foundations first), with each layer's
-    /// rationale, files, and inspect commands. Bounded — never a diff dump.
+    /// Migration alias for the current review's detailed worklist.
     #[arg(long)]
     pub walkthrough: bool,
 
@@ -323,8 +234,7 @@ pub struct TriageReview {
     #[arg(long)]
     pub no_open: bool,
 
-    /// Emit a signed (attested) JSON export: the report plus an Ed25519
-    /// Data Integrity proof, frozen for portability/compliance.
+    /// Retired: use explicit `atomic review publish` instead.
     #[arg(long)]
     pub attest: bool,
 
@@ -336,44 +246,25 @@ pub struct TriageReview {
 
 impl Command for TriageReview {
     fn run(&self) -> CliResult<()> {
-        // Routed first (REAC::aaron::27's structural limit resolved: the
-        // canonical report builder moved into the repository layer, and
-        // GenerateTriageReview serves it). The local body stays for a
-        // no-service context — it runs the same builder directly.
-        if let Some(report) = crate::commands::rpc::triage_review(self)? {
-            return render_report(self, &report);
+        if self.attest || self.identity.is_some() {
+            return Err(CliError::InvalidArgument { message: "Legacy triage signed exports were retired. Use atomic review publish to prepare a review, then explicitly approve its exact intent.".into() });
         }
-
         let root = find_repository_root()?;
-        let repo = Repository::open(&root).map_err(CliError::Repository)?;
+        let repo =
+            crate::commands::open_readonly_repository(&root).map_err(CliError::Repository)?;
         let (feature, into) = resolve_views(&repo, self.feature.as_deref(), self.into.as_deref())?;
-
-        let report = project::build_report(&repo, &feature, &into)?;
-        render_report(self, &report)
+        drop(repo);
+        super::review::incremental::run(&super::review::incremental::IncrementalArgs {
+            from: Some(feature),
+            to: Some(into),
+            json: self.json,
+            html: self.html,
+            no_open: self.no_open,
+            output: self.output.clone(),
+            details: self.walkthrough && !self.html,
+            ..Default::default()
+        })
     }
-}
-
-/// The output selection, shared by the routed and the local body: attest >
-/// html > json > walkthrough > CLI dashboard.
-fn render_report(
-    review: &TriageReview,
-    report: &atomic_repository::triage::TriageReport,
-) -> CliResult<()> {
-    if review.attest {
-        let signed = output::attest_report(report, review.identity.as_deref())?;
-        println!("{}", serde_json::to_string_pretty(&signed).unwrap());
-    } else if review.html {
-        let html = output::render_html(report);
-        write_and_open_html(&html, report, review.output.as_deref(), !review.no_open)?;
-    } else if review.json {
-        println!("{}", serde_json::to_string_pretty(report).unwrap());
-    } else if review.walkthrough {
-        output::print_walkthrough(report);
-    } else {
-        output::print_report(report);
-    }
-
-    Ok(())
 }
 
 /// Resolve the `(source, target)` view pair a triage run operates on.

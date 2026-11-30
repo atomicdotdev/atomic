@@ -14,6 +14,8 @@ atomic:PublicationReview a owl:Class ; rdfs:subClassOf atomic:Attestation ;
 atomic:ReviewSubject a owl:Class ; rdfs:subClassOf owl:Thing ;
     rdfs:comment "Pinned project, changes and dependency closure, source perspective, intent revisions and policy bundle." .
 atomic:ReviewEvaluation a owl:Class ; rdfs:subClassOf owl:Thing .
+atomic:ReviewApproval a owl:Class ; rdfs:subClassOf atomic:Attestation ;
+    rdfs:comment "Explicit identity-signed approval of a pinned review intent and its linked work. Not an inference that a human read or understood the evidence." .
 atomic:VerificationRecord a owl:Class ; rdfs:subClassOf owl:Thing .
 atomic:SigningKey a owl:Class ; rdfs:subClassOf owl:Thing .
 atomic:ReviewEvidence a owl:Class ; rdfs:subClassOf owl:Thing ;
@@ -40,6 +42,9 @@ atomic:hasJudgment a owl:ObjectProperty ; rdfs:domain atomic:PublicationReview ;
 atomic:judgesCriterion a owl:ObjectProperty ; rdfs:domain atomic:CriterionJudgment ; rdfs:range atomic:AcceptanceCriterion .
 atomic:supportedBy a owl:ObjectProperty ; rdfs:domain atomic:CriterionJudgment .
 atomic:reviewsClosure a owl:ObjectProperty ; rdfs:range atomic:ReviewSubject .
+atomic:reviewSubject a owl:ObjectProperty ; rdfs:domain atomic:ReviewIntent ; rdfs:range atomic:ReviewSubject .
+atomic:approvesReview a owl:ObjectProperty ; rdfs:domain atomic:ReviewApproval ; rdfs:range atomic:ReviewIntent .
+atomic:approvedBy a owl:ObjectProperty ; rdfs:domain atomic:ReviewApproval ; rdfs:range atomic:Identity .
 atomic:reviewsChange a owl:ObjectProperty ; rdfs:range atomic:Change .
 atomic:includesIntent a owl:ObjectProperty ; rdfs:domain atomic:ReviewSubject ; rdfs:range atomic:WorkIntent .
 atomic:includesSetAside a owl:ObjectProperty ; rdfs:domain atomic:ReviewSubject ; rdfs:range atomic:WorkIntent ;

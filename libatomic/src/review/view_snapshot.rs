@@ -9,10 +9,10 @@ use atomic_core::{
 use atomic_repository::{graph_visibility_closure, Repository};
 use serde_json::json;
 
+use super::error::{ReviewError as CliError, ReviewResult as CliResult};
 use super::incremental::{
     DependencyReference, IncrementalArgs, IncrementalReport, Selection, ViewInspection,
 };
-use crate::error::{CliError, CliResult};
 
 fn invalid(message: impl Into<String>) -> CliError {
     CliError::InvalidArgument {
@@ -121,7 +121,7 @@ pub(super) fn collect(repo: &Repository, name: &str) -> CliResult<IncrementalRep
         super::analysis::analyze_snapshot(repo, name, &source_ref, &paths)
             .map_err(CliError::Repository)?;
     let report = IncrementalReport {
-        schema_version:3, purpose:"local_view_snapshot_review", independent_approval:false,
+        schema_version:3, purpose:"local_view_snapshot_review".into(), independent_approval:false,
         selection:Selection { kind:"view".into(),value:Some(name.into()),reason:"Entire recorded view snapshot, once per live file; history is references only".into() },
         source:json!({"repository_root":repo.root(),"atomic_directory":repo.dot_dir(),"project_identity":repo.project_identity().map_err(CliError::Repository)?,"view":name,"view_state":info.state.to_base32(),"view_scope":info.kind_label(),"parent_view":info.parent_name,"view_change_count":info.change_count,"working_copy_view":repo.current_view(),"working_copy_status":"not_scanned"}),
         selected_roots:vec![],dependency_closure:members.iter().map(Hash::to_base32).collect(),dependency_only:members.iter().map(Hash::to_base32).collect(),dependency_references:references,
