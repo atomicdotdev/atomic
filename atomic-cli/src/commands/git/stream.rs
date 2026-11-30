@@ -1366,30 +1366,34 @@ mod tests {
                     state = Some(outcome.state);
                 }
                 let source = git.find_commit(*tip).unwrap().tree_id();
-                let projection = repo.project_tree(repo.current_view(), &policy);
-                if policy.platform.lossless_unix_paths {
-                    let actual = projection.unwrap();
-                    assert_eq!(
-                        actual.git.root.as_bytes(),
-                        source.as_bytes(),
-                        "raw Git tree bytes must survive at {tip}"
-                    );
-                } else {
-                    // The import itself verifies the staged graph against the
-                    // source tree before promotion. The separate graph-to-Git
-                    // projection API deliberately refuses this host policy.
-                    assert!(matches!(
-                        projection,
-                        Err(atomic_repository::repository::ProjectTreeError::UnsupportedPlatformPath)
-                    ));
-                }
-                // Exercise the Windows policy contract on Unix too, without
-                // claiming the host can project arbitrary Git paths natively.
-                let mut unsupported_policy = policy.clone();
-                unsupported_policy.platform.lossless_unix_paths = false;
+                let actual = repo.project_tree(repo.current_view(), &policy).unwrap();
+                assert_eq!(
+                    actual.git.root.as_bytes(),
+                    source.as_bytes(),
+                    "raw Git tree bytes must survive at {tip} on every host"
+                );
+                // Recorded projection never materializes native paths. Exercise
+                // non-Unix capabilities on Unix too, retaining exact path, mode,
+                // kind and content identity even for unrepresentable filenames.
+                let mut non_unix_policy = policy.clone();
+                non_unix_policy.platform.lossless_unix_paths = false;
+                let portable = repo
+                    .project_tree(repo.current_view(), &non_unix_policy)
+                    .unwrap();
+                assert_eq!(portable.git.root.as_bytes(), source.as_bytes());
+                assert_eq!(portable.manifest.entries, actual.manifest.entries);
+                // The physical boundary remains unsupported: successful graph
+                // projection must not imply native path or shim capabilities.
+                let filter =
+                    atomic_repository::GitAttributesFilter::new(output.path(), Default::default());
                 assert!(matches!(
-                    repo.project_tree(repo.current_view(), &unsupported_policy),
-                    Err(atomic_repository::repository::ProjectTreeError::UnsupportedPlatformPath)
+                    atomic_repository::observe_worktree(
+                        output.path(),
+                        None,
+                        &filter,
+                        &non_unix_policy
+                    ),
+                    Err(atomic_repository::ObservationError::UnsupportedPlatform)
                 ));
                 assert_eq!(fs::read_dir(output.path()).unwrap().count(), 1);
             }
