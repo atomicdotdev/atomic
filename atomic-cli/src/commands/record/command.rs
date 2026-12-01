@@ -200,7 +200,7 @@ impl Command for Record {
         drop(repo);
         if let Some(hash) = recorded_hash {
             crate::commands::git::shadow::sync_git_projection_after_record(
-                &repo_root, &view_name, &hash,
+                &repo_root, &view_name, &hash, None,
             )?;
         }
 

@@ -917,8 +917,15 @@ fn classify_dirty_turn_git_transition(
 /// HEAD→index delta IS the recorded delta. Read-only; any git failure is
 /// conservatively a remainder (never claims exactness).
 fn worktree_has_remainder(repo_root: &Path) -> bool {
+    // `--untracked-files=all` overrides a user's `status.showUntrackedFiles`;
+    // `--no-optional-locks` keeps the stat refresh from rewriting the index.
     let Ok(output) = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ])
         .current_dir(repo_root)
         .output()
     else {
@@ -937,6 +944,275 @@ fn worktree_has_remainder(repo_root: &Path) -> bool {
         })
         .collect();
     !remainder_lines.is_empty()
+}
+
+/// Git's mode for a path that does not exist on one side of a diff.
+const GIT_ABSENT_MODE: &str = "000000";
+/// Git's mode for a regular, non-executable file.
+const GIT_REGULAR_MODE: &str = "100644";
+
+/// Whether `path` is Atomic-owned state that never projects into Git.
+fn is_atomic_private_path(path: &str) -> bool {
+    path == ".atomicignore" || path.starts_with(".atomic/") || path.starts_with(".vault/")
+}
+
+/// One path a Git commit changed relative to its parent.
+struct CommitPath {
+    path: String,
+    old_mode: String,
+    new_mode: String,
+}
+
+/// The paths `commit` changed relative to `parent`, or `None` when Git cannot
+/// say. Renames are reported as a delete plus an add, the way a turn sees them.
+fn commit_changed_paths(repo_root: &Path, parent: &str, commit: &str) -> Option<Vec<CommitPath>> {
+    let output = std::process::Command::new("git")
+        .args(["diff", "--raw", "--no-renames", "--no-abbrev", "-z"])
+        .args([parent, commit])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // `-z` records: ":<old mode> <new mode> <old oid> <new oid> <status>\0<path>\0".
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut fields = stdout.split('\0').filter(|field| !field.is_empty());
+    let mut paths = Vec::new();
+    while let Some(meta) = fields.next() {
+        let mut meta = meta.strip_prefix(':')?.split(' ');
+        let (old_mode, new_mode) = (meta.next()?, meta.next()?);
+        paths.push(CommitPath {
+            path: fields.next()?.to_string(),
+            old_mode: old_mode.to_string(),
+            new_mode: new_mode.to_string(),
+        });
+    }
+    Some(paths)
+}
+
+/// Why recording this turn would NOT reproduce `commit` exactly, or `None`
+/// when it would (CB-12A follow-up AC-8).
+///
+/// A clean Git worktree only proves "worktree == commit tree" in Git's terms.
+/// The recorder decides for itself what a turn contains: tracked changes in
+/// `status` (already narrowed by any ownership manifest) plus the untracked
+/// paths it will auto-add. A commit is exact only when those two sets are the
+/// same paths, and every path is a regular file Atomic projects faithfully.
+/// A new `.gitignore`, a `build/` output, an executable or a symlink in the
+/// commit therefore keeps the durable refusal instead of a partial record.
+fn managed_commit_selection_mismatch(
+    repo_root: &Path,
+    parent: &str,
+    commit: &str,
+    status: &RepositoryStatus,
+    untracked_paths: &[String],
+) -> Option<String> {
+    use atomic_repository::status::FileStatus;
+    use std::collections::BTreeSet;
+
+    let Some(changed) = commit_changed_paths(repo_root, parent, commit) else {
+        return Some("the commit's changed paths are unreadable".to_string());
+    };
+    if changed.is_empty() {
+        return Some("the commit changes no content".to_string());
+    }
+    for entry in &changed {
+        let regular = |mode: &str| mode == GIT_ABSENT_MODE || mode == GIT_REGULAR_MODE;
+        if !regular(&entry.old_mode) || !regular(&entry.new_mode) {
+            return Some(format!(
+                "'{}' is not a regular file in the commit (mode {} -> {})",
+                entry.path, entry.old_mode, entry.new_mode
+            ));
+        }
+    }
+    let committed: BTreeSet<&str> = changed.iter().map(|entry| entry.path.as_str()).collect();
+    let tracked: Vec<String> = status
+        .entries()
+        .iter()
+        .filter(|entry| !matches!(entry.status(), FileStatus::Clean | FileStatus::Untracked))
+        .map(|entry| entry.path().to_string_lossy().to_string())
+        .collect();
+    let recorded: BTreeSet<&str> = tracked
+        .iter()
+        .chain(untracked_paths.iter())
+        .map(String::as_str)
+        .filter(|path| !is_atomic_private_path(path))
+        .collect();
+    if let Some(path) = committed.difference(&recorded).next() {
+        return Some(format!(
+            "the commit changes '{path}', which this turn would not record"
+        ));
+    }
+    if let Some(path) = recorded.difference(&committed).next() {
+        return Some(format!(
+            "this turn would record '{path}', which the commit does not change"
+        ));
+    }
+    None
+}
+
+/// The durable refusal for a managed commit that Git calls exact but whose
+/// content is not what this turn would record.
+struct InexactManagedCommit {
+    operations: Vec<String>,
+    capture: Option<atomic_core::types::Hash>,
+    incomplete: IncompleteSession,
+}
+
+/// Build the refusal for a dirty turn whose Git transition was classified
+/// exact but whose recorded content would not be the commit's content.
+/// `None` when there is no exact managed commit or the content agrees.
+fn inexact_managed_commit_refusal(
+    repo_root: &Path,
+    options: &TurnRecordOptions<'_>,
+    git_transition: &Option<RecordedGitTransition>,
+    status: &RepositoryStatus,
+    untracked_paths: &[String],
+) -> Option<InexactManagedCommit> {
+    let transition = git_transition.as_ref()?;
+    let commit = transition.exact_commit_oid.as_deref()?;
+    let parent = options
+        .session
+        .boundary_start
+        .as_ref()
+        .and_then(|boundary| boundary.git.as_ref())
+        .and_then(|git| git.head_oid.as_deref())?;
+    let reason =
+        managed_commit_selection_mismatch(repo_root, parent, commit, status, untracked_paths)?;
+    log::warn!(
+        "Managed commit {} of session {} turn {} is not exactly the turn's content ({}); \
+         nothing is recorded and the commit stays in Git",
+        commit,
+        options.session.session_id,
+        options.turn_number,
+        reason
+    );
+    let incomplete = IncompleteSession::new(
+        format!(
+            "Managed commit captured and authenticated, but it is not exactly this turn's \
+             recorded content ({reason}); nothing was recorded. The commit stays in Git: run \
+             'atomic git shim reconcile' to import it (RFC §19 Q2, allow-as-incomplete)"
+        ),
+        Vec::<String>::new(),
+        String::new(),
+        SessionIncompleteOrigin::ManagedCaptureAwaitingReassembly,
+    )
+    .with_unbound_commits(vec![commit.to_string()]);
+    Some(InexactManagedCommit {
+        operations: transition.operations.clone(),
+        capture: transition.capture,
+        incomplete,
+    })
+}
+
+/// The Git commit a managed turn ended on, when that commit is exactly the
+/// turn's work (CB-12A follow-up AC-8, the exact separable case).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExactManagedCommit {
+    /// The commit Git HEAD is detached at when the turn ends.
+    pub commit_oid: String,
+    /// HEAD when the turn started: the commit the turn's work builds on.
+    pub parent_oid: String,
+}
+
+/// Decide, before the turn is recorded, whether the in-flight turn of
+/// `session` ends on a commit that [`record_turn`] will classify as
+/// `ManagedGitCommitCaptured` (exact).
+///
+/// This is the same authority the recorder applies afterwards, evaluated
+/// early so an enrolled workspace can let the turn through its boundary
+/// guard: both turn boundaries sit on a detached HEAD (the session's Draft
+/// view), HEAD moved to a different tree, the latest commit-time capture
+/// authenticates for this session, turn, working copy, parent HEAD and
+/// committed tree, the worktree carries no remainder beyond the commit, and
+/// the content the recorder would pick up is exactly the commit's content.
+/// Anything less returns `None` and the durable refusal stands (RFC §19 Q2,
+/// allow-as-incomplete). The recorder repeats the content check with its
+/// ownership manifest before it writes anything.
+pub fn exact_managed_commit_at_turn_end(
+    repo: &atomic_repository::Repository,
+    repo_root: &Path,
+    session: &crate::turn::session::AgentSession,
+) -> Option<ExactManagedCommit> {
+    let turn = session.turn_count.saturating_add(1);
+    let boundary_start = session.boundary_start.as_ref()?;
+    let start_git = boundary_start.git.as_ref()?;
+    let boundary_end = capture_turn_boundary(repo, repo_root, &session.session_id, turn)?;
+    let end_git = boundary_end.git.as_ref()?;
+
+    // A Draft session view is projected onto a detached HEAD (RFC §8.1). A
+    // commit that moved a branch, or switched branches, is not this case.
+    if start_git.head_symref.is_some() || end_git.head_symref.is_some() {
+        return None;
+    }
+    if boundary_start.working_copy != boundary_end.working_copy {
+        return None;
+    }
+    let parent_oid = start_git.head_oid.clone()?;
+    let commit_oid = end_git.head_oid.clone()?;
+    if parent_oid == commit_oid || start_git.head_tree == end_git.head_tree {
+        return None;
+    }
+
+    let capture = crate::turn::capture::verify_capture(
+        &sessions_dir_for(repo_root),
+        session,
+        turn,
+        &boundary_end.working_copy,
+        Some(parent_oid.as_str()),
+        end_git.head_tree.as_deref(),
+        boundary_start.at,
+    );
+    match capture {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(error) => {
+            log::warn!(
+                "Commit-time capture failed authentication for session {} turn {}: {}",
+                session.session_id,
+                turn,
+                error
+            );
+            return None;
+        }
+    }
+    if worktree_has_remainder(repo_root) {
+        return None;
+    }
+
+    let working_copy = repo.require_working_copy_id().ok()?;
+    let status = repo
+        .status(
+            working_copy,
+            atomic_repository::status::StatusOptions::fast().with_untracked(true),
+        )
+        .ok()?;
+    let untracked_paths: Vec<String> = status
+        .untracked()
+        .map(|entry| entry.path().to_string_lossy().to_string())
+        .filter(|path| !should_ignore_untracked(path))
+        .collect();
+    if let Some(reason) = managed_commit_selection_mismatch(
+        repo_root,
+        &parent_oid,
+        &commit_oid,
+        &status,
+        &untracked_paths,
+    ) {
+        log::info!(
+            "Managed commit {} of session {} turn {} is not exact: {}",
+            commit_oid,
+            session.session_id,
+            turn,
+            reason
+        );
+        return None;
+    }
+    Some(ExactManagedCommit {
+        commit_oid,
+        parent_oid,
+    })
 }
 
 /// Build a `ChangeHeader` for an agent turn.///
@@ -1241,6 +1517,30 @@ pub fn record_turn(
         .map(|e| e.path().to_string_lossy().to_string())
         .filter(|p| !should_ignore_untracked(p))
         .collect();
+
+    // CB-12A AC-8: "exact" must also hold on Atomic's side. The transition
+    // was classified exact from Git's view alone (verified capture, no
+    // worktree remainder); the content this turn is about to record is only
+    // the commit's content when the two path sets agree. If they do not,
+    // refuse BEFORE adding or recording: a partial record beside a commit it
+    // does not match would leave both sides moved with nothing to reconcile.
+    if let Some(refusal) = inexact_managed_commit_refusal(
+        repo_root,
+        options,
+        &git_transition,
+        &status,
+        &untracked_paths,
+    ) {
+        return Ok(TurnRecordResult::Classified(ClassifiedTurn {
+            outcome: ManagedTurnOutcome::RepositoryOperations {
+                operations: refusal.operations,
+                capture: refusal.capture,
+            },
+            boundary_start: options.session.boundary_start.clone(),
+            boundary_end: dirty_boundary_end,
+            incomplete: Some(refusal.incomplete),
+        }));
+    }
 
     // Drop the read-only handle before opening with write access.
     // This ensures we don't hold two database handles simultaneously.

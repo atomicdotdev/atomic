@@ -809,7 +809,22 @@ pub(crate) fn sync_git_projection_after_record(
     repo_root: &Path,
     view: &str,
     change_hash: &atomic_core::types::Hash,
+    managed_commit: Option<&str>,
 ) -> CliResult<()> {
+    // CB-12A AC-8: the turn ended on the agent's own exact commit. That
+    // commit already is the recorded state's projection, so it is adopted
+    // instead of minting a second commit beside it. A commit that does not
+    // qualify after all falls through to the ordinary projection.
+    if let Some(commit) = managed_commit {
+        if adopt_detached_head_as_projection(repo_root, view, Some(commit))? {
+            return Ok(());
+        }
+        log::warn!(
+            "managed commit {commit} is not the exact projection of view '{view}'; \
+             projecting the recorded state as its own commit instead (the agent's commit \
+             stays reachable through the reflog)"
+        );
+    }
     let git_repo = match GitRepository::open(repo_root) {
         Ok(repo) => repo,
         Err(_) => return Ok(()),
@@ -1379,6 +1394,157 @@ pub(crate) fn project_view_to_git_with_conflicts(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RecordProjectionMetadata {
     pub change_hash: atomic_core::types::Hash,
+}
+
+/// The commit to adopt as a Draft view's projection, if it qualifies.
+///
+/// Adoption keeps the commit (message, author and all) as Git history and
+/// only moves Atomic's bookkeeping onto it, so every condition is checked
+/// against live Git state: HEAD is detached exactly at the commit, the commit
+/// is the single direct child of the view's current projection, its tree is
+/// byte-for-byte the verified projection of the recorded state, and the index
+/// already holds that tree (staged content is never overwritten by an
+/// adoption). Anything else returns `None`.
+fn adoptable_managed_commit<'repo>(
+    git_repo: &'repo GitRepository,
+    view_ref: &str,
+    managed_commit: git2::Oid,
+    projected_tree: git2::Oid,
+) -> Option<git2::Commit<'repo>> {
+    if !git_repo.head_detached().unwrap_or(false) {
+        return None;
+    }
+    if git_repo.head().ok()?.target()? != managed_commit {
+        return None;
+    }
+    let commit = git_repo.find_commit(managed_commit).ok()?;
+    let projection = git_repo.find_reference(view_ref).ok()?.target()?;
+    if commit.parent_count() != 1 || commit.parent_id(0).ok()? != projection {
+        return None;
+    }
+    if commit.tree_id() != projected_tree {
+        return None;
+    }
+    let tree = commit.tree().ok()?;
+    let staged = git_repo.diff_tree_to_index(Some(&tree), None, None).ok()?;
+    (staged.deltas().len() == 0).then_some(commit)
+}
+
+/// Adopt the commit a Draft view's detached HEAD sits on as that view's
+/// projection commit, when it is exactly that projection (CB-12A AC-8).
+///
+/// Two callers reach this state. An agent turn that ended on its own exact
+/// `git commit` records the content first and then adopts the commit
+/// (`expected_commit` names it). `atomic git shim reconcile` adopts when both
+/// sides moved to the same content, which is what an interrupted adoption
+/// leaves behind (`expected_commit` is `None`).
+///
+/// Returns `Ok(false)` without touching anything when the commit does not
+/// qualify. On success the view's private ref, the mapping observation and
+/// the verified checkpoint all name the adopted commit. HEAD, the index and
+/// the worktree must already be at the commit, so none of them is written.
+pub(crate) fn adopt_detached_head_as_projection(
+    repo_root: &Path,
+    view: &str,
+    expected_commit: Option<&str>,
+) -> CliResult<bool> {
+    let Ok(git_repo) = GitRepository::open(repo_root) else {
+        return Ok(false);
+    };
+    if !shadow_sync_active(&git_repo) || !git_repo.head_detached().unwrap_or(false) {
+        return Ok(false);
+    }
+    let Some(head) = git_repo.head().ok().and_then(|head| head.target()) else {
+        return Ok(false);
+    };
+    if expected_commit.is_some_and(|expected| expected != head.to_string()) {
+        return Ok(false);
+    }
+    let repo = Repository::open(repo_root).map_err(CliError::Repository)?;
+    if !repo.shim_workspace_active().map_err(CliError::Repository)?
+        || super::checkpoint::read_checkpoint(repo_root)
+            .map_err(checkpoint_error_of)?
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let working_copy = repo
+        .require_working_copy_id()
+        .map_err(CliError::Repository)?;
+    if repo
+        .desired_view_name(working_copy)
+        .map_err(CliError::Repository)?
+        != view
+    {
+        return Ok(false);
+    }
+    let HeadPolicy::Draft { view_ref } = resolve_head_policy(&repo, &git_repo, view)? else {
+        return Ok(false);
+    };
+    let Some(shadow_lock) = repo
+        .try_lock_shadow_commit()
+        .map_err(CliError::Repository)?
+    else {
+        return Ok(false);
+    };
+
+    // The same input-validity and verification boundaries a minted
+    // projection passes: no conflict state, no marker text, and a worktree
+    // that is exactly the view's verified projection.
+    let discovered = GitRepository::discover(repo_root)
+        .map_err(|error| git_error(format!("cannot discover Git repository: {error}")))?;
+    let (policy, _) = current_conversion_policy(repo_root, &discovered)?;
+    if !matches!(
+        resolve_conflict_export(&repo, view, &policy, false)?,
+        ConflictExport::Clean
+    ) {
+        return Ok(false);
+    }
+    refuse_conflict_markers(&repo, &discovered, Some(&view_ref), repo_root, view)?;
+    let publication = verify_git_publication_mode(&repo, repo_root, view, false)?;
+    let Some(commit) =
+        adoptable_managed_commit(&git_repo, &view_ref, head, publication.git_tree_oid()?)
+    else {
+        return Ok(false);
+    };
+
+    publication.reobserve(&repo, repo_root)?;
+    projection_failpoint("ATOMIC_FAIL_PROJECTION_BEFORE_REF")?;
+    let adopted = to_core_oid(commit.id())?;
+    journal_projection_publication(
+        &repo,
+        &git_repo,
+        view,
+        &view_ref,
+        Some(atomic_core::operation::GitRefTarget::Direct(
+            adopted.clone(),
+        )),
+        Some(atomic_core::operation::GitRefTarget::Direct(
+            adopted.clone(),
+        )),
+        Vec::new(),
+        Some(commit.tree_id()),
+        Some(atomic_repository::ProjectionCheckpointPlan {
+            git_head_symref: None,
+            git_head: adopted,
+            git_tree: to_core_oid(commit.tree_id())?,
+        }),
+        Some(&shadow_lock),
+    )?;
+    drop(commit);
+    let verified_tip = super::ref_mapping::mapped_ref_tip(&git_repo, &repo, view);
+    super::ref_mapping::refresh_mapping_observation(
+        &repo,
+        working_copy,
+        &git_repo,
+        view,
+        verified_tip.as_deref(),
+        Some(&shadow_lock),
+    )?;
+    drop(shadow_lock);
+    drop(repo);
+    crate::commands::git::shim::refresh_checkpoint_if_aligned(repo_root)?;
+    Ok(true)
 }
 
 /// Git representation for the view being synchronized (RFC §8.1).
@@ -2366,7 +2532,7 @@ mod tests {
         drop(git);
         let view = current_view(root);
         let hash = atomic_core::types::Hash::of(b"recorded");
-        sync_git_projection_after_record(root, &view, &hash).unwrap();
+        sync_git_projection_after_record(root, &view, &hash, None).unwrap();
         assert!(!root.join(".atomic/bridge").exists());
         assert!(git_ref_count(root, "refs/atomic") == 0);
     }
@@ -2380,7 +2546,7 @@ mod tests {
         enroll_via_config(root);
         let view = current_view(root);
         let hash = atomic_core::types::Hash::of(b"recorded");
-        sync_git_projection_after_record(root, &view, &hash).unwrap();
+        sync_git_projection_after_record(root, &view, &hash, None).unwrap();
         assert!(!root.join(".atomic/bridge/workspace.json").exists());
         let log = std::fs::read_to_string(root.join(".atomic/hook-errors.log")).unwrap();
         assert!(log.contains("record-projection:unanchored"), "{log}");

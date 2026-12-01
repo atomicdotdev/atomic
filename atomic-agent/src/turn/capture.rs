@@ -51,7 +51,9 @@ pub struct ManagedCommitCapture {
     pub head_symref: Option<String>,
     /// Primary index digest at commit time (base32).
     pub index_digest: Option<String>,
-    /// Primary index tree at commit time, when readable.
+    /// Tree of the index Git commits from, when readable: the index named
+    /// by `GIT_INDEX_FILE` (`git commit -a` and partial commits use a
+    /// temporary one), otherwise the primary index.
     pub index_tree: Option<String>,
     /// Git's reported in-progress operation state.
     pub repository_state: String,

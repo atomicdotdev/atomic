@@ -742,6 +742,7 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
         &root,
         &view,
         &atomic_core::types::Hash::from_bytes(bytes),
+        None,
     )?;
     println!(
         "[{} {}/{}] {}",
