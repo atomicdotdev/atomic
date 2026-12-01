@@ -816,7 +816,7 @@ pub(crate) fn sync_git_projection_after_record(
     // instead of minting a second commit beside it. A commit that does not
     // qualify after all falls through to the ordinary projection.
     if let Some(commit) = managed_commit {
-        if adopt_detached_head_as_projection(repo_root, view, Some(commit))? {
+        if adopt_detached_head_as_projection(repo_root, view, commit)? {
             return Ok(());
         }
         log::warn!(
@@ -1430,14 +1430,36 @@ fn adoptable_managed_commit<'repo>(
     (staged.deltas().len() == 0).then_some(commit)
 }
 
+/// Finish an adoption that was recorded but not completed.
+///
+/// A turn that recorded its own commit and was interrupted before adopting
+/// it (a killed hook, a contended lock) leaves Git HEAD and the Atomic view
+/// at the same content with a stale checkpoint. The adoption resumes only
+/// when a session durably recorded a turn ending on exactly this commit and
+/// its commit-time capture still verifies. A foreign commit with the same
+/// tree has no such record and is left for the ordinary refusal.
+pub(crate) fn complete_interrupted_adoption(repo_root: &Path, view: &str) -> CliResult<bool> {
+    let head = GitRepository::open(repo_root)
+        .ok()
+        .filter(|git_repo| git_repo.head_detached().unwrap_or(false))
+        .and_then(|git_repo| git_repo.head().ok()?.target())
+        .map(|oid| oid.to_string());
+    let Some(head) = head else {
+        return Ok(false);
+    };
+    if !atomic_agent::record::recorded_turn_ended_on_managed_commit(repo_root, &head) {
+        return Ok(false);
+    }
+    adopt_detached_head_as_projection(repo_root, view, &head)
+}
+
 /// Adopt the commit a Draft view's detached HEAD sits on as that view's
 /// projection commit, when it is exactly that projection (CB-12A AC-8).
 ///
-/// Two callers reach this state. An agent turn that ended on its own exact
-/// `git commit` records the content first and then adopts the commit
-/// (`expected_commit` names it). `atomic git shim reconcile` adopts when both
-/// sides moved to the same content, which is what an interrupted adoption
-/// leaves behind (`expected_commit` is `None`).
+/// The caller names the commit it has evidence for: an agent turn that just
+/// recorded its own exact `git commit`, or
+/// [`complete_interrupted_adoption`] resuming one. A commit is never adopted
+/// on content equality alone.
 ///
 /// Returns `Ok(false)` without touching anything when the commit does not
 /// qualify. On success the view's private ref, the mapping observation and
@@ -1446,7 +1468,7 @@ fn adoptable_managed_commit<'repo>(
 pub(crate) fn adopt_detached_head_as_projection(
     repo_root: &Path,
     view: &str,
-    expected_commit: Option<&str>,
+    expected_commit: &str,
 ) -> CliResult<bool> {
     let Ok(git_repo) = GitRepository::open(repo_root) else {
         return Ok(false);
@@ -1457,7 +1479,7 @@ pub(crate) fn adopt_detached_head_as_projection(
     let Some(head) = git_repo.head().ok().and_then(|head| head.target()) else {
         return Ok(false);
     };
-    if expected_commit.is_some_and(|expected| expected != head.to_string()) {
+    if expected_commit != head.to_string() {
         return Ok(false);
     }
     let repo = Repository::open(repo_root).map_err(CliError::Repository)?;

@@ -1215,6 +1215,68 @@ pub fn exact_managed_commit_at_turn_end(
     })
 }
 
+/// Whether some session durably recorded a turn that ended on `commit_oid`
+/// as its own managed commit.
+///
+/// This is the evidence an interrupted adoption leaves behind: the turn's
+/// outcome entry (content recorded, turn boundaries persisted) plus the
+/// commit-time capture, which must still authenticate against those
+/// boundaries. Content equality alone is never enough — a foreign commit
+/// with the same tree has no such record and stays unexplained.
+pub fn recorded_turn_ended_on_managed_commit(repo_root: &Path, commit_oid: &str) -> bool {
+    let sessions_dir = sessions_dir_for(repo_root);
+    let sessions = match crate::turn::session::SessionStore::new(&sessions_dir)
+        .and_then(|store| store.list_sessions())
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            log::debug!("cannot list sessions for managed-commit evidence: {error}");
+            return false;
+        }
+    };
+    sessions.iter().any(|session| {
+        session.incomplete().is_none()
+            && session.turn_outcomes.iter().any(|entry| {
+                turn_recorded_managed_commit(&sessions_dir, session, entry, commit_oid)
+            })
+    })
+}
+
+/// Whether one persisted turn outcome is a recorded content turn that ended
+/// on `commit_oid` with a capture that still verifies for it.
+fn turn_recorded_managed_commit(
+    sessions_dir: &Path,
+    session: &crate::turn::session::AgentSession,
+    entry: &crate::turn::session::TurnOutcomeEntry,
+    commit_oid: &str,
+) -> bool {
+    let recorded = matches!(
+        &entry.outcome,
+        ManagedTurnOutcome::ContentChanges { durable, .. } if !durable.is_empty()
+    );
+    let (Some(start), Some(end)) = (&entry.boundary_start, &entry.boundary_end) else {
+        return false;
+    };
+    let (Some(start_git), Some(end_git)) = (&start.git, &end.git) else {
+        return false;
+    };
+    if !recorded || end_git.head_oid.as_deref() != Some(commit_oid) {
+        return false;
+    }
+    matches!(
+        crate::turn::capture::verify_capture(
+            sessions_dir,
+            session,
+            entry.turn,
+            &end.working_copy,
+            start_git.head_oid.as_deref(),
+            end_git.head_tree.as_deref(),
+            start.at,
+        ),
+        Ok(Some(_))
+    )
+}
+
 /// Build a `ChangeHeader` for an agent turn.///
 /// The message is built from the file changes and prompt context:
 /// - Good prompt: `"Fix the authentication bug in login.rs"`

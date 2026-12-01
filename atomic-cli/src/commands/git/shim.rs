@@ -1369,19 +1369,20 @@ pub(crate) fn reconcile_transaction_budgeted(
         }
         ReconcileDirection::Diverged => {
             // CB-12A AC-8 recovery: both sides moved, but to the same
-            // content — a Draft whose detached HEAD is the single child of
-            // its projection and whose tree is exactly the view's verified
-            // projection. That is what an agent turn leaves when it recorded
-            // its own commit and was interrupted before adopting it. Nothing
-            // diverged; the commit is adopted as the projection. Anything
-            // else keeps the refusal below. Only a command boundary may move
-            // refs (RFC §11.2 rule 4).
+            // content, and a session durably recorded a turn ending on this
+            // exact commit with a capture that still verifies. That is what
+            // an agent turn leaves when it recorded its own commit and was
+            // interrupted before adopting it. Nothing diverged; the commit
+            // is adopted as the projection. Anything else — including a
+            // foreign commit that merely has the same tree — keeps the
+            // refusal below. Only a command boundary may move refs (RFC
+            // §11.2 rule 4).
             if budget.allows_projection() {
                 let view = current.view.clone();
                 drop(git);
                 drop(repo);
                 drop(workspace);
-                match super::shadow::adopt_detached_head_as_projection(root, &view, None) {
+                match super::shadow::complete_interrupted_adoption(root, &view) {
                     Ok(true) => {
                         print_success(
                             "Adopted Git HEAD as the projection of the current Atomic view",

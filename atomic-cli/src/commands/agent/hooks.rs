@@ -686,11 +686,10 @@ fn exact_managed_commit_at(
 
 /// Finish an adoption an earlier hook recorded but could not complete.
 ///
-/// A turn that recorded its own commit and was interrupted before adopting
-/// it (a killed hook, a contended lock) leaves Git HEAD and the Atomic view
-/// at the same content with a stale checkpoint. That is not a divergence:
-/// the next agent boundary completes the adoption exactly as `atomic git
-/// shim reconcile` would. Returns whether the workspace was re-anchored.
+/// The next agent boundary completes it exactly as `atomic git shim
+/// reconcile` would, and under the same evidence: a recorded turn that ended
+/// on this commit with a verifying capture. Returns whether the workspace
+/// was re-anchored.
 fn recover_interrupted_adoption(repository_root: &std::path::Path) -> bool {
     let view = Repository::open_readonly(repository_root).and_then(|repository| {
         let working_copy = repository.require_working_copy_id()?;
@@ -703,11 +702,7 @@ fn recover_interrupted_adoption(repository_root: &std::path::Path) -> bool {
             return false;
         }
     };
-    match crate::commands::git::shadow::adopt_detached_head_as_projection(
-        repository_root,
-        &view,
-        None,
-    ) {
+    match crate::commands::git::shadow::complete_interrupted_adoption(repository_root, &view) {
         Ok(adopted) => adopted,
         Err(error) => {
             log::debug!("hooks: detached HEAD is not adoptable as '{view}': {error}");
