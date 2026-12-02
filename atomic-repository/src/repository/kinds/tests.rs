@@ -281,8 +281,13 @@ fn kinds_validate_repository_problem_codes() {
         &format!("kinds/orphan/{UID}.md"),
         &adr_instance(UID, ""),
     );
-    // STRAY_FILE in every shape.
-    let lower = format!("kinds/adr/{}.md", UID.to_lowercase());
+    // STRAY_FILE in every shape. The lowercase ULID must not fold onto an
+    // instance already in `kinds/adr/`: on a case-insensitive filesystem
+    // (macOS, Windows) writing it would overwrite that instance instead.
+    let lower = format!(
+        "kinds/adr/{}.md",
+        "01JD8ZK3M6W2Q4V7X9B5N1C3TV".to_lowercase()
+    );
     for stray in [
         "kinds/README.md",
         "kinds/adr/notes.txt",
