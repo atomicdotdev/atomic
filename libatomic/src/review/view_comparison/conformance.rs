@@ -19,6 +19,9 @@ pub struct Conformance {
     pub changes: Vec<GovernanceChange>,
     pub criteria: Vec<ComparedCriterion>,
     pub diagnostics: Vec<String>,
+    /// Existing signed source-intent reviews applicable to this exact state.
+    /// Empty entries expose missing/stale coverage, never inferred approval.
+    pub approved_reviews: BTreeMap<String, Vec<String>>,
     // Required wire leases: dropping these during AST transport must not turn
     // stale current-intent evidence into an apparently valid HTML export.
     current_sources: BTreeMap<String, String>,
@@ -303,15 +306,32 @@ fn collect_sources(
     });
     result.diagnostics.extend(current.diagnostics);
     let mut current_definitions = Vec::new();
+    let mut source_intents = Vec::new();
     let mut plans = BTreeMap::<String, BTreeSet<String>>::new();
     let mut candidates = BTreeSet::new();
     for intent in current.intents {
         candidates.insert(intent.row.path.clone());
         if let Some(definition) = intent.definition {
+            if definition.node.kind != "review" {
+                source_intents.push(definition.node.id.clone());
+            }
             plans.entry(definition.node.id.clone()).or_default();
             current_definitions.push(definition);
         }
         result.intents.push(intent.row);
+    }
+    result.approved_reviews = repo
+        .review_coverage(sources.after, &source_intents)
+        .map_err(CliError::Repository)?;
+    for intent in &result.intents {
+        if intent.status != "icebox"
+            && result
+                .approved_reviews
+                .get(&intent.id)
+                .is_some_and(Vec::is_empty)
+        {
+            result.diagnostics.push(format!("{}: {} with no applicable signed source-intent review; view validation does not approve it", intent.human_key, intent.status));
+        }
     }
     for (hash, direction) in new
         .difference(&old)
@@ -628,6 +648,21 @@ impl Conformance {
         if let Some(scope) = &self.scope {
             if current_scope(repo, &scope.view)?.hash != scope.current_inventory_hash {
                 return Err(CliError::InvalidArgument {message:"View-scoped intent catalogue changed during review/export; retry without stale context".into()});
+            }
+            if !self.approved_reviews.is_empty()
+                && repo
+                    .review_coverage(
+                        &scope.view,
+                        &self.approved_reviews.keys().cloned().collect::<Vec<_>>(),
+                    )
+                    .map_err(CliError::Repository)?
+                    != self.approved_reviews
+            {
+                return Err(CliError::InvalidArgument {
+                    message:
+                        "Source-intent review coverage changed during view validation/export; retry"
+                            .into(),
+                });
             }
         }
         for (reference, hash) in &self.current_sources {

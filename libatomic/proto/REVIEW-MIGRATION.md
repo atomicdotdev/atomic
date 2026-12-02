@@ -1,5 +1,9 @@
 # Review service migration
 
+The complete CLI workflow is now available alongside generation. See
+[REVIEW-API.md](REVIEW-API.md) for rendering, source preparation/open/get, explicit
+local approval, historical inspection, cleanup, Node integration and retry fences.
+
 `ReviewService.GenerateReview` **replaces** `TriageService.GenerateTriageReview`.
 The old RPC and report messages are removed, not retained as parallel endpoints.
 The active protocol revision is **3**; update bindings and transport negotiation

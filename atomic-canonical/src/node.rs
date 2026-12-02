@@ -226,6 +226,13 @@ pub struct Task {
     /// widened. See [`Satisfies`] for why the shape is preserved, not normalized.
     #[serde(default, skip_serializing_if = "Satisfies::is_empty")]
     pub satisfies: Satisfies,
+    /// Exact source criterion/card judgment for criterion-first reviews only.
+    #[serde(
+        rename = "reviewCard",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_card: Option<crate::review_work::CardAssessment>,
 }
 
 /// A Data Integrity proof (`eddsa-jcs-2022`).
@@ -499,6 +506,7 @@ mod tests {
             task_status: "open".to_string(),
             touches_file: Vec::new(),
             satisfies: Satisfies::default(),
+            review_card: None,
         });
         assert_ne!(
             intent_substance_hash(&tasked),

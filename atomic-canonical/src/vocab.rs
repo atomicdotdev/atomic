@@ -119,6 +119,7 @@ pub const DIRECTIVE_NAMES: &[&str] = &[
     "memory", // container: carries a memory's body text
     "verification", // leaf: a typed, merkle-pinned verification record on an AC
     "review-subject", // pinned retained review evidence; not a work dependency
+    "review-card", // nested criterion/card judgment on a review task
 ];
 
 /// Inline directive names (`:name[label]{attrs}` inside running prose).

@@ -23,7 +23,7 @@ completion engine are load-bearing surfaces.
 
 ---
 
-## 1. Method inventory (105 RPCs / 16 services, contract revision 3)
+## 1. Method inventory (112 RPCs / 16 services, contract revision 3)
 
 | Service | RPCs | Scopes |
 |---|---|---|
@@ -40,7 +40,8 @@ completion engine are load-bearing surfaces.
 | SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject | all LOCAL |
 | GitInteropService | ImportFromGit, PreviewGitImport, PushToGit | LOCAL |
 | TriageService | ListTriageCandidates | BOTH |
-| ReviewService | GenerateReview | BOTH |
+| ReviewService | GenerateReview, RenderReview, PrepareSourceReview, GetReview, InspectReviews | BOTH |
+| ReviewService | OpenReview, ApproveReview, CancelReviewJob | LOCAL |
 | MaintenanceService | Repair, CheckRepository, ReindexWorkspace, CompactDatabase | LOCAL, BOTH, LOCAL, LOCAL |
 | ReactorService | Publish, PublishStream, Subscribe, Replay, CheckpointConsumer | all BOTH (contract draft) |
 
@@ -163,6 +164,13 @@ daemon, never the write queue.
 | `view list [-v] [--remote]` | direct-RW | ViewService.ListViews — `--remote` = same RPC with hosted authority (D7 routing) |
 | `triage candidates` | read-only | TriageService.ListTriageCandidates |
 | `review` / `triage review` migration alias | read-only | ReviewService.GenerateReview |
+| `review --html` / text projections | read-only | ReviewService.RenderReview |
+| `review publish --source ID --dry-run` | read-only | ReviewService.PrepareSourceReview |
+| `review publish --source ID` | local workspace mutation | PrepareSourceReview then OpenReview (exact pinned subject) |
+| read generated review | read-only | ReviewService.GetReview |
+| `review publish REVIEW --approve` | explicit local signing/workspace mutation | ReviewService.ApproveReview (confirmation and exact review revision) |
+| `review publish inspect` | read-only | ReviewService.InspectReviews |
+| `review publish --cancel UUID` | local credential cleanup/workspace mutation | ReviewService.CancelReviewJob |
 | `provenance show/trace` | direct-RW handle, read semantics | ProvenanceService.GetProvenance / ExportProvenance |
 | `query search/neighbors/callers/entities/graph/embed/enrich/reindex/plan/ask` | direct-RW | KnowledgeService.QueryGraph (oneof kind; plan + ask included) / MaintainKnowledgeGraph (embed/enrich/reindex) |
 | `query code` / `query index` | none (file index) | QueryGraph content_search reads a view-scoped index; local file-index construction remains client-side, never inside a read RPC |

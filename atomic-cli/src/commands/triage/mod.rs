@@ -40,7 +40,6 @@ impl Command for Triage {
         match &self.command {
             TriageCommands::Candidates(cmd) => cmd.run(),
             TriageCommands::Review(cmd) => cmd.run(),
-            TriageCommands::PublicationReview(cmd) => cmd.run(),
         }
     }
 }
@@ -61,8 +60,6 @@ pub enum TriageCommands {
     /// gates each reached intent, and emits a bounded CLI dashboard (default)
     /// or the full JSON worklist (`--json`). See this subcommand's examples.
     Review(TriageReview),
-    /// Prepare, sign, record or inspect an exact-scope retrospective review.
-    PublicationReview(publication_review::PublicationReviewCommand),
 }
 
 /// Compute the triage candidate set for a view relative to a target.

@@ -485,7 +485,7 @@ fn human_approval_allows_native_insert_while_coding_session_remains_open_and_una
     let path = f.root().join(format!(".vault/intents/{uid}/intent.md"));
     let scaffold = fs::read_to_string(&path).unwrap();
     let spine = scaffold.split(":::why").next().unwrap();
-    fs::write(&path, format!("{spine}:::why\nDeliver the greeting.\n:::\n:::acceptance-criterion{{#{uid}-ac-1 status=unmet}}\nThe greeting exists.\n:::\n:::task{{#{uid}-1 status=open criteria={uid}-ac-1}}\nImplement greeting.\n::file-ref{{path=greeting.txt}}\n:::\n")).unwrap();
+    fs::write(&path, format!("{spine}:::why\nDeliver the greeting.\n:::\n:::acceptance-criterion{{#{uid}-ac-1 status=unmet}}\nThe greeting exists.\n:::\n:::task{{#{uid}-1 status=open criteria={uid}-ac-1}}\nImplement greeting.\n::file-ref{{path=greeting.rs}}\n:::\n")).unwrap();
     f.run(&["vault", "sync"]);
     success(
         f.command()
@@ -495,12 +495,16 @@ fn human_approval_allows_native_insert_while_coding_session_remains_open_and_una
             .output()
             .unwrap(),
     );
-    fs::write(f.root().join("greeting.txt"), "Hello, reviewed world!\n").unwrap();
+    fs::write(
+        f.root().join("greeting.rs"),
+        "pub fn greeting() -> &'static str { \"Hello, reviewed world!\" }\n",
+    )
+    .unwrap();
     let done = fs::read_to_string(&path)
         .unwrap()
         .replace(
             "status=unmet",
-            "status=met verifiedBy=fixture evidence=observed-greeting",
+            "status=met verifiedBy=fixture evidence=greeting.rs",
         )
         .replace("status=open", "status=done");
     fs::write(path, done).unwrap();
@@ -512,7 +516,7 @@ fn human_approval_allows_native_insert_while_coding_session_remains_open_and_una
         .unwrap()
         .current_view()
         .to_string();
-    let review = prepare_review(&f, &source, &base);
+    let review = prepare_review(&f, &id);
     f.run(&["review", "publish", &review, "--approve"]);
     let store = SessionStore::for_repo(f.root()).unwrap();
     assert!(store.load(session).unwrap().unwrap().ended_at.is_none());
@@ -535,10 +539,10 @@ fn human_approval_allows_native_insert_while_coding_session_remains_open_and_una
     assert!(inserted.contains("Approved content verified"), "{inserted}");
     let repo = Repository::open_readonly(f.root()).unwrap();
     assert_eq!(
-        repo.get_file_content_on_view("greeting.txt", &base)
+        repo.get_file_content_on_view("greeting.rs", &base)
             .unwrap()
             .unwrap(),
-        b"Hello, reviewed world!\n"
+        b"pub fn greeting() -> &'static str { \"Hello, reviewed world!\" }\n"
     );
     assert!(store.load(session).unwrap().unwrap().ended_at.is_none());
     let (_, turns) = repo.get_session_ledger(session).unwrap().unwrap();
@@ -549,11 +553,10 @@ fn human_approval_allows_native_insert_while_coding_session_remains_open_and_una
     );
 }
 
-fn prepare_review(f: &Fixture, source: &str, target: &str) -> String {
-    let opened: serde_json::Value = serde_json::from_str(&f.run(&[
-        "review", "publish", "--from", source, "--to", target, "--json",
-    ]))
-    .unwrap();
+fn prepare_review(f: &Fixture, source_intent: &str) -> String {
+    let opened: serde_json::Value =
+        serde_json::from_str(&f.run(&["review", "publish", "--source", source_intent, "--json"]))
+            .unwrap();
     let review = opened["review"]["intent"].as_str().unwrap();
     let review_path = f
         .root()
@@ -570,6 +573,8 @@ fn prepare_review(f: &Fixture, source: &str, target: &str) -> String {
                 "status=unmet",
                 "status=met verifiedBy=fixture evidence=assessed-retained-report",
             )
+        } else if line.starts_with("::review-card{") {
+            line.replace("outcome=pending", "outcome=met rationale=\"Inspected this exact criterion against recorded source\" evidence=\"retained greeting source and card\"")
         } else if line.starts_with(":::task") && !human {
             line.replace("status=open", "status=done")
         } else {
@@ -599,31 +604,35 @@ fn human_only_review_approval_and_native_insertion_create_no_agent_session() {
     fs::write(&path, format!("{spine}:::why\nHuman-authored greeting.\n:::\n:::acceptance-criterion{{#{uid}-ac-1 status=unmet}}\nThe greeting exists.\n:::\n:::task{{#{uid}-1 status=open criteria={uid}-ac-1}}\nImplement greeting.\n:::\n")).unwrap();
     f.run(&["vault", "sync"]);
     f.run(&["intent", "update", &id, "--status", "in_progress"]);
-    fs::write(f.root().join("greeting.txt"), "Human-reviewed greeting.\n").unwrap();
+    fs::write(
+        f.root().join("greeting.rs"),
+        "pub fn greeting() -> &'static str { \"Human-reviewed greeting.\" }\n",
+    )
+    .unwrap();
     let done = fs::read_to_string(&path)
         .unwrap()
         .replace(
             "status=unmet",
-            "status=met verifiedBy=fixture evidence=written-greeting",
+            "status=met verifiedBy=fixture evidence=greeting.rs",
         )
         .replace("status=open", "status=done");
     fs::write(path, done).unwrap();
     f.run(&["vault", "sync"]);
     f.run(&["intent", "update", &id, "--status", "needs-review"]);
     f.run(&["intent", "attest", &id]);
-    f.run(&["add", "greeting.txt"]);
+    f.run(&["add", "greeting.rs"]);
     f.run(&["record", "--all", "-m", "Human-authored change"]);
     assert!(!f.root().join(".atomic/sessions").exists());
-    let review = prepare_review(&f, "human-work", &base);
+    let review = prepare_review(&f, &id);
     f.run(&["review", "publish", &review, "--approve"]);
     let inserted = f.run(&["insert", "view", "human-work", "--to", &base]);
     assert!(inserted.contains("Approved content verified"), "{inserted}");
     assert!(!f.root().join(".atomic/sessions").exists());
     let repo = Repository::open_readonly(f.root()).unwrap();
     assert_eq!(
-        repo.get_file_content_on_view("greeting.txt", &base)
+        repo.get_file_content_on_view("greeting.rs", &base)
             .unwrap()
             .unwrap(),
-        b"Human-reviewed greeting.\n"
+        b"pub fn greeting() -> &'static str { \"Human-reviewed greeting.\" }\n"
     );
 }

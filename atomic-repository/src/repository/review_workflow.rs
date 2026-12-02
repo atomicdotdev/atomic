@@ -1,7 +1,7 @@
 //! Directive-based review work, pinned evidence and coordinated human approval.
 //!
 //! Report generation is not approval. Only an explicit approval action signs the
-//! decision and advances the review and all its linked work in one transaction.
+//! decision and advances the review and its source intent in one transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,8 +17,35 @@ use serde_json::{json, Value};
 use super::{Repository, RepositoryError};
 use crate::intent_bridge as bridge;
 
+mod cards;
+use atomic_canonical::review_work::{CardOutcome, CriterionEvidence, ReviewWorklist};
+
+fn criterion_sources(node: &CanonicalNode, state: &str) -> Vec<CriterionEvidence> {
+    node.has_acceptance_criterion
+        .iter()
+        .map(|criterion| {
+            let mut anchors: Vec<_> = criterion.evidence.iter().cloned().collect();
+            anchors.extend(
+                criterion
+                    .verifications
+                    .iter()
+                    .filter(|v| v.scope == "ac" && v.observed_at_merkle == state)
+                    .filter_map(|v| v.reference.clone()),
+            );
+            CriterionEvidence {
+                intent: node.id.clone(),
+                criterion: criterion.id.clone(),
+                text: criterion.text.clone(),
+                anchors,
+            }
+        })
+        .collect()
+}
+
 pub const PREFIX: &str = "review-workflows/";
 const SCHEMA: &str = "atomic.review-workflow.v1";
+const CRITERION_SCHEMA: &str = "atomic.review-workflow.v2";
+const SOURCE_SCHEMA: &str = "atomic.review-workflow.v3";
 const REVIEW_TEMPLATE: &str = include_str!("../../vault/templates/review.md");
 
 fn refused(message: impl std::fmt::Display) -> RepositoryError {
@@ -39,7 +66,11 @@ pub(super) fn approval_hash(approval: &Value) -> Result<String, RepositoryError>
 /// Self-contained authentication, not an independent-review or trust-policy grant.
 pub(super) fn verified_approval(bytes: &[u8]) -> Result<Value, RepositoryError> {
     let value = atomic_canonical::jcs::admit_document(bytes).map_err(refused)?;
-    if value["schema"] != "atomic.review-approval.v1" || value["outcome"] != "approved" {
+    if !matches!(
+        value["schema"].as_str(),
+        Some("atomic.review-approval.v1" | "atomic.review-approval.v2")
+    ) || value["outcome"] != "approved"
+    {
         return Err(refused("unsupported approval document"));
     }
     let key = atomic_identity::keypair::PublicKey::from_base32(
@@ -53,6 +84,21 @@ pub(super) fn verified_approval(bytes: &[u8]) -> Result<Value, RepositoryError> 
         return Err(refused("approval identity/key mismatch"));
     }
     atomic_canonical::proof::verify_value(&value, &key).map_err(refused)?;
+    if value["schema"] == "atomic.review-approval.v2" {
+        let cards = value["criterionReviews"]
+            .as_array()
+            .filter(|cards| !cards.is_empty())
+            .ok_or_else(|| refused("criterion approval has no reviewed cards"))?;
+        if !value["coverageComplete"].is_boolean()
+            || cards.iter().any(|card| {
+                card["approvedBy"] != did
+                    || card["outcome"] != "met"
+                    || card["resultHash"] != atomic_canonical::review_work::digest(&card["result"])
+            })
+        {
+            return Err(refused("criterion/card approval bindings are inconsistent"));
+        }
+    }
     Ok(value)
 }
 
@@ -65,7 +111,7 @@ pub struct WorkPin {
     pub path: String,
 }
 
-/// Immutable evidence used to generate the review's editable Markdown checklist.
+/// Immutable evidence used to generate the source's criterion judgments.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewSubject {
@@ -81,9 +127,11 @@ pub struct ReviewSubject {
     pub work: Vec<WorkPin>,
     pub report_hash: String,
     pub report: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion_review: Option<ReviewWorklist>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OpenReview {
     pub intent: String,
     pub uid: String,
@@ -93,7 +141,7 @@ pub struct OpenReview {
     pub linked_intents: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ApprovalResult {
     pub review: String,
     pub approval: String,
@@ -188,6 +236,12 @@ impl ReviewSubject {
 
     /// No why/scope/constraint boilerplate: linked intents own their rationale.
     pub fn markdown(&self, uid: &str) -> Result<String, RepositoryError> {
+        if self.schema == SOURCE_SCHEMA {
+            return self.source_markdown(uid);
+        }
+        if self.criterion_review.is_some() {
+            return self.card_markdown(uid);
+        }
         let mut reviews = String::new();
         for work in &self.work {
             reviews.push_str(&format!("::ref{{to={} edge=reviews}}\n", work.intent));
@@ -236,92 +290,6 @@ impl ReviewSubject {
 }
 
 impl Repository {
-    /// Approve human review work and persist its vault-only working-copy updates.
-    ///
-    /// Refuses unrelated pending paths before approval. If finalization fails after
-    /// approval was retained, repeating the same request resumes without signing a
-    /// second approval. Insertion and push remain separate operations.
-    pub fn publish_review_approval(
-        &self,
-        id: &str,
-        identity: &Identity,
-        keypair: &KeyPair,
-        accepted_findings: &BTreeMap<String, String>,
-    ) -> Result<ApprovalResult, RepositoryError> {
-        let _boundary = self.lock_review_publication()?;
-        self.review_vault_pending_paths()?;
-        let result = self.approve_review_intent(id, identity, keypair, accepted_findings)?;
-        let paths = self.review_vault_pending_paths()?;
-        let working_copy = self.require_working_copy_id()?;
-        for entry in &paths {
-            if entry.status().is_untracked() {
-                self.add(
-                    working_copy,
-                    entry.path(),
-                    crate::tracking::TrackingOptions::default(),
-                )?;
-            }
-        }
-        if !paths.is_empty() {
-            let mut header = atomic_core::change::ChangeHeader::new(format!(
-                "chore: record vault updates for review {}",
-                result.review
-            ));
-            header
-                .authors
-                .push(atomic_core::change::Author::with_identity(
-                    identity.name.clone(),
-                    identity.email.clone(),
-                    identity.public_key_base32(),
-                ));
-            self.record(
-                working_copy,
-                header,
-                crate::record::RecordOptions::new()
-                    .paths(paths.iter().map(|entry| entry.path().to_string_lossy().into_owned()).collect())
-                    .detect_raw_renames(false)
-                    .sync_vault(false),
-            ).map_err(|error| refused(format!("approval retained, but recording vault updates failed: {error}; retry the same publish --approve command before insertion")))?;
-        }
-        // Unlike record's best-effort maintenance, synchronization is required
-        // here: never report publication success with a stale vault database.
-        self.vault_record_working_copy()?;
-        if !self.review_vault_pending_paths()?.is_empty() {
-            return Err(refused("approval retained, but vault files remain unrecorded; retry the same publish --approve command before insertion"));
-        }
-        Ok(result)
-    }
-
-    fn review_vault_pending_paths(
-        &self,
-    ) -> Result<Vec<crate::status::FileStatusEntry>, RepositoryError> {
-        let status = self.status(
-            self.require_working_copy_id()?,
-            crate::status::StatusOptions::default(),
-        )?;
-        let mut pending = Vec::new();
-        for entry in status
-            .entries()
-            .iter()
-            .filter(|entry| !entry.status().is_clean())
-        {
-            if !entry.path().starts_with(".vault") {
-                return Err(refused(format!(
-                    "pending changes outside .vault at {}; record or shelve unrelated work before publish --approve; nothing outside .vault is auto-recorded",
-                    entry.path().display()
-                )));
-            }
-            if entry.status().is_conflicted() {
-                return Err(refused(format!(
-                    "resolve vault conflict at {} before publish --approve",
-                    entry.path().display()
-                )));
-            }
-            pending.push(entry.clone());
-        }
-        Ok(pending)
-    }
-
     /// Retained approvals authenticate declarations, not reviewer independence.
     pub fn review_workflow_approvals(&self) -> Result<Vec<Value>, RepositoryError> {
         let mut approvals = Vec::new();
@@ -344,9 +312,98 @@ impl Repository {
         Ok(approvals)
     }
 
+    /// Read-only coverage from retained signed judgments, not new view judgments.
+    /// Content drift conservatively removes coverage; intent completion alone is
+    /// never evidence of approval. Historical signatures are not rewritten.
+    pub fn review_coverage(
+        &self,
+        view: &str,
+        intents: &[String],
+    ) -> Result<BTreeMap<String, Vec<String>>, RepositoryError> {
+        let mut coverage: BTreeMap<_, Vec<String>> =
+            intents.iter().map(|id| (id.clone(), Vec::new())).collect();
+        let policy = super::ConversionPolicy::new(atomic_core::operation::GitHashAlgorithm::Sha1);
+        let tree = self.project_tree(view, &policy).map_err(refused)?;
+        let content = application_content_hash(&tree)?;
+        for approval in self.review_workflow_approvals()? {
+            let subject = self.retained_review_subject(
+                approval["subject"]
+                    .as_str()
+                    .ok_or_else(|| refused("approval subject missing"))?,
+            )?;
+            subject.validate_card_approval(&approval)?;
+            if approval["reportHash"] != subject.report_hash
+                || subject.scope.project != self.project_id()?.to_urn()
+            {
+                return Err(refused(
+                    "approval report/project binding differs from retained evidence",
+                ));
+            }
+            let current_content = if subject.source_files_hash == content {
+                true
+            } else if approval["content_acceptance"].is_null() {
+                false
+            } else {
+                serde_json::from_value::<super::native_review::ContentAcceptance>(
+                    approval["content_acceptance"].clone(),
+                )
+                .map_err(refused)?
+                .matches_source(&subject.source_files_hash, &tree)?
+            };
+            if !current_content || approval["coverageComplete"] == false {
+                continue;
+            }
+            let completed: BTreeMap<String, String> =
+                serde_json::from_value(approval["completed"].clone()).map_err(refused)?;
+            for work in &subject.work {
+                let Some(reviews) = coverage.get_mut(&work.intent) else {
+                    continue;
+                };
+                let inputs = bridge::read_intent(self, &work.key)?;
+                if inputs.frontmatter["status"] == "done"
+                    && completed.get(&work.key) == Some(&bridge::source_content_hash(&inputs))
+                {
+                    reviews.push(digest(&approval)?);
+                }
+            }
+        }
+        for reviews in coverage.values_mut() {
+            reviews.sort();
+            reviews.dedup();
+        }
+        Ok(coverage)
+    }
+
     /// Freeze a report produced by the same review command, without signing or
     /// completing work. Caller holds `lock_review_publication` across generation.
     pub fn prepare_review_subject(&self, report: Value) -> Result<ReviewSubject, RepositoryError> {
+        self.prepare_review_subject_for(report, None)
+    }
+
+    /// Bind recorded evidence to the explicitly selected source intent. Snapshot
+    /// evidence supports human-authored work without inventing agent governance.
+    pub fn prepare_source_review_subject(
+        &self,
+        source: &str,
+        report: Value,
+    ) -> Result<ReviewSubject, RepositoryError> {
+        self.prepare_review_subject_for(report, Some(source))
+    }
+
+    fn prepare_review_subject_for(
+        &self,
+        report: Value,
+        source: Option<&str>,
+    ) -> Result<ReviewSubject, RepositoryError> {
+        if source.is_none()
+            && (matches!(
+                report["selection"]["kind"].as_str(),
+                Some("view" | "view_comparison")
+            ) || !report["view_snapshot"].is_null()
+                || report["view_comparison"]["files"].is_array())
+        {
+            return Err(refused("view review validates intent state and review coverage; select one source intent to open review work"));
+        }
         let scope: ReviewScope =
             serde_json::from_value(report["graph"]["scope"].clone()).map_err(refused)?;
         if scope.project != self.project_id()?.to_urn() {
@@ -364,23 +421,17 @@ impl Repository {
             return Err(refused("report scope is stale"));
         }
         let mut ids = BTreeSet::new();
-        for criterion in report["graph"]["criteria"].as_array().into_iter().flatten() {
-            if let Some(id) = criterion["intent"].as_str() {
-                ids.insert(id.to_string());
-            }
-        }
-        // Whole-view conformance includes intents whose criteria have no graph finding.
-        for section in [
-            &report["view_snapshot"]["conformance"],
-            &report["view_comparison"]["conformance"],
-        ] {
-            for criterion in section["criteria"].as_array().into_iter().flatten() {
+        if let Some(source) = source {
+            ids.insert(bridge::lift(&bridge::read_intent(self, source)?)?.id);
+        } else {
+            for criterion in report["graph"]["criteria"].as_array().into_iter().flatten() {
                 if let Some(id) = criterion["intent"].as_str() {
                     ids.insert(id.to_string());
                 }
             }
         }
         let mut work = Vec::new();
+        let mut criterion_evidence = Vec::new();
         for id in ids {
             let key =
                 self.resolve_intent_key(id.strip_prefix("urn:atomic:intent:").unwrap_or(&id))?;
@@ -422,6 +473,7 @@ impl Repository {
             let mut ready = node.clone();
             ready.status = "done".into();
             validate_unsigned(&ready)?;
+            criterion_evidence.extend(criterion_sources(&node, &scope.view_state));
             work.push(WorkPin {
                 key: key.clone(),
                 intent: node.id,
@@ -433,6 +485,9 @@ impl Repository {
         }
         if work.is_empty() {
             return Err(refused("report has no linked needs-review work intents; do not infer ownership from shared file paths"));
+        }
+        if work.len() != 1 {
+            return Err(refused("review work requires exactly one source intent; review each source intent against its original acceptance criteria"));
         }
         work.sort_by(|a, b| a.intent.cmp(&b.intent));
         let target = report["view_comparison"]["to"]["view"]
@@ -458,8 +513,9 @@ impl Repository {
             .as_ref()
             .map(|(view, _, _)| self.review_source_files_hash(view))
             .transpose()?;
+        let criterion_review = Some(ReviewWorklist::for_intent(&report, criterion_evidence));
         Ok(ReviewSubject {
-            schema: SCHEMA.into(),
+            schema: SOURCE_SCHEMA.into(),
             scope,
             members,
             source_files_hash,
@@ -468,6 +524,7 @@ impl Repository {
             work,
             report_hash: digest(&report)?,
             report,
+            criterion_review,
         })
     }
 
@@ -478,14 +535,30 @@ impl Repository {
         subject: &ReviewSubject,
     ) -> Result<OpenReview, RepositoryError> {
         let _boundary = self.review_evidence_lock()?;
+        if subject.schema != SOURCE_SCHEMA || subject.work.len() != 1 {
+            return Err(refused("historical review subjects are retained for verification, not new review generation; select one source intent"));
+        }
         self.check_review_subject(subject)?;
-        if serde_json::to_value(self.prepare_review_subject(subject.report.clone())?)
+        if subject
+            .criterion_review
+            .as_ref()
+            .is_some_and(|plan| plan.cards.is_empty())
+        {
+            return Err(refused("no constructible evidence-linked cards to review; inspect the separate coverage diagnostics"));
+        }
+        if subject.criterion_review.is_some()
+            && serde_json::to_value(
+                self.prepare_source_review_subject(&subject.work[0].key, subject.report.clone())?,
+            )
             .map_err(refused)?
-            != serde_json::to_value(subject).map_err(refused)?
+                != serde_json::to_value(subject).map_err(refused)?
         {
             return Err(refused(
                 "review subject differs from its report and current linked work",
             ));
+        }
+        if subject.criterion_review.is_none() {
+            self.retained_review_subject(&subject.urn()?)?;
         }
         let hash = subject.hash()?;
         // Repeated publication of the exact snapshot resumes the same open work.
@@ -494,7 +567,8 @@ impl Repository {
                 continue;
             }
             let inputs = bridge::read_intent(self, &key)?;
-            if bridge::lift(&inputs)?
+            let existing = bridge::lift(&inputs)?;
+            if existing
                 .depends_on
                 .iter()
                 .any(|r| r.edge == "reviewSubject" && r.to == subject.urn().unwrap_or_default())
@@ -508,15 +582,19 @@ impl Repository {
                     linked_intents: subject.work.iter().map(|w| w.key.clone()).collect(),
                 });
             }
+            if existing.depends_on.iter().any(|reference| {
+                reference.edge == "reviews" && reference.to == subject.work[0].intent
+            }) {
+                return Err(refused(format!("source intent already has open review {key}; resolve or icebox that stale review before generating another")));
+            }
         }
         let path = format!("{PREFIX}{hash}/subject.md");
         let bytes = serde_json::to_vec(subject).map_err(refused)?;
         self.vault_store(&path, VaultEntryType::ToolResult, bytes, "{}".into())?;
         let created = self.vault_intent_create(super::IntentCreateOptions {
             title: format!(
-                "Review {} linked intent(s) on {}",
-                subject.work.len(),
-                subject.scope.view
+                "Review {} against its original acceptance criteria",
+                subject.work[0].key
             ),
             priority: None,
             assignee: None,
@@ -582,7 +660,10 @@ impl Repository {
             serde_json::from_slice(&entry.content_bytes).map_err(refused)?;
         if subject.hash()? != hash
             || subject.report_hash != digest(&subject.report)?
-            || subject.schema != SCHEMA
+            || !matches!(
+                (subject.schema.as_str(), subject.criterion_review.is_some()),
+                (SCHEMA, false) | (CRITERION_SCHEMA | SOURCE_SCHEMA, true)
+            )
         {
             return Err(refused("retained review evidence hash/schema mismatch"));
         }
@@ -598,7 +679,21 @@ impl Repository {
                 "recorded source bytes, names or attributes changed; a new review is required",
             ));
         }
+        let mut source_context = BTreeSet::new();
+        if subject.schema == SOURCE_SCHEMA {
+            for work in &subject.work {
+                source_context.insert(work.intent.clone());
+                let source = bridge::lift(&bridge::read_intent(self, &work.key)?)?;
+                source_context.extend(source.depends_on.into_iter().map(|reference| reference.to));
+            }
+        }
         for (id, hash) in &subject.scope.intent_sources {
+            // Unreferenced intents in a supporting snapshot remain pinned historical
+            // context. Their approval/status transitions are not this source's
+            // judgments and must not force redundant source reviews.
+            if subject.schema == SOURCE_SCHEMA && !source_context.contains(id) {
+                continue;
+            }
             let inputs =
                 bridge::read_intent(self, id.strip_prefix("urn:atomic:intent:").unwrap_or(id))?;
             if bridge::source_content_hash(&inputs) != *hash {
@@ -625,6 +720,7 @@ impl Repository {
                 }
             }
         }
+        let mut sources = Vec::new();
         for work in &subject.work {
             let inputs = bridge::read_intent(self, &work.key)?;
             if bridge::source_content_hash(&inputs) != work.source_hash {
@@ -633,8 +729,25 @@ impl Repository {
                     work.key
                 )));
             }
-            if bridge::lift(&inputs)?.status != "needs-review" {
+            let source_node = bridge::lift(&inputs)?;
+            sources.extend(criterion_sources(&source_node, &subject.scope.view_state));
+            if source_node.status != "needs-review" {
                 return Err(refused("linked work is no longer needs-review"));
+            }
+        }
+        if let Some(plan) = &subject.criterion_review {
+            let expected = if subject.schema == SOURCE_SCHEMA {
+                if subject.work.len() != 1 {
+                    return Err(refused("source review must bind exactly one intent"));
+                }
+                ReviewWorklist::for_intent(&subject.report, sources)
+            } else {
+                ReviewWorklist::construct(&subject.report, sources)
+            };
+            if *plan != expected {
+                return Err(refused(
+                    "criterion worklist differs from its report and pinned source intent evidence",
+                ));
             }
         }
         Ok(())
@@ -732,6 +845,7 @@ impl Repository {
         if definition(&node)? != definition(&expected)? {
             return Err(refused("review subject, links, tasks or criterion definitions changed; regenerate the review rather than remove required checks"));
         }
+        let card_approvals = subject.card_approvals(&node, &did)?;
         // The agent completes evidence checks; this action alone supplies the
         // human approval and additional high/critical acceptance checks.
         let human_suffix = |id: &str| {
@@ -767,6 +881,9 @@ impl Repository {
             }
         }
         for task in &mut reviewed.has_task {
+            if let Some(card) = &mut task.review_card {
+                card.approved_by = Some(did.clone());
+            }
             if human_suffix(&task.id) {
                 task.task_status = "done".into();
             }
@@ -776,6 +893,13 @@ impl Repository {
         inputs.frontmatter.insert("approvedBy".into(), json!(did));
         let mut candidates = vec![(key.clone(), path.clone(), old, inputs)];
         for work in &subject.work {
+            if subject
+                .criterion_review
+                .as_ref()
+                .is_some_and(|plan| !plan.completely_covers(&work.intent))
+            {
+                continue;
+            }
             let old = self.vault_intent_show(&work.key)?;
             let mut inputs = bridge::inputs_from_entry(&old)?;
             // Preserve implementation authorship and its original signed revision.
@@ -936,16 +1060,28 @@ impl Repository {
                 }
             })
             .collect::<Vec<_>>();
-        let content_acceptance = self.review_content_acceptance(&subject)?;
+        let coverage_complete = subject.criterion_review.as_ref().is_none_or(|plan| {
+            subject
+                .work
+                .iter()
+                .all(|work| plan.completely_covers(&work.intent))
+        });
+        let content_acceptance = if coverage_complete {
+            self.review_content_acceptance(&subject)?
+        } else {
+            None
+        };
         let approval = atomic_canonical::proof::attest_value(
             json!({
-            "schema":"atomic.review-approval.v1", "project":subject.scope.project, "review":node.id, "reviewSourceHash":bridge::source_content_hash(&bridge::read_intent(self, &key)?),
+            "schema":if subject.criterion_review.is_some() {"atomic.review-approval.v2"} else {"atomic.review-approval.v1"}, "project":subject.scope.project, "review":node.id, "reviewSourceHash":bridge::source_content_hash(&bridge::read_intent(self, &key)?),
                 "subject":subject.urn()?, "reportHash":subject.report_hash,
                 "approvedBy":did, "signedBy":did, "publicKey":identity.public_key.to_base32(),
                 "outcome":"approved", "acceptedFindings":accepted_findings, "findingIds":required,
                 "completed":completed, "approvedAt":now,
                 "materializations":materializations,
                 "content_acceptance":content_acceptance,
+                "criterionReviews":card_approvals,
+                "coverageComplete":coverage_complete,
             }),
             identity,
             keypair,
@@ -1029,6 +1165,11 @@ fn definition(node: &CanonicalNode) -> Result<Value, RepositoryError> {
     for task in value["hasTask"].as_array_mut().into_iter().flatten() {
         if let Some(task) = task.as_object_mut() {
             task.remove("taskStatus");
+            if let Some(card) = task.get_mut("reviewCard").and_then(Value::as_object_mut) {
+                for key in ["reviewOutcome", "rationale", "reviewEvidence", "approvedBy"] {
+                    card.remove(key);
+                }
+            }
         }
     }
     Ok(value)
@@ -1044,6 +1185,22 @@ fn complete_human_directives(
     let mut out = String::new();
     for line in body.lines() {
         let mut replacement = None;
+        if line.trim_start().starts_with("::review-card{") {
+            let parsed = atomic_canonical::directive::parse(line).map_err(refused)?;
+            let leaf = parsed
+                .first()
+                .ok_or_else(|| refused("review card directive missing"))?;
+            let card = node
+                .has_task
+                .iter()
+                .filter_map(|task| task.review_card.as_ref())
+                .find(|card| {
+                    Some(card.criterion.as_str()) == leaf.attr("criterion")
+                        && Some(card.card.as_str()) == leaf.attr("card")
+                })
+                .ok_or_else(|| refused("unknown review card in approval surface"))?;
+            replacement = Some(card.directive());
+        }
         for ac in node
             .has_acceptance_criterion
             .iter()

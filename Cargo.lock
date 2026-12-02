@@ -2298,6 +2298,7 @@ dependencies = [
  "chrono",
  "data-encoding",
  "flate2",
+ "fs2",
  "futures-core",
  "hyper-util",
  "napi",

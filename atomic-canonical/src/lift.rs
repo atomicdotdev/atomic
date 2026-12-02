@@ -36,6 +36,7 @@ pub(crate) const LIFTED_INTENT_DIRECTIVES: &[&str] = &[
     "file-ref",
     "verification",
     "review-subject",
+    "review-card",
 ];
 
 /// Lift an intent from its frontmatter spine and markdown body.
@@ -83,7 +84,7 @@ pub fn lift_intent(frontmatter: &Map<String, Value>, body: &str) -> Result<Canon
             }
             "task" => {
                 task_n += 1;
-                tasks.push(lift_task(d, &uid, task_n));
+                tasks.push(lift_task(d, &uid, task_n)?);
             }
             "scope-in" => {
                 scope_in_n += 1;
@@ -121,6 +122,11 @@ pub fn lift_intent(frontmatter: &Map<String, Value>, body: &str) -> Result<Canon
             // it carries no meaning, so it is a recognized no-op. `verification`
             // is likewise nested-only (consumed inside `acceptance-criterion`).
             "file-ref" | "verification" => {}
+            "review-card" => {
+                return Err(CanonicalError::Lift(
+                    "review-card must be nested in a task".into(),
+                ))
+            }
             other => {
                 debug_assert!(
                     !LIFTED_INTENT_DIRECTIVES.contains(&other),
@@ -218,7 +224,7 @@ fn lift_verification(d: &Directive) -> VerificationRecord {
     }
 }
 
-fn lift_task(d: &Directive, id_base: &str, n: usize) -> Task {
+fn lift_task(d: &Directive, id_base: &str, n: usize) -> Result<Task> {
     let local =
         d.id.clone()
             .unwrap_or_else(|| format!("{}-{n}", slug(id_base)));
@@ -248,7 +254,47 @@ fn lift_task(d: &Directive, id_base: &str, n: usize) -> Task {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Task {
+    let cards: Vec<_> = d
+        .children
+        .iter()
+        .filter(|child| child.name == "review-card")
+        .collect();
+    if cards.len() > 1 {
+        return Err(CanonicalError::Lift(
+            "a review task requires exactly one card result".into(),
+        ));
+    }
+    let review_card = cards
+        .first()
+        .map(|card| {
+            let required = |name| {
+                card.attr(name)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| CanonicalError::Lift(format!("review-card requires {name}")))
+            };
+            Ok(crate::review_work::CardAssessment {
+                intent: required("intent")?,
+                criterion: required("criterion")?,
+                card: required("card")?,
+                result_hash: required("result")?,
+                outcome: match card.attr("outcome").unwrap_or("pending") {
+                    "pending" => crate::review_work::CardOutcome::Pending,
+                    "met" => crate::review_work::CardOutcome::Met,
+                    "unmet" => crate::review_work::CardOutcome::Unmet,
+                    _ => {
+                        return Err(CanonicalError::Lift(
+                            "review-card outcome must be pending, met or unmet".into(),
+                        ))
+                    }
+                },
+                rationale: card.attr("rationale").map(str::to_owned),
+                evidence: card.attr("evidence").map(str::to_owned),
+                approved_by: card.attr("approvedBy").map(str::to_owned),
+            })
+        })
+        .transpose()?;
+    Ok(Task {
         type_: NodeType::Task.as_str().to_string(),
         id: as_urn("task", &local),
         text: d.body.clone(),
@@ -258,7 +304,8 @@ fn lift_task(d: &Directive, id_base: &str, n: usize) -> Task {
         // serialize as a list. The scalar variant is reachable only by
         // deserializing a pre-widening attestation; nothing here mints one.
         satisfies: satisfies.into(),
-    }
+        review_card,
+    })
 }
 
 /// Lift a `:::scope-in` / `:::scope-out` container into a `ScopeItem`.

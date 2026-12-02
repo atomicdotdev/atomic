@@ -50,7 +50,7 @@ pub struct IncrementalArgs {
     pub details: bool,
 }
 
-fn input(path: Option<&Path>, limit: usize) -> CliResult<Option<Vec<u8>>> {
+pub(super) fn input(path: Option<&Path>, limit: usize) -> CliResult<Option<Vec<u8>>> {
     path.map(|path| {
         let mut bytes = Vec::new();
         std::fs::File::open(path)?

@@ -5,15 +5,21 @@ description: Inspect recorded work, create and fill a CLI-generated review inten
 
 # Review
 
-One skill, two CLI-owned execution modes. Read installed command help if the
+One source-intent review, supported by read-only evidence inspection. Read installed command help if the
 binary's options differ; do not rebuild the workflow in prompts or shell scripts.
+
+View inspection validates included intents and their existing signed review
+coverage; it creates no review intent and requires no additional approval.
+Use `atomic review publish --source <intent>` for one focused review organized
+around that source's original ACs. See `references/review-intent.md` for the
+single explicit human approval handoff. Recording remains in the normal workflow.
 
 ## Default: local-only semantic audit and metrics
 
 Ordinary review uses `atomic-semantic` and `atomic-audit` against recorded source.
 It does not invoke a model, contact an AI provider, start another coding agent or
 require credentials. Do not add an AI validation pass to this workflow. All audit
-and metric cards are included with their actual local coverage and evidence;
+and metric definitions remain available in diagnostic coverage with their actual local evidence;
 unsupported, skipped, unavailable and error states are explicit, not passing checks.
 
 ```sh
@@ -243,9 +249,8 @@ stopping at a report or an unfilled scaffold. Follow the complete
 [review-intent workflow](references/review-intent.md), using the existing CLI:
 
 ```sh
-atomic review publish --from draft --to dev --json
-atomic review publish --view draft --json
-atomic review publish --change <hash> --findings <observations.json> --json
+atomic review publish --source <source-intent> --json
+atomic review publish --source <source-intent> --change <hash> --findings <observations.json> --json
 ```
 
 Use the returned `review.intent`, `review.path`, `review.subject` and
@@ -254,12 +259,28 @@ feature/bug intent, hand-author the review scaffold, or duplicate review work.
 The generated review stays `in_progress`; linked work stays `needs-review`.
 
 Read the retained report and the generated Markdown, then fill the agent-owned
-criteria with real `verifiedBy` and `evidence` attributes and mark corresponding
-tasks `status=done` only after assessment. Preserve generated IDs, definitions,
+criterion tasks with actual judgments, rationale and evidence, and mark
+tasks `status=done` only after assessment. The `::review-card` leaf identifies
+the original work criterion, its evidence bundle and result digest. Set `outcome=met`
+only when its retained evidence supports that exact criterion, with nonempty
+`rationale` and `evidence`; use `unmet` for an evidenced failure. Do not turn a
+completed audit or measured metric into an automatic met judgment. Preserve generated IDs, definitions,
 `reviews` links and pinned subject. Do not add `why`, constraint or scope
 sections. Do not convert unknown coverage into passing implementation claims.
-Leave human approval and high/critical acceptance items untouched. Persist edits
+Leave human approval and high/critical acceptance to the human command. Persist edits
 with `atomic vault sync`, then inspect with `atomic intent show <review-intent-id>`.
+
+Every original AC remains a review obligation even when machine observations are
+unavailable. Exact criterion evidence anchors select supporting observations;
+task-file overlap alone is not a link. Missing baselines do not invent deltas,
+and audit execution is not a passing verdict. Full omission reasons remain in
+the retained subject's `criterion_review.diagnostics`, not a second checklist.
+
+Draft cards have no human approval. `publish <id> --approve` signs the exact
+criterion/task/card-result judgments; prefilled approvals and incomplete or
+unevidenced judgments refuse. All original AC judgments must be complete and
+evidenced before the human can complete the source intent. Historical signed
+reviews keep their original surface; do not rewrite them in place.
 
 ### Human-readable handoff
 
@@ -267,13 +288,13 @@ Generate the existing HTML review for the same source/target, or provide its exa
 command so the human can open it:
 
 ```sh
-atomic review --from draft --to dev --html
+atomic review --view <recorded-source-view> --html
 ```
 
 For a saved HTML file without opening a browser:
 
 ```sh
-atomic review --from draft --to dev --html --no-open --output <artifact-path>/review.html
+atomic review --view <recorded-source-view> --html --no-open --output <artifact-path>/review.html
 ```
 
 Use `atomic intent show <review-intent-id>` for the review intent's human-readable
@@ -298,9 +319,9 @@ Do not run approval, mark human criteria met, or mark the review/linked work don
 as part of preparing this handoff. A generic review request is not authorization
 to approve on the human's behalf. No extra agent/model phase is started.
 
-Existing explicit `--evaluation FILE` and retrospective `prepare/sign/record`
-routes remain compatibility tools with their existing policy requirements. They
-are not the ordinary review-intent workflow. Local native insertion consumes the
+Old signed evaluation artifacts remain inspectable, but their generation routes
+are not the new review workflow. Recording follows normal hooks, not an extra
+publication orchestration. Local native insertion consumes the
 explicit signed approval of content without an agent session, session-end proof,
 allowlist or separate authority grant. Re-recording and vault metadata do not
 invalidate content approval. Changed content needs review, not history repair.

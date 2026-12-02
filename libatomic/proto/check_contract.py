@@ -145,6 +145,18 @@ def main():
                 check(number not in active and any(r.start <= number < r.end for r in msg.reserved_range), f"{name}: retired field {number} not reserved")
         field("SubmitChangeRequest", "expected_snapshot", "ViewSnapshot")
         field("GenerateReviewResponse", "report", "VersionedBytes")
+        review_reads = {"GenerateReview", "RenderReview", "PrepareSourceReview", "GetReview", "InspectReviews"}
+        review_writes = {"OpenReview", "ApproveReview", "CancelReviewJob"}
+        check({name for service, name in methods if service == "ReviewService"} == review_reads | review_writes, "ReviewService differs from complete CLI operation surface")
+        for name in review_reads:
+            opt = methods[("ReviewService", name)].options
+            check(set(opt.Extensions[options.effect]) == {options.RPC_EFFECT_REPOSITORY_READ}, f"ReviewService.{name}: review read has effects")
+        for name in review_writes:
+            opt = methods[("ReviewService", name)].options
+            check(opt.Extensions[options.execution_scope] == options.EXECUTION_SCOPE_LOCAL and set(opt.Extensions[options.allowed_caller]) == {options.CALLER_CLASS_LOCAL}, f"ReviewService.{name}: host credential/filesystem operation is not LOCAL-only")
+        for name in ["confirm", "identity", "expected_subject", "expected_review_source_hash"]:
+            check(any(f.name == name for f in messages[".atomic.ApproveReviewRequest"].field), f"ApproveReview: missing explicit approval/lease field {name}")
+        field("OpenReviewRequest", "subject", "VersionedBytes")
         check(("TriageService", "GenerateTriageReview") not in methods, "Legacy review RPC must be replaced, not duplicated")
         check(".atomic.GenerateTriageReviewRequest" not in messages and ".atomic.GenerateTriageReviewResponse" not in messages, "Retired triage report messages remain exposed")
         field("InsertChangesRequest", "expected_snapshot", "ViewSnapshot")
@@ -169,7 +181,7 @@ def main():
             "RepositoryMutationService": {"InsertChanges", "Unrecord"},
             "ProvenanceService": {"ForkSession"},
             "TriageService": {"ListTriageCandidates"},
-            "ReviewService": {"GenerateReview"},
+            "ReviewService": review_reads,
             "MaintenanceService": {"CheckRepository"},
         }.items():
             for name in names:

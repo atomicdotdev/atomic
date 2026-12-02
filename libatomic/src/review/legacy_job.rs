@@ -1,28 +1,28 @@
-//! Cleanup only for retained jobs created by the former agent publisher.
-//! No code here can resume an agent, execute its runner, or create credentials.
-use crate::error::{CliError, CliResult};
+//! Explicit cleanup of retained historical jobs. Never resumes an agent or
+//! creates a credential; public ownership evidence survives key retirement.
 use atomic_identity::IdentityStore;
 use atomic_repository::Repository;
 use fs2::FileExt;
 use serde_json::{json, Value};
 use std::{fs, fs::OpenOptions, io::Write};
 
-fn invalid(message: impl std::fmt::Display) -> CliError {
-    CliError::InvalidArgument {
-        message: message.to_string(),
-    }
-}
-fn text<'a>(value: &'a Value, key: &str) -> CliResult<&'a str> {
+use super::{workflow::invalid, ReviewResult};
+
+fn text<'a>(value: &'a Value, key: &str) -> ReviewResult<&'a str> {
     value[key]
         .as_str()
-        .ok_or_else(|| invalid(format!("Retained job has no {key}")))
+        .ok_or_else(|| invalid(format!("retained job has no {key}")))
 }
 
-pub(super) fn cancel(repo: &Repository, id: &str, json_output: bool) -> CliResult<()> {
+/// Retire only the delegation/key named by this job's signed ownership record.
+/// Public verification material is retained. Repeated cleanup is safe; this
+/// cannot create credentials or resume the historical publisher.
+pub fn cancel(repo: &Repository, id: &str, store: &IdentityStore) -> ReviewResult<Value> {
     let id = uuid::Uuid::parse_str(id).map_err(invalid)?.to_string();
+    let _boundary = repo.lock_review_publication()?;
     let dir = repo.dot_dir().join("review-jobs").join(&id);
     if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
-        return Err(invalid("Legacy job path is not a regular directory"));
+        return Err(invalid("legacy job path is not a regular directory"));
     }
     let lock = OpenOptions::new()
         .read(true)
@@ -31,19 +31,18 @@ pub(super) fn cancel(repo: &Repository, id: &str, json_output: bool) -> CliResul
         .truncate(false)
         .open(dir.join("job.lock"))?;
     lock.try_lock_exclusive()
-        .map_err(|_| invalid("Legacy publication job is owned by another process; retry later"))?;
+        .map_err(|_| invalid("legacy publication job is owned by another process; retry later"))?;
     let mut job =
         atomic_canonical::jcs::admit_document(&fs::read(dir.join("job.json"))?).map_err(invalid)?;
     if text(&job, "id")? != id || text(&job, "schema")? != "atomic.review-job.v1" {
-        return Err(invalid("Legacy job identity/schema mismatch"));
+        return Err(invalid("legacy job identity/schema mismatch"));
     }
-    let store = IdentityStore::open_default_existing().map_err(invalid)?;
     let issuer = store.load_by_name(text(&job, "issuer")?).map_err(invalid)?;
     let owner = atomic_canonical::jcs::admit_document(&fs::read(dir.join("owner.json"))?)
         .map_err(invalid)?;
     atomic_canonical::proof::verify_value(&owner, &issuer.public_key).map_err(invalid)?;
     if owner["schema"] != "atomic.review-job-ownership.v1" || owner["job"] != job["id"] {
-        return Err(invalid("Legacy ownership record is not for this job"));
+        return Err(invalid("legacy ownership record is not for this job"));
     }
     for key in [
         "scope",
@@ -57,14 +56,14 @@ pub(super) fn cancel(repo: &Repository, id: &str, json_output: bool) -> CliResul
     ] {
         if owner[key] != job[key] {
             return Err(invalid(
-                "Mutable legacy job differs from its signed ownership record",
+                "mutable legacy job differs from its signed ownership record",
             ));
         }
     }
-    if job["scope"]["project"] != repo.project_id().map_err(CliError::Repository)?.to_urn()
+    if job["scope"]["project"] != repo.project_id()?.to_urn()
         || text(&job, "reviewer")? != format!("review-{id}")
     {
-        return Err(invalid("Legacy job belongs to another project or identity"));
+        return Err(invalid("legacy job belongs to another project or identity"));
     }
     let reviewer = store
         .load_by_name(text(&job, "reviewer")?)
@@ -75,14 +74,14 @@ pub(super) fn cancel(repo: &Repository, id: &str, json_output: bool) -> CliResul
             != text(&job, "reviewer_did")?
     {
         return Err(invalid(
-            "Refusing to retire an identity not owned by this issuer's legacy job",
+            "refusing to retire an identity not owned by this issuer's legacy job",
         ));
     }
     if job["credentials_retired"] != true {
         let pair = store.load_keypair(&issuer.id, None).map_err(invalid)?;
         let delegation =
             atomic_identity::delegation::DelegationId::from_base32(text(&job, "delegation")?)
-                .ok_or_else(|| invalid("Invalid legacy delegation ID"))?;
+                .ok_or_else(|| invalid("invalid legacy delegation ID"))?;
         let revoke = atomic_canonical::delegation::mint_revocation(
             &issuer,
             &pair,
@@ -105,10 +104,5 @@ pub(super) fn cancel(repo: &Repository, id: &str, json_output: bool) -> CliResul
     temp.write_all(&serde_json::to_vec_pretty(&job).map_err(invalid)?)?;
     temp.as_file().sync_all()?;
     temp.persist(dir.join("job.json")).map_err(invalid)?;
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&job).map_err(invalid)?);
-    } else {
-        println!("Legacy review job {id} cancelled/retired. No agent was resumed and no new credentials were created.");
-    }
-    Ok(())
+    Ok(job)
 }

@@ -66,35 +66,26 @@ risk estimate over the two actual view states. Every JSON finding is available
 in HTML; contract findings are not truncated at 100. These remain local review
 observations, not independent acceptance approval or runtime proof.
 
-Publish an attested native evaluation of the same source-to-target scope:
+Prepare one review of a source intent's original acceptance criteria:
 
 ```sh
-atomic review publish --from feature-shipping --to dev --dry-run --json > review-plan.json
-# Inspect the complete report; fill evaluation_template for all three passes,
-# naming every accepted issue and its rationale, or retain a not_ready decision.
-atomic review publish --from feature-shipping --to dev \
-  --evaluation review-plan.json --identity reviewer --yes
+atomic review publish --source ATOM::author::123 --dry-run --json
+atomic review publish --source ATOM::author::123 --json
+# Inspect retained evidence and complete each original AC judgment, then a human:
+atomic review publish REVIEW_ID --approve --identity reviewer
 atomic review publish inspect
 ```
 
-No agent, model, runner, ephemeral identity, delegation or provider configuration
-is used. An existing local identity signs the evaluation under repository trust
-policy. `--yes` only confirms the supplied evaluation; it cannot accept issues or
-manufacture a passing review. All slop, unknown/unmet conformance, risk and coverage
-gaps remain in the full report. Accepted degradation is explicitly linked to that
-attestation and does not rewrite evidence readiness to clean/ready.
+Audit/metric cards, structural KG and blast-radius analysis are evidence for AC
+judgments, not separate checklists. Explicit human approval signs exact bindings
+and completes the source intent; high/critical findings need finding-specific
+acceptance. Signatures, freshness and mutation leases remain enforced. Recording
+uses the normal workflow, never automatic review-specific vault recording.
 
-Applicable decisions are revalidated at shared insertion and linked from immutable
-operation evidence. A stale, tampered, untrusted, incomplete or explicitly not-ready
-decision refuses insertion; original provenance/integrity gates are not waived.
-Native publication never inserts or pushes automatically. Use `--supersedes HASH`
-to explicitly replace a current evaluation without deleting its history.
-`--html` can export the attested decision and its per-finding acceptance links.
-`--cancel UUID` only cleans up a retained job from the former agent publisher;
-there is no agent-job resume or runner in native publishing.
-
-Advanced retrospective `prepare/sign/record` remain available under
-`atomic review publish` with their existing independent-review-intent requirements.
+View review validates recorded state and existing signed intent review coverage.
+It creates no spanning review intent and requires no second approval. Historical
+signed artifacts remain inspectable; old evaluation generation is retired. No
+agent, model, credential, grant, automatic insertion or push is created.
 The single agent-facing wrapper is [`skills/review/SKILL.md`](skills/review/SKILL.md).
 
 ## Global Options

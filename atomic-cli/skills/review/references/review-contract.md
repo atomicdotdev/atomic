@@ -1,5 +1,40 @@
 # Structural and anti-slop review contract
 
+## Criterion-first publication work
+
+Publication is not a copy of the coverage catalog. A v2 review subject retains
+`criterion_review`: source criteria/evidence anchors, constructible cards, and
+separate omission diagnostics. Only completed registered audits with concrete
+pinned finding/resolution observations, and metrics with
+an actual recorded current value/location can produce tasks, and only when an
+original criterion's explicit evidence references that observation ID or exact
+recorded path. `delta:<observation-id>` or `delta:<path>` requires a comparable
+before/after delta; it never falls back to a current value. `current:<id-or-path>`
+explicitly selects a current-value observation. Plain IDs/paths link only the
+constructed result and do not infer comparative claims from prose. Shared task files are not enough. A card is inspection work, not
+a verdict. No automatic source-code execution, model call, or positive judgment
+is added by publication.
+
+A generic completed check whose detail merely describes the supported pattern
+is execution coverage, not a constructible audit card. With no concrete pinned
+observation it stays diagnostic; it never generates a boilerplate approval task.
+
+Each generated task's `satisfies` edge names the **original work criterion**. Its
+nested `::review-card` retains that criterion's owning intent, the observation,
+result digest, a pending/met/unmet judgment, rationale/evidence, and—only after
+explicit human approval—the approver identity. The signed v2 approval binds
+each exact task, criterion and result. Altered pins, invented card links,
+prefilled approvals, or unevidenced/pending/unmet judgments cannot authorize
+completion.
+
+Unavailable/error/skipped/inapplicable observations produce no review task or
+approval item. Missing historical data cannot become a zero or a delta; a valid
+current value can still be reviewed. Omission diagnostics do not count as met
+evidence. Empty worklists create no review intent. Partial approvals identify
+only their actual reviewed cards: uncovered work stays needs-review and partial
+coverage never authorizes native insertion. Existing signed v1 artifacts remain
+readable without rewriting their signed representation.
+
 ## Local-only execution
 
 `atomic review --change <hash> --html` is a local recorded-source review using
@@ -202,44 +237,22 @@ website palette. No remote fonts, website code, analytics or asset requests are
 included. See `src/commands/review/assets/README.md` for source URLs, hashes and
 the proportional downsample. Local installed font names have system fallbacks.
 
-## Attested native evaluation and accepted degradation
+## Source-intent approval and retained historical evaluations
 
-`review publish --from draft --to dev` resolves this same native report. It never
-starts an agent/model, creates credentials, invokes a runner or requires a vendor's
-provider configuration. A trusted existing local identity attests what it evaluated.
+`review publish --source <intent>` creates one review organized around the
+source's original ACs. Existing audit/metric, structural KG and blast-radius
+results support those judgments. Explicit human approval signs their exact
+bindings and completes the source intent; it does not run an agent/model, create
+credentials, automatically record vault files, insert or push. See
+[the review-intent workflow](review-intent.md).
 
-`--dry-run --json` emits full evidence, stable normalized report/scope digests,
-all outstanding issues and an unfilled `evaluation_template`. Fill that template
-or supply it alone through `--evaluation FILE`. Every pass must be explicitly
-evaluated with a rationale. `ready` requires no outstanding evidence;
-`accepted_degradation` must name every waivable issue exactly once with a nonempty
-rationale, and may attach evidence/follow-up references. `not_ready` retains a
-negative decision without authorizing insertion. `--yes` is confirmation only,
-never an opaque acceptance or waiver.
-
-The signed `atomic.review-decision.v1` retains the complete report, its digest,
-source/target state and membership, exact insertion closure, current intent-context
-pins, every issue and each pass evaluation. Evidence readiness remains `not_ready`
-when shortcomings exist even if user insertion disposition is `accepted_degradation`.
-No independent approval, test execution or clean-code claim is inferred. The
-published HTML labels these dispositions and links acceptance rationales to the
-actual finding/criterion; its JSON download contains the complete attested decision.
-
-The existing shared-insertion evidence boundary validates applicable retained
-decisions, signatures/trust, exact scope/selection, intent context and dispositions
-before mutation. A decision hash is retained in insertion operation evidence and
-the outcome reports accepted degradation. Stale scopes, bad signatures, untrusted
-signers and original provenance/integrity blockers cannot be waived as code debt.
-Known not-ready decisions refuse insertion. Current evaluations are replaced only
-by explicit signed `--supersedes HASH`, not by rewriting history; legacy insertion
-without a native decision retains its existing provenance policy.
-
-Native publication is not an automatic insert or push. `publish inspect` exposes
-retained reports and current applicability. Existing retrospective
-`prepare/sign/record` tools retain their stronger review-intent/authority contract;
-a native risk evaluation is not fabricated original session capture. Old agent
-jobs may only be explicitly cleaned up with `--cancel UUID`; no native resume,
-provider, runner, or agent-execution path is offered.
+View review validates intent state and existing signed review coverage rather
+than generating another judgment or requiring an additional approval.
+Historical `atomic.review-decision.v1` documents retain their full report,
+evaluation, signature and applicability checks. `review publish inspect` exposes
+them without rewriting signed bytes. Legacy evaluation generation is retired;
+old jobs can only be explicitly cleaned up with `--cancel UUID`. Integrity,
+provenance and remote authorization checks are not waived by human approval.
 
 ## Three-pass graph and numbered findings
 

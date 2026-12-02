@@ -42,7 +42,8 @@ use crate::daemon::{
 /// change insertion, configured remote registry management and authenticated push/pull,
 /// read-only restore previews (including recorded file bytes),
 /// read-only knowledge queries, vault get/list/context, attestation verification, and
-/// bounded evidence replay and recorded-source review AST generation.
+/// bounded evidence replay and the complete review surface (generation/render,
+/// source preparation, pinned open/get/approval, historical inspection and cleanup).
 /// View-scoped vault reads are not supported; unsupported
 /// methods fail explicitly with `Unimplemented`.
 #[derive(Clone)]
@@ -89,16 +90,46 @@ impl LocalService {
     /// # Ok(()) }
     /// ```
     pub async fn call(&self, method: &str, request: &[u8]) -> Result<Vec<u8>, Status> {
-        match method {
-            "/atomic.ReviewService/GenerateReview" => {
+        macro_rules! review_call {
+            ($input:ty, $method:ident) => {{
                 use crate::atomic::review_service_server::ReviewService;
-                let request = decode::<crate::atomic::GenerateReviewRequest>(request)?;
                 let response = crate::daemon::services_review::ReviewImpl {
                     state: self.state.clone(),
                 }
-                .generate_review(Request::new(request))
+                .$method(crate::daemon::services_review::local_request(decode::<
+                    $input,
+                >(
+                    request
+                )?))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
+            }};
+        }
+        match method {
+            "/atomic.ReviewService/GenerateReview" => {
+                review_call!(crate::atomic::GenerateReviewRequest, generate_review)
+            }
+            "/atomic.ReviewService/RenderReview" => {
+                review_call!(crate::atomic::RenderReviewRequest, render_review)
+            }
+            "/atomic.ReviewService/PrepareSourceReview" => review_call!(
+                crate::atomic::PrepareSourceReviewRequest,
+                prepare_source_review
+            ),
+            "/atomic.ReviewService/OpenReview" => {
+                review_call!(crate::atomic::OpenReviewRequest, open_review)
+            }
+            "/atomic.ReviewService/GetReview" => {
+                review_call!(crate::atomic::GetReviewRequest, get_review)
+            }
+            "/atomic.ReviewService/ApproveReview" => {
+                review_call!(crate::atomic::ApproveReviewRequest, approve_review)
+            }
+            "/atomic.ReviewService/InspectReviews" => {
+                review_call!(crate::atomic::InspectReviewsRequest, inspect_reviews)
+            }
+            "/atomic.ReviewService/CancelReviewJob" => {
+                review_call!(crate::atomic::CancelReviewJobRequest, cancel_review_job)
             }
             "/atomic.DaemonService/ResolveRepository" => {
                 let mut request = decode::<ResolveRepositoryRequest>(request)?;

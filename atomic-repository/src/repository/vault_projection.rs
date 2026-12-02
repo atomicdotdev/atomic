@@ -436,10 +436,15 @@ impl VaultProjection {
                     }
                     for task in &intent.has_task {
                         if let Some((id, class)) = self.resolve(&task.id) {
+                            let mut metadata = serde_json::json!({"status": task.task_status, "derived_from_vault_path": path});
+                            if let Some(card) = &task.review_card {
+                                metadata["reviewCard"] = serde_json::to_value(card)
+                                    .expect("typed review card serializes");
+                            }
                             graph.nodes.push(
                                 KgNode::new(&id, class, &task.text, "vault")
                                     .with_summary(&task.text)
-                                    .with_metadata(serde_json::json!({"status": task.task_status, "derived_from_vault_path": path})),
+                                    .with_metadata(metadata),
                             );
                             graph.edges.push(KgEdge::new(subject, &id, P::HasTask));
                             for ac in task.satisfies.as_slice() {

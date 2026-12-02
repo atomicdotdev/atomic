@@ -267,7 +267,36 @@ pub fn validate_intent(node: &CanonicalNode) -> ValidationReport {
         .iter()
         .map(|ac| ac.id.as_str())
         .collect();
+    let linked_review_criterion = |task: &crate::node::Task, target: &str| {
+        node.kind == "review"
+            && task.review_card.as_ref().is_some_and(|card| {
+                card.criterion == target
+                    && target.starts_with("urn:atomic:ac:")
+                    && node
+                        .depends_on
+                        .iter()
+                        .any(|r| r.edge == "reviews" && r.to == card.intent)
+            })
+    };
     for task in &node.has_task {
+        if let Some(card) = &task.review_card {
+            let valid = linked_review_criterion(task, &card.criterion)
+                && task.satisfies.as_slice() == std::slice::from_ref(&card.criterion)
+                && !card.card.trim().is_empty()
+                && !card.result_hash.trim().is_empty()
+                && (card.outcome == crate::review_work::CardOutcome::Pending
+                    || card.has_judgment_evidence())
+                && (task.task_status != "done"
+                    || card.outcome != crate::review_work::CardOutcome::Pending)
+                && card.approved_by.as_ref().is_none_or(|did| {
+                    did.starts_with("did:")
+                        && card.outcome == crate::review_work::CardOutcome::Met
+                        && task.task_status == "done"
+                });
+            if !valid {
+                out.push(Violation { focus_node: task.id.clone(), shape: "ReviewCardShape".into(), path: Some("reviewCard".into()), message: "review card requires an explicitly reviewed source criterion, pinned result, evidenced judgment and coherent approval state".into() });
+            }
+        }
         // taskStatus ∈ closed set. A stray value like `unmet` (acceptance-criterion
         // vocabulary) would otherwise pass silently and never check the box.
         if !vocab::is_known_task_status(&task.task_status) {
@@ -283,7 +312,7 @@ pub fn validate_intent(node: &CanonicalNode) -> ValidationReport {
             });
         }
         for target in task.satisfies.as_slice() {
-            if !ac_ids.contains(target.as_str()) {
+            if !ac_ids.contains(target.as_str()) && !linked_review_criterion(task, target) {
                 out.push(Violation {
                     focus_node: task.id.clone(),
                     shape: "TaskShape".into(),
@@ -359,7 +388,7 @@ pub fn validate_intent(node: &CanonicalNode) -> ValidationReport {
         // `as_slice` so the gate holds a legacy scalar `satisfies` to the same
         // rule as a list — a dangling criterion reference is a violation either way.
         for target in task.satisfies.as_slice() {
-            if !ac_ids.contains(target.as_str()) {
+            if !ac_ids.contains(target.as_str()) && !linked_review_criterion(task, target) {
                 out.push(Violation {
                     focus_node: task.id.clone(),
                     shape: "TaskShape".into(),
@@ -513,6 +542,7 @@ mod tests {
             text: "a work item".to_string(),
             task_status: "open".to_string(),
             touches_file: Vec::new(),
+            review_card: None,
             satisfies: satisfies
                 .iter()
                 .map(|s| s.to_string())

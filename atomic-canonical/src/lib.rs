@@ -47,6 +47,7 @@ pub mod render;
 pub mod review_decision;
 pub mod review_finding;
 pub mod review_graph;
+pub mod review_work;
 pub mod triage_ref;
 pub mod vocab;
 

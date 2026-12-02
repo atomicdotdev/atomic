@@ -55,7 +55,7 @@ fn setup_fixture(
                 kind: Some(if i == 0 { "feature" } else { "bug" }.into()),
             })
             .unwrap();
-        let body = format!(":::why\nWork {i} matters.\n:::\n\n:::acceptance-criterion{{#{}-ac-1 status=met verifiedBy=test evidence=observed}}\nBehavior {i} works.\n:::\n\n:::task{{#{}-task-1 status=done criteria={}-ac-1}}\nImplement behavior.\n:::\n", work.uid, work.uid, work.uid);
+        let body = format!(":::why\nWork {i} matters.\n:::\n\n:::acceptance-criterion{{#{}-ac-1 status=met verifiedBy=test evidence=check:fixture}}\nBehavior {i} works.\n:::\n\n:::task{{#{}-task-1 status=done criteria={}-ac-1}}\nImplement behavior.\n:::\n", work.uid, work.uid, work.uid);
         repo.vault_intent_update(
             &work.id,
             IntentUpdateOptions {
@@ -93,7 +93,10 @@ fn setup_fixture(
     } else {
         json!([])
     };
-    let report = json!({"schema_version":3,"selection":{"kind":"view"},"graph":{"scope":scope,"passes":[{"pass":"anti_slop","status":"partial","detail":"Static evidence only"},{"pass":"intent_conformance","status":"pending","detail":"Assess evidence"},{"pass":"blast_radius_risk","status":"partial","detail":"Bounded caller context"}],"criteria":criteria,"findings":findings,"diagnostics":["One check unavailable"]}});
+    let report = json!({"schema_version":3,"selection":{"kind":"intent"},"graph":{"scope":scope,"passes":[{"pass":"anti_slop","status":"partial","detail":"Static evidence only"},{"pass":"intent_conformance","status":"pending","detail":"Assess evidence"},{"pass":"blast_radius_risk","status":"partial","detail":"Bounded caller context"}],"criteria":criteria,"findings":findings,"diagnostics":["One check unavailable"]}});
+    let mut report = report;
+    report["graph"]["nodes"] = json!([{"id":"check:fixture","kind":"check","properties":{"change":"fixture:recorded","path":"lib.rs","rule":"structural.syntax","status":"completed","detail":"synthetic producer control for workflow tests"}}]);
+    report["graph"]["findings"].as_array_mut().unwrap().push(json!({"id":"finding:syntax-fixture","number":1,"finding":{"analyzer":"synthetic-producer","change":"fixture:recorded","summary":"A concrete synthetic observation","locations":[{"path":"lib.rs","side":"after","start_line":1,"end_line":1}],"requirement_or_rule":{"id":"structural.syntax","explanation":"workflow protocol control"},"evidence":[{"kind":"source","reference":"fixture:recorded/lib.rs:1","observation":"synthetic observed syntax"}],"introduced_by_change":{"status":"unknown","rationale":"protocol fixture"},"severity":"info","confidence":"low","proposed_correction":"inspect the fixture"}}));
     let subject = repo.prepare_review_subject(report).unwrap();
     (repo, dir, identity, pair, subject)
 }
@@ -111,6 +114,8 @@ fn finish_agent_checks(repo: &Repository, opened: &OpenReview) {
                 "status=unmet",
                 "status=met verifiedBy=agent evidence=inspected-recorded-evidence",
             ));
+        } else if line.starts_with("::review-card{") {
+            body.push_str(&line.replace("outcome=pending", "outcome=met rationale=\"Inspected this exact criterion against its retained result\" evidence=\"check:fixture\""));
         } else if line.starts_with(":::task") && !human {
             body.push_str(&line.replace("status=open", "status=done"));
         } else {
@@ -130,8 +135,498 @@ fn finish_agent_checks(repo: &Repository, opened: &OpenReview) {
 }
 
 #[test]
+fn unavailable_machine_evidence_does_not_remove_original_criterion_judgments() {
+    for status in ["skipped", "error"] {
+        let (repo, _dir, _, _, subject) = setup(1, false);
+        let mut report = subject.report;
+        report["graph"]["nodes"][0]["properties"]["status"] = json!(status);
+        let subject = repo.prepare_review_subject(report).unwrap();
+        let plan = subject.criterion_review.as_ref().unwrap();
+        assert_eq!(plan.cards.len(), 1);
+        assert!(plan.cards[0].result["observations"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!plan.diagnostics.is_empty());
+        let markdown = subject.markdown("EMPTY").unwrap();
+        assert_eq!(markdown.matches(":::task{").count(), 1);
+        assert!(!markdown.contains("ac-approval"));
+        repo.open_review_intent(&subject).unwrap();
+    }
+}
+
+#[test]
+fn new_generation_rejects_view_and_multi_source_reports_without_creating_work() {
+    let (repo, _dir, _, _, subject) = setup(1, false);
+    let before = repo.vault_manifest().unwrap().intents.len();
+    let mut view = subject.report.clone();
+    view["selection"]["kind"] = json!("view");
+    assert!(repo
+        .prepare_review_subject(view)
+        .unwrap_err()
+        .to_string()
+        .contains("view review"));
+    let other = repo
+        .vault_intent_create(IntentCreateOptions {
+            title: "Another source".into(),
+            priority: None,
+            assignee: None,
+            labels: vec![],
+            session_id: None,
+            turn_id: None,
+            kind: None,
+        })
+        .unwrap();
+    let original = bridge::read_intent(&repo, &subject.work[0].key).unwrap();
+    let original_uid = original.frontmatter["uid"].as_str().unwrap();
+    repo.vault_intent_update(
+        &other.id,
+        IntentUpdateOptions {
+            status: Some("needs-review".into()),
+            content: Some(original.body.replace(original_uid, &other.uid)),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut report = subject.report;
+    let mut criterion = report["graph"]["criteria"][0].clone();
+    criterion["intent"] = json!(format!("urn:atomic:intent:{}", other.uid));
+    criterion["id"] = json!(format!("urn:atomic:ac:{}-ac-1", other.uid));
+    report["graph"]["criteria"]
+        .as_array_mut()
+        .unwrap()
+        .push(criterion);
+    assert!(repo
+        .prepare_review_subject(report)
+        .unwrap_err()
+        .to_string()
+        .contains("exactly one source intent"));
+    assert_eq!(repo.vault_manifest().unwrap().intents.len(), before + 1);
+}
+
+#[test]
+fn every_original_ac_has_one_judgment_regardless_of_observation_count() {
+    let (repo, _dir, _, _, subject) = setup(1, false);
+    let source = bridge::read_intent(&repo, &subject.work[0].key).unwrap();
+    let uid = source.frontmatter["uid"].as_str().unwrap();
+    let body = format!("{}\n:::acceptance-criterion{{#{uid}-ac-2 status=met verifiedBy=fixture evidence=no-machine-observation}}\nA second original requirement.\n:::\n", source.body.replace("evidence=check:fixture", "evidence=lib.rs"));
+    repo.vault_intent_update(
+        &subject.work[0].key,
+        IntentUpdateOptions {
+            content: Some(body),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut report = subject.report;
+    let mut observation = report["graph"]["nodes"][0].clone();
+    observation["id"] = json!("check:second-observation");
+    report["graph"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(observation);
+    let subject = repo.prepare_review_subject(report).unwrap();
+    let plan = subject.criterion_review.as_ref().unwrap();
+    assert_eq!(plan.criteria.len(), 2);
+    assert_eq!(plan.cards.len(), 2);
+    assert_eq!(
+        plan.cards
+            .iter()
+            .map(|card| card.result["observations"].as_array().unwrap().len())
+            .sum::<usize>(),
+        2
+    );
+    let markdown = subject.markdown("REVIEW").unwrap();
+    assert_eq!(markdown.matches(":::task{").count(), 2);
+    assert!(!markdown.contains(":::acceptance-criterion{"));
+    assert!(!markdown.contains("-task-approval"));
+    let opened = repo.open_review_intent(&subject).unwrap();
+    assert_eq!(
+        repo.open_review_intent(&subject).unwrap().intent,
+        opened.intent
+    );
+    let mut report = subject.report;
+    report["graph"]["diagnostics"] = json!(["changed report"]);
+    let changed = repo.prepare_review_subject(report).unwrap();
+    assert!(repo
+        .open_review_intent(&changed)
+        .unwrap_err()
+        .to_string()
+        .contains("already has open review"));
+}
+
+#[test]
+fn view_coverage_reuses_signed_judgments_and_invalidates_intent_or_content_drift() {
+    let (repo, dir, identity, pair, subject) = setup_fixture(1, false, true);
+    let source = subject.work[0].intent.clone();
+    let sources = vec![source.clone()];
+    assert!(repo.review_coverage(repo.current_view(), &sources).unwrap()[&source].is_empty());
+    let opened = repo.open_review_intent(&subject).unwrap();
+    finish_agent_checks(&repo, &opened);
+    let result = repo
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(
+        repo.review_coverage(repo.current_view(), &sources).unwrap()[&source],
+        vec![result.approval]
+    );
+    let inventory = repo.vault_manifest().unwrap().intents.len();
+    repo.review_coverage(repo.current_view(), &sources).unwrap();
+    assert_eq!(repo.vault_manifest().unwrap().intents.len(), inventory);
+    std::fs::write(dir.path().join("lib.rs"), "pub fn answer() -> u8 { 0 }\n").unwrap();
+    record_path(&repo, "lib.rs");
+    assert!(repo.review_coverage(repo.current_view(), &sources).unwrap()[&source].is_empty());
+}
+
+#[test]
+fn one_source_approval_cannot_authorize_unreviewed_neighbour_intents() {
+    let (repo, _dir, identity, pair, subject) = setup_fixture(1, false, true);
+    let other = repo
+        .vault_intent_create(IntentCreateOptions {
+            title: "Another included source".into(),
+            priority: None,
+            assignee: None,
+            labels: vec![],
+            session_id: None,
+            turn_id: None,
+            kind: None,
+        })
+        .unwrap();
+    let original = bridge::read_intent(&repo, &subject.work[0].key).unwrap();
+    let uid = original.frontmatter["uid"].as_str().unwrap();
+    repo.vault_intent_update(
+        &other.id,
+        IntentUpdateOptions {
+            content: Some(original.body.replace(uid, &other.uid)),
+            status: Some("needs-review".into()),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inputs = bridge::read_intent(&repo, &other.id).unwrap();
+    let signed =
+        atomic_canonical::lift_and_attest(&inputs.frontmatter, &inputs.body, &identity, &pair)
+            .unwrap();
+    let path = bridge::attestation_vault_path(&repo, &other.id).unwrap();
+    repo.vault_store(
+        &path,
+        VaultEntryType::Attestation,
+        serde_json::to_vec(&signed).unwrap(),
+        json!({"sourceContentHash":bridge::source_content_hash(&inputs)}).to_string(),
+    )
+    .unwrap();
+    repo.vault_materialize(&path).unwrap();
+    let mut report = subject.report.clone();
+    report["graph"]["criteria"][0]["id"] = json!(format!("urn:atomic:ac:{}-ac-1", other.uid));
+    report["graph"]["criteria"][0]["intent"] = json!(signed.id);
+    report["graph"]["scope"]["intent_sources"][subject.work[0].intent.as_str()] =
+        json!(bridge::source_content_hash(&original));
+    report["graph"]["scope"]["intent_sources"][signed.id.as_str()] =
+        json!(bridge::source_content_hash(&inputs));
+    let second_subject = repo.prepare_review_subject(report).unwrap();
+    let second = repo.open_review_intent(&second_subject).unwrap();
+    let first = repo.open_review_intent(&subject).unwrap();
+    finish_agent_checks(&repo, &first);
+    repo.approve_review_intent(&first.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let selected = repo.effective_history(None).unwrap()[0].hash;
+    assert!(repo
+        .native_review_for_insert(&target, &[selected])
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("review coverage"));
+    // First-source completion changed shared snapshot context, not the second
+    // source's implementation or judgment. It must not trigger another review.
+    finish_agent_checks(&repo, &second);
+    repo.approve_review_intent(&second.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    assert!(repo
+        .native_review_for_insert(&target, &[selected])
+        .unwrap()
+        .approval
+        .is_some());
+}
+
+#[test]
+fn approval_binds_each_original_criterion_task_card_result_and_human_identity() {
+    let (repo, _dir, identity, pair, subject) = setup(1, false);
+    let plan = subject.criterion_review.as_ref().unwrap();
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let draft = bridge::lift(&bridge::read_intent(&repo, &opened.intent).unwrap()).unwrap();
+    let task = draft
+        .has_task
+        .iter()
+        .find(|task| task.review_card.is_some())
+        .unwrap();
+    assert_eq!(
+        task.satisfies.as_slice(),
+        std::slice::from_ref(&plan.criteria[0].criterion)
+    );
+    assert_eq!(
+        task.review_card.as_ref().unwrap().outcome,
+        CardOutcome::Pending
+    );
+    assert!(task.review_card.as_ref().unwrap().approved_by.is_none());
+    assert!(!draft
+        .has_acceptance_criterion
+        .iter()
+        .any(|ac| ac.id == plan.criteria[0].criterion));
+    finish_agent_checks(&repo, &opened);
+    repo.approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    let approvals = repo.review_workflow_approvals().unwrap();
+    let approval = &approvals[0];
+    assert_eq!(approval["schema"], "atomic.review-approval.v2");
+    assert_eq!(approval["criterionReviews"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        approval["criterionReviews"][0]["criterion"],
+        plan.criteria[0].criterion
+    );
+    assert_eq!(approval["criterionReviews"][0]["task"], task.id);
+    assert_eq!(
+        approval["criterionReviews"][0]["result"],
+        plan.cards[0].result
+    );
+    let done = bridge::lift(&bridge::read_intent(&repo, &opened.intent).unwrap()).unwrap();
+    let did = atomic_canonical::did::did_for_public_key(&identity.public_key);
+    let card = done
+        .has_task
+        .iter()
+        .find_map(|task| task.review_card.as_ref())
+        .unwrap();
+    assert_eq!(card.approved_by.as_deref(), Some(did.as_str()));
+    let mut forged = approval.clone();
+    forged["criterionReviews"][0]["result"] = json!({"forged":true});
+    assert!(verified_approval(&serde_json::to_vec(&forged).unwrap()).is_err());
+    let mut wrong_criterion = approval.clone();
+    wrong_criterion["criterionReviews"][0]["criterion"] = json!("urn:atomic:ac:FOREIGN-ac-1");
+    let resigned = atomic_canonical::proof::attest_value(wrong_criterion, &identity, &pair);
+    verified_approval(&serde_json::to_vec(&resigned).unwrap()).unwrap();
+    assert!(subject.validate_card_approval(&resigned).is_err());
+    let snapshot = repo.workflow_snapshot().unwrap();
+    assert!(snapshot
+        .nodes
+        .iter()
+        .any(|node| node.metadata.as_ref().is_some_and(|meta| {
+            meta["reviewCard"]["reviewedCriterion"] == plan.criteria[0].criterion
+                && meta["reviewCard"]["approvedBy"] == did
+        })));
+}
+
+#[test]
+fn altered_foreign_unevidenced_unmet_and_prefilled_card_judgments_refuse_approval() {
+    for mutation in 0..5 {
+        let (repo, _dir, identity, pair, subject) = setup(1, false);
+        let opened = repo.open_review_intent(&subject).unwrap();
+        finish_agent_checks(&repo, &opened);
+        let inputs = bridge::read_intent(&repo, &opened.intent).unwrap();
+        let mut body = String::new();
+        for line in inputs.body.lines() {
+            let mut line = line.to_owned();
+            if line.starts_with("::review-card{") {
+                line = match mutation {
+                    0 => line.replace(
+                        &format!(
+                            "card={}",
+                            subject.criterion_review.as_ref().unwrap().cards[0]
+                                .assessment
+                                .card
+                        ),
+                        "card=check:foreign",
+                    ),
+                    1 => line.replace(
+                        &format!(
+                            "criterion={}",
+                            subject.criterion_review.as_ref().unwrap().criteria[0].criterion
+                        ),
+                        "criterion=urn:atomic:ac:FOREIGN-ac-1",
+                    ),
+                    2 => line.replace("outcome=met", "outcome=unmet"),
+                    3 => line.replace("evidence=\"check:fixture\"", "evidence=\"\""),
+                    _ => line.replacen('}', " approvedBy=did:atomic:FORGED}", 1),
+                };
+            }
+            body.push_str(&line);
+            body.push('\n');
+        }
+        assert_ne!(body, inputs.body);
+        repo.vault_intent_update(
+            &opened.intent,
+            IntentUpdateOptions {
+                content: Some(body),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            repo.approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+                .is_err(),
+            "mutation {mutation} was approved"
+        );
+        assert!(repo.review_workflow_approvals().unwrap().is_empty());
+        assert_eq!(
+            repo.vault_manifest().unwrap().intents[&subject.work[0].key].status,
+            "needs-review"
+        );
+    }
+}
+
+#[test]
+fn missing_machine_observations_require_an_explicit_criterion_judgment() {
+    let (repo, _dir, identity, pair, subject) = setup_fixture(1, false, true);
+    let uncovered = subject.work[0].key.clone();
+    let old = bridge::read_intent(&repo, &uncovered).unwrap();
+    repo.vault_intent_update(
+        &uncovered,
+        IntentUpdateOptions {
+            content: Some(
+                old.body
+                    .replace("evidence=check:fixture", "evidence=check:unavailable"),
+            ),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let subject = repo.prepare_review_subject(subject.report).unwrap();
+    assert_eq!(subject.criterion_review.as_ref().unwrap().cards.len(), 1);
+    assert!(
+        subject.criterion_review.as_ref().unwrap().cards[0].result["observations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let opened = repo.open_review_intent(&subject).unwrap();
+    assert!(repo
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .is_err());
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&uncovered].status,
+        "needs-review"
+    );
+    assert!(repo.review_workflow_approvals().unwrap().is_empty());
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let selected = repo.effective_history(None).unwrap()[0].hash;
+    assert!(repo.native_review_for_insert(&target, &[selected]).is_err());
+}
+
+#[test]
+fn retained_v1_subjects_remain_readable_but_cannot_generate_new_reviews() {
+    let (repo, _dir, _, _, mut subject) = setup(1, false);
+    subject.schema = SCHEMA.into();
+    subject.criterion_review = None;
+    let before = serde_json::to_vec(&subject).unwrap();
+    assert!(!String::from_utf8_lossy(&before).contains("criterion_review"));
+    let hash = subject.hash().unwrap();
+    repo.vault_store(
+        &format!("{PREFIX}{hash}/subject.md"),
+        VaultEntryType::ToolResult,
+        before.clone(),
+        "{}".into(),
+    )
+    .unwrap();
+    let retained = repo
+        .retained_review_subject(&subject.urn().unwrap())
+        .unwrap();
+    assert_eq!(serde_json::to_vec(&retained).unwrap(), before);
+    assert!(repo
+        .open_review_intent(&retained)
+        .unwrap_err()
+        .to_string()
+        .contains("historical"));
+}
+
+#[test]
+fn historical_signed_v1_and_v2_artifacts_keep_their_bytes_and_verification() {
+    for schema in [SCHEMA, CRITERION_SCHEMA] {
+        let (repo, _dir, identity, pair, mut subject) = setup(1, false);
+        subject.schema = schema.into();
+        subject.criterion_review = if schema == SCHEMA {
+            None
+        } else {
+            let source =
+                bridge::lift(&bridge::read_intent(&repo, &subject.work[0].key).unwrap()).unwrap();
+            Some(ReviewWorklist::construct(
+                &subject.report,
+                criterion_sources(&source, &subject.scope.view_state),
+            ))
+        };
+        let bytes = serde_json::to_vec(&subject).unwrap();
+        repo.vault_store(
+            &format!("{PREFIX}{}/subject.md", subject.hash().unwrap()),
+            VaultEntryType::ToolResult,
+            bytes.clone(),
+            "{}".into(),
+        )
+        .unwrap();
+        let did = atomic_canonical::did::did_for_public_key(&identity.public_key);
+        let bindings: Vec<_> = subject
+            .criterion_review
+            .iter()
+            .flat_map(|plan| &plan.cards)
+            .map(|card| {
+                json!({
+                    "task":format!("urn:atomic:task:HISTORICAL-task-card-{}", card.id),
+                    "intent":card.assessment.intent,"criterion":card.assessment.criterion,
+                    "card":card.assessment.card,"resultHash":card.assessment.result_hash,
+                    "result":card.result,"outcome":"met","rationale":"Historical fixture judgment",
+                    "evidence":"Historical recorded evidence","approvedBy":did,
+                })
+            })
+            .collect();
+        let approval = atomic_canonical::proof::attest_value(
+            json!({
+                "schema":if schema == SCHEMA {"atomic.review-approval.v1"} else {"atomic.review-approval.v2"},
+                "project":subject.scope.project,"subject":subject.urn().unwrap(),"reportHash":subject.report_hash,
+                "outcome":"approved","approvedBy":did,"signedBy":did,"publicKey":identity.public_key.to_base32(),
+                "coverageComplete":true,"criterionReviews":bindings,
+            }),
+            &identity,
+            &pair,
+        );
+        let signed_bytes = serde_json::to_vec(&approval).unwrap();
+        repo.vault_store(
+            &format!(
+                "{PREFIX}approvals/{}/approval.md",
+                digest(&approval).unwrap()
+            ),
+            VaultEntryType::Attestation,
+            signed_bytes.clone(),
+            "{}".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            repo.review_workflow_approvals().unwrap(),
+            vec![approval.clone()]
+        );
+        let retained = repo
+            .retained_review_subject(&subject.urn().unwrap())
+            .unwrap();
+        assert_eq!(serde_json::to_vec(&retained).unwrap(), bytes);
+        retained
+            .validate_card_approval(&verified_approval(&signed_bytes).unwrap())
+            .unwrap();
+        assert!(repo.open_review_intent(&retained).is_err());
+    }
+}
+
+#[test]
 fn publication_creates_minimal_review_without_claiming_human_approval() {
-    let (repo, _dir, _, _, subject) = setup(2, true);
+    let (repo, _dir, _, _, subject) = setup(1, true);
     let opened = repo.open_review_intent(&subject).unwrap();
     let inputs = bridge::read_intent(&repo, &opened.intent).unwrap();
     let node = bridge::lift(&inputs).unwrap();
@@ -148,7 +643,7 @@ fn publication_creates_minimal_review_without_claiming_human_approval() {
             .iter()
             .filter(|r| r.edge == "reviews")
             .count(),
-        2
+        1
     );
     assert!(inputs.body.contains("F2 [high]"));
     assert!(inputs.frontmatter.get("approvedBy").is_none());
@@ -160,14 +655,14 @@ fn publication_creates_minimal_review_without_claiming_human_approval() {
 }
 
 #[test]
-fn explicit_approval_completes_review_and_multiple_work_intents_with_fresh_signatures() {
-    let (repo, _dir, identity, pair, subject) = setup(2, false);
+fn explicit_approval_completes_review_and_one_source_intent_with_fresh_signatures() {
+    let (repo, _dir, identity, pair, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     let result = repo
         .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
-    assert_eq!(result.completed.len(), 3);
+    assert_eq!(result.completed.len(), 2);
     let did = atomic_canonical::did::did_for_public_key(&identity.public_key);
     for key in &result.completed {
         let inputs = bridge::read_intent(&repo, key).unwrap();
@@ -201,7 +696,7 @@ fn explicit_approval_completes_review_and_multiple_work_intents_with_fresh_signa
 
 #[test]
 fn high_findings_require_separate_exact_acceptance_even_if_markdown_claims_approval() {
-    let (repo, _dir, identity, pair, subject) = setup(2, true);
+    let (repo, _dir, identity, pair, subject) = setup(1, true);
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     let inputs = bridge::read_intent(&repo, &opened.intent).unwrap();
@@ -286,7 +781,7 @@ fn a_freshness_label_cannot_substitute_a_different_signed_implementation() {
 
 #[test]
 fn incomplete_checklist_and_stale_link_never_partially_complete_work() {
-    let (repo, _dir, identity, pair, subject) = setup(2, false);
+    let (repo, _dir, identity, pair, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();
     assert!(repo
         .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
@@ -295,7 +790,7 @@ fn incomplete_checklist_and_stale_link_never_partially_complete_work() {
         .contains("incomplete"));
     finish_agent_checks(&repo, &opened);
     repo.vault_intent_update(
-        &subject.work[1].key,
+        &subject.work[0].key,
         IntentUpdateOptions {
             title: Some("Changed after review".into()),
             ..Default::default()
@@ -325,9 +820,11 @@ fn source_removal_of_required_review_checks_and_foreign_subject_are_rejected() {
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     let mut inputs = bridge::read_intent(&repo, &opened.intent).unwrap();
-    inputs.body = inputs
-        .body
-        .replace("Assess the anti_slop", "Silently ignore the anti_slop");
+    assert!(inputs.body.contains("Behavior 0 works."));
+    inputs.body = inputs.body.replace(
+        "Behavior 0 works.",
+        "Silently ignore the original criterion",
+    );
     repo.vault_intent_update(
         &opened.intent,
         IntentUpdateOptions {
@@ -374,9 +871,10 @@ fn approval_preserves_unsynced_editor_work() {
 
 #[test]
 fn batch_lease_rejection_rolls_back_every_status_and_attestation() {
-    let (repo, _dir, _, _, subject) = setup(2, false);
+    let (repo, _dir, _, _, subject) = setup(1, false);
+    let review = repo.open_review_intent(&subject).unwrap();
     let first = repo.vault_intent_show(&subject.work[0].key).unwrap();
-    let second = repo.vault_intent_show(&subject.work[1].key).unwrap();
+    let second = repo.vault_intent_show(&review.intent).unwrap();
     let mut stale = second.clone();
     stale.frontmatter_json = "{}".into();
     let mut done = first.clone();
@@ -385,7 +883,7 @@ fn batch_lease_rejection_rolls_back_every_status_and_attestation() {
     assert!(repo
         .vault_review_batch(&[
             (subject.work[0].path.clone(), Some(first.clone()), done),
-            (subject.work[1].path.clone(), Some(stale), second)
+            (review.path.clone(), Some(stale), second)
         ])
         .is_err());
     assert_eq!(
@@ -399,7 +897,7 @@ fn batch_lease_rejection_rolls_back_every_status_and_attestation() {
 
 #[test]
 fn approval_roundtrips_through_sync_and_retries_without_new_signatures() {
-    let (repo, _dir, identity, pair, subject) = setup(2, false);
+    let (repo, _dir, identity, pair, subject) = setup(1, false);
     for work in &subject.work {
         repo.vault_materialize(&bridge::attestation_vault_path(&repo, &work.key).unwrap())
             .unwrap();
@@ -441,7 +939,7 @@ fn approval_roundtrips_through_sync_and_retries_without_new_signatures() {
 
 #[test]
 fn selected_approver_is_assigned_without_rewriting_work_authorship() {
-    let (repo, _dir, author, _, subject) = setup(2, false);
+    let (repo, _dir, author, _, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     let pair = KeyPair::generate();
@@ -479,13 +977,13 @@ fn selected_approver_is_assigned_without_rewriting_work_authorship() {
 
 #[test]
 fn approval_accepts_file_edits_after_vault_sync_without_rematerializing_headers() {
-    let (repo, _dir, identity, pair, subject) = setup(2, false);
+    let (repo, _dir, identity, pair, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     let file = repo.vault_dir().join(&opened.path);
     let text = std::fs::read_to_string(&file).unwrap().replace(
-        "evidence=inspected-recorded-evidence",
-        "evidence=inspected-and-synced-recorded-evidence",
+        "evidence=\"check:fixture\"",
+        "evidence=\"check:fixture synced inspection\"",
     );
     std::fs::write(&file, &text).unwrap();
     assert!(repo
@@ -499,7 +997,7 @@ fn approval_accepts_file_edits_after_vault_sync_without_rematerializing_headers(
     let result = repo
         .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
-    assert_eq!(result.completed.len(), 3);
+    assert_eq!(result.completed.len(), 2);
     let approval = &repo.review_workflow_approvals().unwrap()[0];
     let leases: Vec<MaterializationLease> =
         serde_json::from_value(approval["materializations"].clone()).unwrap();
@@ -630,8 +1128,8 @@ fn record_path(repo: &Repository, path: &str) {
 }
 
 #[test]
-fn publish_approval_records_new_and_modified_vault_files_and_is_repeatable() {
-    let (repo, _dir, identity, pair, subject) = setup(2, false);
+fn approval_does_not_auto_record_or_synchronize_unrelated_vault_files() {
+    let (repo, _dir, identity, pair, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     // Track existing vault files so approval exercises modifications as well as
@@ -644,20 +1142,19 @@ fn publish_approval_records_new_and_modified_vault_files_and_is_repeatable() {
     .unwrap();
     let before = repo.effective_history(None).unwrap().len();
     let result = repo
-        .publish_review_approval(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
-    assert!(repo.review_vault_pending_paths().unwrap().is_empty());
-    assert!(repo.vault_retrieve("notes.md").unwrap().is_some());
-    assert_eq!(repo.effective_history(None).unwrap().len(), before + 1);
+    assert!(repo.vault_retrieve("notes.md").unwrap().is_none());
+    assert_eq!(repo.effective_history(None).unwrap().len(), before);
     let repeated = repo
-        .publish_review_approval(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
     assert_eq!(repeated.approval, result.approval);
-    assert_eq!(repo.effective_history(None).unwrap().len(), before + 1);
+    assert_eq!(repo.effective_history(None).unwrap().len(), before);
 }
 
 #[test]
-fn publish_approval_refuses_mixed_changes_before_completing_review() {
+fn approval_preserves_unrelated_work_without_recording_it() {
     for (path, tracked) in [
         ("lib.rs", false),
         ("lib.rs", true),
@@ -668,17 +1165,15 @@ fn publish_approval_refuses_mixed_changes_before_completing_review() {
         finish_agent_checks(&repo, &opened);
         std::fs::write(dir.path().join(path), "unrelated user work\n").unwrap();
         let before = repo.effective_history(None).unwrap().len();
-        let error = repo
-            .publish_review_approval(&opened.intent, &identity, &pair, &BTreeMap::new())
-            .unwrap_err();
-        assert!(error.to_string().contains("outside .vault"), "{error}");
+        repo.approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+            .unwrap();
         assert_eq!(repo.effective_history(None).unwrap().len(), before);
-        assert!(repo.review_workflow_approvals().unwrap().is_empty());
+        assert_eq!(repo.review_workflow_approvals().unwrap().len(), 1);
         assert_eq!(
             bridge::read_intent(&repo, &opened.intent)
                 .unwrap()
                 .frontmatter["status"],
-            "in_progress"
+            "done"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join(path)).unwrap(),
@@ -688,7 +1183,7 @@ fn publish_approval_refuses_mixed_changes_before_completing_review() {
 }
 
 #[test]
-fn publish_approval_finishes_recording_an_already_retained_approval() {
+fn repeated_approval_reuses_an_already_retained_signature() {
     let (repo, _dir, identity, pair, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
@@ -696,10 +1191,9 @@ fn publish_approval_finishes_recording_an_already_retained_approval() {
         .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
     let published = repo
-        .publish_review_approval(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
     assert_eq!(approved.approval, published.approval);
-    assert!(repo.review_vault_pending_paths().unwrap().is_empty());
     assert_eq!(repo.review_workflow_approvals().unwrap().len(), 1);
 }
 
@@ -712,7 +1206,7 @@ struct NativeFixture {
 }
 
 fn native_fixture(approved: bool) -> NativeFixture {
-    let (repo, dir, identity, pair, subject) = setup_fixture(2, false, true);
+    let (repo, dir, identity, pair, subject) = setup_fixture(1, false, true);
     let target = repo
         .get_view_info(repo.current_view())
         .unwrap()
@@ -801,7 +1295,7 @@ fn native_snapshot_approvals_without_new_transition_fields_remain_usable() {
 }
 
 #[test]
-fn publish_approval_leaves_clean_source_ready_for_explicit_insertion() {
+fn approval_leaves_target_unchanged_until_explicit_insertion() {
     let (repo, _dir, identity, pair, subject) = setup_fixture(1, false, true);
     let target = repo
         .get_view_info(repo.current_view())
@@ -812,9 +1306,8 @@ fn publish_approval_leaves_clean_source_ready_for_explicit_insertion() {
     let opened = repo.open_review_intent(&subject).unwrap();
     finish_agent_checks(&repo, &opened);
     let approval = repo
-        .publish_review_approval(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
         .unwrap();
-    assert!(repo.review_vault_pending_paths().unwrap().is_empty());
     assert_eq!(repo.get_view_info(&target).unwrap().state, before);
     let inserted = repo
         .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))

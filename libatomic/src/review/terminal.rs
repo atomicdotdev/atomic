@@ -282,6 +282,17 @@ pub(super) fn render(graph: &ReviewGraph, details: bool) -> String {
         if pass.pass == ReviewPass::IntentConformance {
             if let Some(view) = comparison.or(snapshot) {
                 let context = &view.properties["conformance"];
+                if let Some(coverage) = context["approved_reviews"].as_object() {
+                    let covered = coverage
+                        .values()
+                        .filter(|reviews| {
+                            reviews
+                                .as_array()
+                                .is_some_and(|reviews| !reviews.is_empty())
+                        })
+                        .count();
+                    writeln!(text, "Signed source-intent review coverage: {covered}/{}; state validation only, no additional approval", coverage.len()).unwrap();
+                }
                 if let Some(intents) = context["intents"].as_array() {
                     writeln!(
                         text,
@@ -300,6 +311,21 @@ pub(super) fn render(graph: &ReviewGraph, details: bool) -> String {
                             intent["source_kind"].as_str().unwrap_or("unavailable")
                         )
                         .unwrap();
+                        if let Some(reviews) = intent["id"]
+                            .as_str()
+                            .and_then(|id| context["approved_reviews"][id].as_array())
+                        {
+                            writeln!(
+                                text,
+                                "    Review coverage: {}",
+                                if reviews.is_empty() {
+                                    "missing or stale"
+                                } else {
+                                    "existing signed criterion judgments"
+                                }
+                            )
+                            .unwrap();
+                        }
                     }
                 }
                 if let Some(changes) = context["changes"]

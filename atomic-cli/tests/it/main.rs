@@ -18,6 +18,7 @@ mod cli_surface_integration_test;
 mod clone_sidecar_integration_test;
 mod compact_service_integration_test;
 mod concurrent_intent_reads_test;
+mod criterion_review_workflow_test;
 mod cross_stream_matrix_test;
 mod diagnostics_integration_test;
 mod doctor_schema_upgrade_test;

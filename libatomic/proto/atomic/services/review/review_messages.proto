@@ -23,3 +23,83 @@ message GenerateReviewResponse {
   // including selection, graph, analysis, view comparison and verification pins.
   VersionedBytes report = 1;
 }
+
+enum ReviewOutputFormat {
+  REVIEW_OUTPUT_FORMAT_UNSPECIFIED = 0;
+  REVIEW_OUTPUT_FORMAT_TEXT = 1;
+  REVIEW_OUTPUT_FORMAT_HTML = 2;
+}
+
+message RenderReviewRequest {
+  RepositoryRef repository = 1;
+  // The nested repository may be omitted; if supplied it must equal repository.
+  GenerateReviewRequest selection = 2;
+  ReviewOutputFormat format = 3;
+  bool details = 4;
+}
+message RenderReviewResponse {
+  string content = 1;
+  string media_type = 2;
+}
+
+message PrepareSourceReviewRequest {
+  RepositoryRef repository = 1;
+  string source_intent = 2;
+  optional string change = 3;
+  optional bytes findings = 4;
+}
+message PrepareSourceReviewResponse {
+  // atomic.review.subject.v1. Forward unchanged to OpenReview; do not reconstruct
+  // this authority-bearing document through JavaScript's number representation.
+  VersionedBytes subject = 1;
+  string markdown = 2;
+  string subject_ref = 3;
+  string report_hash = 4;
+}
+message OpenReviewRequest {
+  RepositoryRef repository = 1;
+  RequestMeta meta = 2;
+  VersionedBytes subject = 3;
+}
+message OpenReviewResponse {
+  VersionedBytes review = 1; // atomic.review.open.v1
+  ResponseMeta meta = 100;
+}
+message GetReviewRequest {
+  RepositoryRef repository = 1;
+  string review_intent = 2;
+}
+message GetReviewResponse {
+  VersionedBytes detail = 1; // atomic.review.detail.v1: stored body/node/subject
+  string source_hash = 2;
+  string subject_ref = 3;
+}
+message ApproveReviewRequest {
+  RepositoryRef repository = 1;
+  RequestMeta meta = 2;
+  string review_intent = 3;
+  // Existing local identity name. No private keys, passphrases or identity paths.
+  string identity = 4;
+  string expected_subject = 5;
+  string expected_review_source_hash = 6;
+  // Required explicit human action. No report, signature or UI state implies it.
+  bool confirm = 7;
+  map<string, string> accepted_findings = 8;
+}
+message ApproveReviewResponse {
+  VersionedBytes approval = 1; // atomic.review.approval-result.v1
+  ResponseMeta meta = 100;
+}
+message InspectReviewsRequest { RepositoryRef repository = 1; }
+message InspectReviewsResponse {
+  VersionedBytes inventory = 1; // atomic.review.inventory.v1
+}
+message CancelReviewJobRequest {
+  RepositoryRef repository = 1;
+  RequestMeta meta = 2;
+  string job_id = 3; // UUID of an existing legacy job; cleanup only
+}
+message CancelReviewJobResponse {
+  VersionedBytes job = 1; // atomic.review.legacy-job.v1
+  ResponseMeta meta = 100;
+}

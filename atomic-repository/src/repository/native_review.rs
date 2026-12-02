@@ -51,6 +51,28 @@ pub(super) struct ContentAcceptance {
     changes: Vec<ContentTransition>,
 }
 
+impl ContentAcceptance {
+    pub(super) fn matches_source(
+        &self,
+        source_hash: &str,
+        tree: &super::ProjectTree,
+    ) -> Result<bool, RepositoryError> {
+        if self.schema != "atomic.review-content.v1" || self.approved_source_hash != source_hash {
+            return Err(refused("approval content and retained report disagree"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.changes.iter().any(|change| !seen.insert(&change.path)) {
+            return Err(refused("duplicate approved content path"));
+        }
+        let current = files(tree);
+        Ok(!self.changes.is_empty()
+            && self
+                .changes
+                .iter()
+                .all(|change| current.get(&change.path) == change.after.as_ref()))
+    }
+}
+
 fn files(tree: &super::ProjectTree) -> BTreeMap<Vec<u8>, FileContent> {
     tree.manifest
         .entries
@@ -175,11 +197,18 @@ impl Repository {
         }
         let project = self.project_id()?.to_urn();
         let mut accepted = Vec::new();
+        let mut covered_views = BTreeMap::new();
         for approval in approvals {
+            if approval["schema"] == "atomic.review-approval.v2"
+                && approval["coverageComplete"] != true
+            {
+                continue;
+            }
             let reference = approval["subject"]
                 .as_str()
                 .ok_or_else(|| refused("approval subject missing"))?;
             let subject = self.retained_review_subject(reference)?;
+            subject.validate_card_approval(&approval)?;
             if subject.scope.project != project || approval["reportHash"] != subject.report_hash {
                 return Err(refused(
                     "approval and retained report belong to different projects or reports",
@@ -216,6 +245,32 @@ impl Repository {
             if !covers {
                 continue;
             }
+            // New source-intent reviews do not approve their neighbours merely
+            // because their evidence snapshot contains the same view's bytes.
+            // Reuse existing signed coverage; never demand a spanning approval.
+            if subject.schema == "atomic.review-workflow.v3" {
+                let covered = if let Some(covered) = covered_views.get(&subject.scope.view) {
+                    *covered
+                } else {
+                    let mut intents = Vec::new();
+                    for source in
+                        crate::intent_bridge::view_intent_sources(self, &subject.scope.view)?
+                            .entries
+                    {
+                        let node = crate::intent_bridge::lift(&source.inputs)?;
+                        if node.kind != "review" && node.status != "icebox" {
+                            intents.push(node.id);
+                        }
+                    }
+                    let coverage = self.review_coverage(&subject.scope.view, &intents)?;
+                    let covered = !coverage.values().any(Vec::is_empty);
+                    covered_views.insert(subject.scope.view.clone(), covered);
+                    covered
+                };
+                if !covered {
+                    continue;
+                }
+            }
             accepted.push(NativeReviewEvidence {
                 approval: super::review_workflow::approval_hash(&approval)?,
                 review: approval["review"]
@@ -236,6 +291,6 @@ impl Repository {
                 approval: Some(approval),
             });
         }
-        Err(refused("approved content does not match the content this insertion would produce. Review and approve the changed content; do not restructure changes, create a session, or modify trust settings"))
+        Err(refused("approved content does not match the content this insertion would produce, or included source intents lack signed review coverage. Review and approve the changed content and uncovered source intents; do not create a spanning approval, restructure changes, create a session, or modify trust settings"))
     }
 }
