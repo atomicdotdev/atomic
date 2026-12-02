@@ -991,6 +991,40 @@ fn commit_changed_paths(repo_root: &Path, parent: &str, commit: &str) -> Option<
     Some(paths)
 }
 
+/// The path where a commit puts a directory in place of a file, or a file
+/// in place of a directory, if it does.
+///
+/// Git records that as removed paths plus added paths, one of which is a
+/// parent directory of the other. Atomic does not record the swap as one
+/// change: the turn would record the removals and lose the additions.
+fn file_directory_swap(changed: &[CommitPath]) -> Option<&str> {
+    use std::collections::BTreeSet;
+
+    let paths_absent_on = |side: fn(&CommitPath) -> &str| -> BTreeSet<&str> {
+        changed
+            .iter()
+            .filter(|entry| side(entry) == GIT_ABSENT_MODE)
+            .map(|entry| entry.path.as_str())
+            .collect()
+    };
+    let removed = paths_absent_on(|entry| &entry.new_mode);
+    let added = paths_absent_on(|entry| &entry.old_mode);
+    parent_directory_among(&added, &removed).or_else(|| parent_directory_among(&removed, &added))
+}
+
+/// The first parent directory of a path in `paths` that is itself a path in
+/// `others`.
+fn parent_directory_among<'a>(
+    paths: &std::collections::BTreeSet<&'a str>,
+    others: &std::collections::BTreeSet<&'a str>,
+) -> Option<&'a str> {
+    paths.iter().find_map(|path| {
+        path.match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .find(|parent| others.contains(parent))
+    })
+}
+
 /// Why recording this turn would NOT reproduce `commit` exactly, or `None`
 /// when it would (CB-12A follow-up AC-8).
 ///
@@ -998,9 +1032,11 @@ fn commit_changed_paths(repo_root: &Path, parent: &str, commit: &str) -> Option<
 /// The recorder decides for itself what a turn contains: tracked changes in
 /// `status` (already narrowed by any ownership manifest) plus the untracked
 /// paths it will auto-add. A commit is exact only when those two sets are the
-/// same paths, and every path is a regular file Atomic projects faithfully.
-/// A new `.gitignore`, a `build/` output, an executable or a symlink in the
-/// commit therefore keeps the durable refusal instead of a partial record.
+/// same paths, every path is a regular file Atomic projects faithfully, and
+/// no path changes between a file and a directory. A new `.gitignore`, a
+/// `build/` output, an executable, a symlink or a file replaced by a
+/// directory in the commit therefore keeps the durable refusal instead of a
+/// partial record.
 fn managed_commit_selection_mismatch(
     repo_root: &Path,
     parent: &str,
@@ -1025,6 +1061,12 @@ fn managed_commit_selection_mismatch(
                 entry.path, entry.old_mode, entry.new_mode
             ));
         }
+    }
+    if let Some(path) = file_directory_swap(&changed) {
+        return Some(format!(
+            "the commit replaces a file with a directory, or a directory with a file, at \
+             '{path}', which one Atomic change cannot record"
+        ));
     }
     let committed: BTreeSet<&str> = changed.iter().map(|entry| entry.path.as_str()).collect();
     let tracked: Vec<String> = status
@@ -1080,6 +1122,32 @@ fn inexact_managed_commit_refusal(
         .and_then(|git| git.head_oid.as_deref())?;
     let reason =
         managed_commit_selection_mismatch(repo_root, parent, commit, status, untracked_paths)?;
+    Some(managed_commit_refusal(options, transition, commit, &reason))
+}
+
+/// Build the refusal for an exact managed commit with a path Atomic cannot
+/// start tracking (a file replaced by a directory of the same name, for
+/// one). Skipping that path would record only part of the commit, so the
+/// turn records nothing instead. `None` when the turn has no exact managed
+/// commit, where skipping an unaddable path stays the best effort.
+fn unaddable_managed_commit_refusal(
+    options: &TurnRecordOptions<'_>,
+    git_transition: &Option<RecordedGitTransition>,
+    add_error: &dyn std::fmt::Display,
+) -> Option<InexactManagedCommit> {
+    let transition = git_transition.as_ref()?;
+    let commit = transition.exact_commit_oid.as_deref()?;
+    let reason = format!("Atomic cannot track every path the commit adds: {add_error}");
+    Some(managed_commit_refusal(options, transition, commit, &reason))
+}
+
+/// The durable refusal for a managed commit that is not recorded as-is.
+fn managed_commit_refusal(
+    options: &TurnRecordOptions<'_>,
+    transition: &RecordedGitTransition,
+    commit: &str,
+    reason: &str,
+) -> InexactManagedCommit {
     log::warn!(
         "Managed commit {} of session {} turn {} is not exactly the turn's content ({}); \
          nothing is recorded and the commit stays in Git",
@@ -1099,11 +1167,11 @@ fn inexact_managed_commit_refusal(
         SessionIncompleteOrigin::ManagedCaptureAwaitingReassembly,
     )
     .with_unbound_commits(vec![commit.to_string()]);
-    Some(InexactManagedCommit {
+    InexactManagedCommit {
         operations: transition.operations.clone(),
         capture: transition.capture,
         incomplete,
-    })
+    }
 }
 
 /// The Git commit a managed turn ended on, when that commit is exactly the
@@ -1114,6 +1182,188 @@ pub struct ExactManagedCommit {
     pub commit_oid: String,
     /// HEAD when the turn started: the commit the turn's work builds on.
     pub parent_oid: String,
+}
+
+/// The commit an in-flight turn moved a detached HEAD to, with the boundary
+/// observed at it.
+struct OpenTurnCommit {
+    /// The boundary observed now, with HEAD detached at `commit_oid`.
+    boundary_end: TurnBoundary,
+    /// HEAD when the turn started.
+    parent_oid: String,
+    /// HEAD now.
+    commit_oid: String,
+}
+
+/// The commit the in-flight turn of `session` ended on, when the latest
+/// commit-time capture authenticates it.
+///
+/// Both turn boundaries sit on a detached HEAD (the session's Draft view,
+/// RFC §8.1) in the same working copy, HEAD moved to a different tree, and
+/// the capture verifies for this session, turn, working copy, parent HEAD
+/// and committed tree. A commit that moved a branch, or switched branches,
+/// is not this case.
+fn captured_commit_of_open_turn(
+    repo: &atomic_repository::Repository,
+    repo_root: &Path,
+    session: &crate::turn::session::AgentSession,
+) -> Option<OpenTurnCommit> {
+    let turn = session.turn_count.saturating_add(1);
+    let boundary_start = session.boundary_start.as_ref()?;
+    let start_git = boundary_start.git.as_ref()?;
+    let boundary_end = capture_turn_boundary(repo, repo_root, &session.session_id, turn)?;
+    let end_git = boundary_end.git.as_ref()?;
+    if start_git.head_symref.is_some() || end_git.head_symref.is_some() {
+        return None;
+    }
+    if boundary_start.working_copy != boundary_end.working_copy {
+        return None;
+    }
+    let parent_oid = start_git.head_oid.clone()?;
+    let commit_oid = end_git.head_oid.clone()?;
+    if parent_oid == commit_oid || start_git.head_tree == end_git.head_tree {
+        return None;
+    }
+    let capture = crate::turn::capture::verify_capture(
+        &sessions_dir_for(repo_root),
+        session,
+        turn,
+        &boundary_end.working_copy,
+        Some(parent_oid.as_str()),
+        end_git.head_tree.as_deref(),
+        boundary_start.at,
+    );
+    match capture {
+        Ok(Some(_)) => Some(OpenTurnCommit {
+            boundary_end,
+            parent_oid,
+            commit_oid,
+        }),
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!(
+                "Commit-time capture failed authentication for session {} turn {}: {}",
+                session.session_id,
+                turn,
+                error
+            );
+            None
+        }
+    }
+}
+
+/// The change an interrupted turn end already recorded for the turn that is
+/// still in flight.
+///
+/// A hook killed after the record but before the session is saved leaves
+/// the turn's change in the session view and no outcome entry. The change
+/// is its own durable record: its hashed session envelope names this
+/// session and turn, it is the newest change of the session view, and the
+/// view has moved since the turn started. A turn that recorded nothing, a
+/// change imported from Git, and a turn number reused after the turn was
+/// abandoned all return `None`.
+fn change_recorded_for_open_turn(
+    repo: &atomic_repository::Repository,
+    session: &crate::turn::session::AgentSession,
+    turn: u32,
+    boundary_end: &TurnBoundary,
+) -> Option<atomic_core::types::Hash> {
+    let boundary_start = session.boundary_start.as_ref()?;
+    if boundary_start.view != session.view_name || boundary_end.view != session.view_name {
+        return None;
+    }
+    match (&boundary_start.view_state, &boundary_end.view_state) {
+        (Some(before), Some(after)) if before != after => {}
+        _ => return None,
+    }
+    let newest = repo
+        .log(atomic_repository::HistoryOptions::new().view(session.view_name.as_str()))
+        .ok()?
+        .pop()?;
+    let change = repo.load_change(&newest.hash).ok()?;
+    let envelope =
+        atomic_core::change::envelope::SessionEnvelope::decode(&change.hashed.metadata).ok()?;
+    (envelope.session_id == session.session_id && envelope.turn_number == turn)
+        .then_some(newest.hash)
+}
+
+/// The outcome of a turn whose change an interrupted turn end already
+/// recorded, when the turn ended on its own exact managed commit.
+///
+/// The working copy is clean because the content is already in the session
+/// view, so this turn end only finishes the bookkeeping the interrupted one
+/// did not reach. Without it the turn would be classified as a commit whose
+/// content never landed in Atomic, and the session would go incomplete over
+/// a change it recorded itself.
+fn resume_recorded_managed_commit(
+    repo: &atomic_repository::Repository,
+    repo_root: &Path,
+    options: &TurnRecordOptions<'_>,
+    boundary_end: &TurnBoundary,
+) -> Option<TurnRecordOutcome> {
+    let start_git = options.session.boundary_start.as_ref()?.git.as_ref()?;
+    let end_git = boundary_end.git.as_ref()?;
+    if start_git.head_symref.is_some() || end_git.head_symref.is_some() {
+        return None;
+    }
+    let parent = start_git.head_oid.as_deref()?;
+    let hash =
+        change_recorded_for_open_turn(repo, options.session, options.turn_number, boundary_end)?;
+    let transition =
+        classify_dirty_turn_git_transition(repo, repo_root, options, Some(boundary_end))?;
+    let commit = transition.exact_commit_oid.as_deref()?;
+    let recorded_files: Vec<String> = commit_changed_paths(repo_root, parent, commit)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    let message = repo.load_change(&hash).ok()?.hashed.header.message.clone();
+    log::info!(
+        "Turn {} of session {} was already recorded as {} by an interrupted turn end; \
+         finishing it on managed commit {}",
+        options.turn_number,
+        options.session.session_id,
+        hash.to_base32(),
+        commit
+    );
+    Some(TurnRecordOutcome {
+        hash,
+        turn_number: options.turn_number,
+        file_count: recorded_files.len(),
+        message,
+        recorded_files,
+        unhashed_data: None,
+        git_transition: Some(transition),
+    })
+}
+
+/// The result of a turn whose working copy is clean: the turn an
+/// interrupted turn end already recorded, or its classification.
+fn clean_turn_result(
+    repo: &atomic_repository::Repository,
+    repo_root: &Path,
+    options: &TurnRecordOptions<'_>,
+) -> AgentResult<TurnRecordResult> {
+    let boundary_end = capture_turn_boundary(
+        repo,
+        repo_root,
+        &options.session.session_id,
+        options.turn_number,
+    )
+    .ok_or_else(|| AgentError::RecordFailed {
+        session_id: options.session.session_id.clone(),
+        turn_number: options.turn_number,
+        reason: "Failed to capture turn-end boundary on a clean turn".to_string(),
+    })?;
+    if let Some(outcome) = resume_recorded_managed_commit(repo, repo_root, options, &boundary_end) {
+        return Ok(TurnRecordResult::Recorded(outcome));
+    }
+    Ok(TurnRecordResult::Classified(classify_clean_turn(
+        repo,
+        repo_root,
+        options,
+        options.session.boundary_start.clone(),
+        boundary_end,
+    )))
 }
 
 /// Decide, before the turn is recorded, whether the in-flight turn of
@@ -1136,47 +1386,11 @@ pub fn exact_managed_commit_at_turn_end(
     session: &crate::turn::session::AgentSession,
 ) -> Option<ExactManagedCommit> {
     let turn = session.turn_count.saturating_add(1);
-    let boundary_start = session.boundary_start.as_ref()?;
-    let start_git = boundary_start.git.as_ref()?;
-    let boundary_end = capture_turn_boundary(repo, repo_root, &session.session_id, turn)?;
-    let end_git = boundary_end.git.as_ref()?;
-
-    // A Draft session view is projected onto a detached HEAD (RFC §8.1). A
-    // commit that moved a branch, or switched branches, is not this case.
-    if start_git.head_symref.is_some() || end_git.head_symref.is_some() {
-        return None;
-    }
-    if boundary_start.working_copy != boundary_end.working_copy {
-        return None;
-    }
-    let parent_oid = start_git.head_oid.clone()?;
-    let commit_oid = end_git.head_oid.clone()?;
-    if parent_oid == commit_oid || start_git.head_tree == end_git.head_tree {
-        return None;
-    }
-
-    let capture = crate::turn::capture::verify_capture(
-        &sessions_dir_for(repo_root),
-        session,
-        turn,
-        &boundary_end.working_copy,
-        Some(parent_oid.as_str()),
-        end_git.head_tree.as_deref(),
-        boundary_start.at,
-    );
-    match capture {
-        Ok(Some(_)) => {}
-        Ok(None) => return None,
-        Err(error) => {
-            log::warn!(
-                "Commit-time capture failed authentication for session {} turn {}: {}",
-                session.session_id,
-                turn,
-                error
-            );
-            return None;
-        }
-    }
+    let OpenTurnCommit {
+        parent_oid,
+        commit_oid,
+        ..
+    } = captured_commit_of_open_turn(repo, repo_root, session)?;
     if worktree_has_remainder(repo_root) {
         return None;
     }
@@ -1236,10 +1450,38 @@ pub fn recorded_turn_ended_on_managed_commit(repo_root: &Path, commit_oid: &str)
     };
     sessions.iter().any(|session| {
         session.incomplete().is_none()
-            && session.turn_outcomes.iter().any(|entry| {
+            && (session.turn_outcomes.iter().any(|entry| {
                 turn_recorded_managed_commit(&sessions_dir, session, entry, commit_oid)
-            })
+            }) || open_turn_recorded_managed_commit(repo_root, session, commit_oid))
     })
+}
+
+/// Whether the in-flight turn of `session` already recorded its change and
+/// ended on `commit_oid`: a turn end interrupted after the record but before
+/// the session was saved. The evidence is the recorded change itself plus
+/// the commit-time capture, which must authenticate the commit.
+fn open_turn_recorded_managed_commit(
+    repo_root: &Path,
+    session: &crate::turn::session::AgentSession,
+    commit_oid: &str,
+) -> bool {
+    if !session.is_turn_active() || session.boundary_start.is_none() {
+        return false;
+    }
+    let Ok(repo) = atomic_repository::Repository::open_readonly(repo_root) else {
+        return false;
+    };
+    let Some(open) = captured_commit_of_open_turn(&repo, repo_root, session) else {
+        return false;
+    };
+    open.commit_oid == commit_oid
+        && change_recorded_for_open_turn(
+            &repo,
+            session,
+            session.turn_count.saturating_add(1),
+            &open.boundary_end,
+        )
+        .is_some()
 }
 
 /// Whether one persisted turn outcome is a recorded content turn that ended
@@ -1530,23 +1772,7 @@ pub fn record_turn(
     // observation-only. Otherwise a content-clean name conflict would be
     // silently ignored forever.
     if status.is_clean() && status.conflicted_count() == 0 && status.untracked_count() == 0 {
-        return Ok(TurnRecordResult::Classified(classify_clean_turn(
-            &repo,
-            repo_root,
-            options,
-            options.session.boundary_start.clone(),
-            capture_turn_boundary(
-                &repo,
-                repo_root,
-                &options.session.session_id,
-                options.turn_number,
-            )
-            .ok_or_else(|| AgentError::RecordFailed {
-                session_id: options.session.session_id.clone(),
-                turn_number: options.turn_number,
-                reason: "Failed to capture turn-end boundary on a clean turn".to_string(),
-            })?,
-        )));
+        return clean_turn_result(&repo, repo_root, options);
     }
 
     // Review R2 (ATOM::aaron::8): a mixed turn — working-copy content AND a
@@ -1653,6 +1879,23 @@ pub fn record_turn(
 
         let untracked_refs: Vec<&str> = untracked_paths.iter().map(String::as_str).collect();
         if let Err(e) = repo.add_batch(working_copy, &untracked_refs) {
+            // CB-12A AC-8: a managed commit is exact only when the turn
+            // records every path the commit changed. The per-file fallback
+            // below skips what it cannot add, which would record part of the
+            // commit beside a commit it no longer matches. The batch failed
+            // before it wrote anything, so refuse here with nothing tracked
+            // and nothing recorded.
+            if let Some(refusal) = unaddable_managed_commit_refusal(options, &git_transition, &e) {
+                return Ok(TurnRecordResult::Classified(ClassifiedTurn {
+                    outcome: ManagedTurnOutcome::RepositoryOperations {
+                        operations: refusal.operations,
+                        capture: refusal.capture,
+                    },
+                    boundary_start: options.session.boundary_start.clone(),
+                    boundary_end: dirty_boundary_end,
+                    incomplete: Some(refusal.incomplete),
+                }));
+            }
             log::warn!(
                 "Failed to add untracked files as a batch: {} (falling back to per-file add)",
                 e
@@ -1683,23 +1926,7 @@ pub fn record_turn(
 
     let status = scope::filter(status, manifest.as_ref());
     if status.is_clean() && status.conflicted_count() == 0 {
-        return Ok(TurnRecordResult::Classified(classify_clean_turn(
-            &repo,
-            repo_root,
-            options,
-            options.session.boundary_start.clone(),
-            capture_turn_boundary(
-                &repo,
-                repo_root,
-                &options.session.session_id,
-                options.turn_number,
-            )
-            .ok_or_else(|| AgentError::RecordFailed {
-                session_id: options.session.session_id.clone(),
-                turn_number: options.turn_number,
-                reason: "Failed to capture turn-end boundary on a clean turn".to_string(),
-            })?,
-        )));
+        return clean_turn_result(&repo, repo_root, options);
     }
 
     // Step 4: Build SessionEnvelope + Record the Atomic change
@@ -1786,23 +2013,7 @@ pub fn record_turn(
         Err(atomic_repository::record::RecordError::NothingToRecord) => {
             // Nothing recorded even though status looked dirty — classify
             // instead of reporting an empty turn (RFC §10.2).
-            return Ok(TurnRecordResult::Classified(classify_clean_turn(
-                &repo,
-                repo_root,
-                options,
-                options.session.boundary_start.clone(),
-                capture_turn_boundary(
-                    &repo,
-                    repo_root,
-                    &options.session.session_id,
-                    options.turn_number,
-                )
-                .ok_or_else(|| AgentError::RecordFailed {
-                    session_id: options.session.session_id.clone(),
-                    turn_number: options.turn_number,
-                    reason: "Failed to capture turn-end boundary on a clean turn".to_string(),
-                })?,
-            )));
+            return clean_turn_result(&repo, repo_root, options);
         }
         Err(e) => {
             return Err(AgentError::RecordFailed {

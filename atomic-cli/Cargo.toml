@@ -6,7 +6,10 @@ teams = ["atomic-teams"]
 # Forwards the atomic-repository opt-in test instrumentation (R8): the CLI
 # test suite builds the binary with the deterministic adoption seams. The
 # default/shipping configuration compiles no injection code at all.
-adoption-test-injection = ["atomic-repository/adoption-test-injection"]
+adoption-test-injection = [
+    "atomic-repository/adoption-test-injection",
+    "atomic-agent/adoption-test-injection",
+]
 # Non-default Git span-import experiment; no native semantic history is invented.
 experimental-span-import = []
 

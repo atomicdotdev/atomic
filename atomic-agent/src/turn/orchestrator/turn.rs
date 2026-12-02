@@ -566,6 +566,14 @@ impl TurnOrchestrator {
 
                     match record_turn(&self.repo_root, &record_options) {
                         Ok(crate::record::TurnRecordResult::Recorded(outcome)) => {
+                            // Crash seam: the change is durable, the session
+                            // has not been saved with it yet.
+                            turn_end_failpoint(
+                                "ATOMIC_FAIL_TURN_END_AFTER_RECORD",
+                                session_id,
+                                turn_number,
+                            )?;
+
                             // Track the recorded files in the session
                             let recorded_files: Vec<String> = outcome.recorded_file_list().to_vec();
                             session.add_files_touched(&recorded_files);
@@ -920,4 +928,27 @@ impl TurnOrchestrator {
             }
         }
     }
+}
+
+/// Deterministic crash seam for a turn end, in the manner of the projection
+/// failpoints: with the opt-in `adoption-test-injection` feature a set
+/// environment variable fails the hook at that point, leaving on disk what a
+/// killed hook would. Shipping builds compile the no-op: no environment
+/// value can alter a turn end.
+fn turn_end_failpoint(name: &str, session_id: &str, turn_number: u32) -> AgentResult<()> {
+    #[cfg(feature = "adoption-test-injection")]
+    {
+        if std::env::var_os(name).is_some() {
+            return Err(AgentError::RecordFailed {
+                session_id: session_id.to_owned(),
+                turn_number,
+                reason: format!("debug failpoint: {name}"),
+            });
+        }
+    }
+    #[cfg(not(feature = "adoption-test-injection"))]
+    {
+        let _ = (name, session_id, turn_number);
+    }
+    Ok(())
 }

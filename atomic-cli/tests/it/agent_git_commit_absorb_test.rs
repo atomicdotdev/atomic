@@ -28,11 +28,20 @@ impl Fixture {
     /// A Git repository with one commit on `main`, imported into Atomic with
     /// the shim enabled and reconciled (HEAD attached to `main`).
     fn new() -> Self {
+        Self::with_base_files(&[])
+    }
+
+    /// [`Fixture::new`] with more files in the base commit.
+    fn with_base_files(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let fixture = Self { dir };
         fixture.git(&["init", "-q", "-b", "main"]);
         fs::write(fixture.root().join("tracked.txt"), b"base\n").unwrap();
         fixture.git(&["add", "tracked.txt"]);
+        for (path, content) in files {
+            fixture.write(path, content);
+            fixture.git(&["add", path]);
+        }
         fixture.git(&["commit", "-q", "-m", "base"]);
         fixture.atomic(&["git", "import", "--no-vault"]);
         let key = fixture.root().join(".atomic/test-binding.key");
@@ -179,6 +188,16 @@ impl Fixture {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Delete the session's commit-time captures: the evidence that binds
+    /// a commit to a turn.
+    #[cfg(feature = "adoption-test-injection")]
+    fn remove_captures(&self) {
+        let captures = self
+            .root()
+            .join(format!(".atomic/sessions/{SESSION}/captures"));
+        fs::remove_dir_all(captures).unwrap();
     }
 
     fn session_is_incomplete(&self) -> bool {
@@ -442,6 +461,34 @@ fn a_commit_with_an_executable_file_keeps_the_durable_refusal() {
 }
 
 #[test]
+fn a_commit_that_replaces_a_file_with_a_directory_keeps_the_durable_refusal() {
+    // One Atomic change does not record a directory in place of a file: the
+    // turn would record the removal and lose what the commit adds under it.
+    let f = Fixture::new();
+    f.start_turn();
+    fs::remove_file(f.root().join("tracked.txt")).unwrap();
+    f.write("tracked.txt/inner.txt", "now a directory\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "file becomes a directory"]);
+
+    f.assert_stop_refuses(&f.head());
+    f.assert_reconcile_imports();
+}
+
+#[test]
+fn a_commit_that_replaces_a_directory_with_a_file_keeps_the_durable_refusal() {
+    let f = Fixture::with_base_files(&[("docs/guide.txt", "guide\n")]);
+    f.start_turn();
+    fs::remove_dir_all(f.root().join("docs")).unwrap();
+    f.write("docs", "now a file\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "directory becomes a file"]);
+
+    f.assert_stop_refuses(&f.head());
+    f.assert_reconcile_imports();
+}
+
+#[test]
 fn an_amended_commit_keeps_the_durable_refusal() {
     // Amending rewrites the view's projection commit instead of building on
     // it: HEAD is no longer a child of the turn's starting HEAD.
@@ -495,6 +542,32 @@ fn reconcile_does_not_adopt_a_commit_git_made_alone() {
 
     f.assert_reconcile_imports();
     assert_eq!(f.head(), foreign);
+}
+
+#[test]
+fn reconcile_does_not_import_an_absorbed_commit_again() {
+    // An absorbed commit carries no Atomic trailer and no import marker, but
+    // the checkpoint names it as the view's projection. A later import walks
+    // through it: only the commits Git made alone are imported, and the
+    // agent's change is not doubled by a Git-authored copy.
+    let f = Fixture::new();
+    f.start_turn();
+    f.write("tracked.txt", "agent fix\n");
+    f.git(&["commit", "-q", "-am", "fix: absorbed"]);
+    f.hook("stop");
+    f.hook("user-prompt");
+    f.write("tracked.txt", "agent fix\nstep one\n");
+    f.git(&["commit", "-q", "-am", "step one"]);
+    f.write("tracked.txt", "agent fix\nstep one\nstep two\n");
+    f.git(&["commit", "-q", "-am", "step two"]);
+    let refused = f.hook_output("stop");
+    assert!(!refused.status.success(), "{}", combined(&refused));
+
+    let reconciled = f.atomic(&["git", "shim", "reconcile"]);
+    assert!(reconciled.contains("Imported 2 changes"), "{reconciled}");
+    assert_eq!(f.recorded_hashes().len(), 1, "the absorbed turn is kept");
+    assert!(f.is_anchored());
+    f.atomic(&["git", "shim", "verify"]);
 }
 
 // The crash-injection seam is compiled only with the opt-in
@@ -560,5 +633,112 @@ mod interrupted {
         let session = f.session_json();
         assert_eq!(session["status"], "ended", "{session}");
         assert!(!session["last_attestation"].is_null(), "{session}");
+    }
+
+    #[test]
+    fn an_interrupted_adoption_without_its_capture_is_not_adopted() {
+        // The recorded turn alone is not enough: the commit-time capture
+        // must still authenticate the commit. Without it Git HEAD is an
+        // unexplained commit that merely has the view's content.
+        let f = Fixture::new();
+        let (view, agent_commit) = interrupt_adoption(&f);
+        f.remove_captures();
+
+        let reconciled = f.atomic_output(&["git", "shim", "reconcile"]);
+        assert!(!reconciled.status.success(), "{}", combined(&reconciled));
+        assert_ne!(f.view_ref(&view), agent_commit, "nothing is adopted");
+        assert_eq!(f.head(), agent_commit);
+    }
+
+    /// Record the turn, then die before the session is saved with it: the
+    /// change is in the session view, the session still has the turn open.
+    fn interrupt_after_record(f: &Fixture) -> (String, String) {
+        let view = f.start_turn();
+        f.write("tracked.txt", "agent fix\n");
+        f.git(&["commit", "-q", "-am", "fix: interrupted"]);
+        let agent_commit = f.head();
+        let interrupted = f.hook_output_with("stop", &[("ATOMIC_FAIL_TURN_END_AFTER_RECORD", "1")]);
+        assert!(!interrupted.status.success(), "{}", combined(&interrupted));
+        assert!(f.recorded_hashes().is_empty(), "the session was not saved");
+        assert!(!f.session_is_incomplete());
+        assert!(!f.is_anchored(), "unanchored until the commit is adopted");
+        assert_eq!(f.head(), agent_commit);
+        (view, agent_commit)
+    }
+
+    /// The interrupted turn is finished: its change is the session's, its
+    /// commit is the view's projection, and nothing is left to repair.
+    fn assert_turn_finished(f: &Fixture, view: &str, agent_commit: &str) {
+        assert_eq!(f.recorded_hashes().len(), 1, "the turn keeps its change");
+        assert_eq!(f.head(), agent_commit);
+        assert_eq!(f.view_ref(view), agent_commit);
+        assert!(!f.session_is_incomplete());
+        assert!(f.atomic(&["status", "--short"]).trim().is_empty());
+        f.atomic(&["git", "shim", "verify"]);
+    }
+
+    #[test]
+    fn a_turn_interrupted_after_its_record_is_finished_by_a_retried_stop() {
+        let f = Fixture::new();
+        let (view, agent_commit) = interrupt_after_record(&f);
+
+        let stop = f.hook("stop");
+        assert_eq!(hook_json(&stop)["recorded"], true, "{}", combined(&stop));
+        assert_turn_finished(&f, &view, &agent_commit);
+    }
+
+    #[test]
+    fn a_turn_interrupted_after_its_record_is_finished_by_the_session_end() {
+        let f = Fixture::new();
+        let (view, agent_commit) = interrupt_after_record(&f);
+
+        f.hook("session-end");
+        assert_turn_finished(&f, &view, &agent_commit);
+        let session = f.session_json();
+        assert_eq!(session["status"], "ended", "{session}");
+        assert!(!session["last_attestation"].is_null(), "{session}");
+    }
+
+    #[test]
+    fn a_turn_interrupted_after_its_record_is_recovered_by_reconcile() {
+        let f = Fixture::new();
+        let (view, agent_commit) = interrupt_after_record(&f);
+
+        let reconciled = f.atomic(&["git", "shim", "reconcile"]);
+        assert!(reconciled.contains("Adopted Git HEAD"), "{reconciled}");
+        assert_eq!(f.view_ref(&view), agent_commit);
+        // The turn itself is still open; its own end finishes it.
+        f.hook("stop");
+        assert_turn_finished(&f, &view, &agent_commit);
+    }
+
+    #[test]
+    fn a_turn_interrupted_after_its_record_does_not_block_the_next_turn() {
+        let f = Fixture::new();
+        let (view, agent_commit) = interrupt_after_record(&f);
+
+        // No manual step: the next prompt adopts the commit and goes on.
+        f.hook("user-prompt");
+        assert_eq!(f.view_ref(&view), agent_commit);
+        assert!(f.is_anchored());
+        f.write("tracked.txt", "agent fix\nnext turn\n");
+        f.git(&["commit", "-q", "-am", "next turn"]);
+        let stop = f.hook("stop");
+        assert_eq!(hook_json(&stop)["recorded"], true, "{}", combined(&stop));
+        assert_eq!(f.git(&["rev-parse", "HEAD^"]), agent_commit);
+        assert!(!f.session_is_incomplete());
+        f.atomic(&["git", "shim", "verify"]);
+    }
+
+    #[test]
+    fn a_turn_interrupted_after_its_record_is_not_adopted_without_its_capture() {
+        let f = Fixture::new();
+        let (view, agent_commit) = interrupt_after_record(&f);
+        f.remove_captures();
+
+        let reconciled = f.atomic_output(&["git", "shim", "reconcile"]);
+        assert!(!reconciled.status.success(), "{}", combined(&reconciled));
+        assert_ne!(f.view_ref(&view), agent_commit, "nothing is adopted");
+        assert_eq!(f.head(), agent_commit);
     }
 }
