@@ -44,6 +44,7 @@ use crate::daemon::{
 /// read-only knowledge queries, vault get/list/context, attestation verification, and
 /// bounded evidence replay and the complete review surface (generation/render,
 /// source preparation, pinned open/get/approval, historical inspection and cleanup).
+/// Typed turn dispatch uses the canonical provenance handler and recording engine.
 /// View-scoped vault reads are not supported; unsupported
 /// methods fail explicitly with `Unimplemented`.
 #[derive(Clone)]
@@ -106,6 +107,17 @@ impl LocalService {
             }};
         }
         match method {
+            "/atomic.ProvenanceService/DispatchTurnEvent" => {
+                use crate::atomic::provenance_service_server::ProvenanceService;
+                let request = decode::<crate::atomic::DispatchTurnEventRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = crate::daemon::services_agent::ProvenanceImpl {
+                    state: self.state.clone(),
+                }
+                .dispatch_turn_event(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
             "/atomic.ReviewService/GenerateReview" => {
                 review_call!(crate::atomic::GenerateReviewRequest, generate_review)
             }

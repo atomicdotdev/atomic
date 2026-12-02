@@ -47,13 +47,30 @@ Supported local methods include repository resolution; status, log, change and
 restore-preview reads; add/record and view lifecycle operations; knowledge
 queries; repository-wide vault get/list/context; attestation verification; and
 SyncService PushChanges, PullChanges, ListRemotes and ManageRemotes plus
-RepositoryMutationService.InsertChanges; and the complete ReviewService surface.
+RepositoryMutationService.InsertChanges; the complete ReviewService surface; and
+ProvenanceService.DispatchTurnEvent.
 Other methods return `Unimplemented`.
 Malformed messages and missing repository references return `InvalidArgument`.
 Repository references belong to the resolving service instance; its clones share
 them. Methods delegate to the existing handlers, not a parallel implementation.
 This API is for trusted local callers and does not run remote authentication
 middleware. Existing redb locking and database-open recovery behavior remain.
+
+### Typed lifecycle dispatch
+
+`/atomic.ProvenanceService/DispatchTurnEvent` delegates to the existing
+`ProvenanceImpl` handler and `TurnOrchestrator`, preserving the normal recording,
+provenance journal and hook-health path. There is no embedded-only recorder or
+CLI fallback. Callers supply an explicit registered agent ID and typed event.
+Malformed IDs (including parent IDs), unknown events/agents, invalid explicit
+timestamps and malformed supplementary JSON fail with `InvalidArgument` rather
+than creating sessions or silently dropping bad values. Session IDs are bounded
+by UTF-8 byte length; error formatting is safe for multibyte input.
+
+Node callers provide explicit protobuf timestamps. The shared handler preserves
+the earlier RPC seam's fallback only when a timestamp is absent; invalid supplied
+timestamps are never clamped or replaced with the server clock. Existing
+validation-failure hook-health reporting remains intact.
 
 ### Trusted-local sync credentials
 
