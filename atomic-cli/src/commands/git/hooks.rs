@@ -887,6 +887,26 @@ fn gate_config(
         )
 }
 
+/// The tree of the index Git is committing from, when the pre-commit hook
+/// was handed one through `GIT_INDEX_FILE`.
+///
+/// Advisory like the rest of the capture: any failure keeps the primary
+/// index observation, and a wrong tree can only make the capture fail
+/// verification against the committed tree later — it never widens trust.
+fn commit_index_tree(root: &Path) -> Option<String> {
+    let named = std::env::var_os("GIT_INDEX_FILE")?;
+    let path = PathBuf::from(named);
+    // Git runs hooks from the worktree root and may pass a relative path.
+    let path = if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    };
+    let git = git2::Repository::open(root).ok()?;
+    let mut index = git2::Index::open(&path).ok()?;
+    index.write_tree_to(&git).ok().map(|tree| tree.to_string())
+}
+
 pub(crate) fn record_pre_commit(root: &Path) -> CliResult<()> {
     let root = canonical_root(root)?;
     let sessions_dir = match atomic_repository::Repository::canonical_dot_dir(&root) {
@@ -895,7 +915,7 @@ pub(crate) fn record_pre_commit(root: &Path) -> CliResult<()> {
     };
 
     // One git observation covers every active session's capture.
-    let token = match atomic_repository::observe_git_metadata(&root) {
+    let mut token = match atomic_repository::observe_git_metadata(&root) {
         Ok(observation) => observation.token(),
         Err(error) => {
             print_warning(&format!(
@@ -921,6 +941,17 @@ pub(crate) fn record_pre_commit(root: &Path) -> CliResult<()> {
         Ok(active) => active,
         Err(_) => return Ok(()),
     };
+    if active.is_empty() {
+        return Ok(());
+    }
+    // `git commit -a`, `git commit <paths>` and `--only` build the commit
+    // from a temporary index that Git names in GIT_INDEX_FILE; the primary
+    // index still holds the pre-commit stage. The capture must bind the tree
+    // Git is about to commit, or the turn-end consumer can never prove it.
+    // Only computed when a session is there to capture for.
+    if let Some(tree) = commit_index_tree(&root) {
+        token.index_tree = Some(tree);
+    }
 
     for mut session in active {
         let turn = session.turn_count + 1;

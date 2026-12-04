@@ -293,8 +293,12 @@ impl Command for Hooks {
         // flush, status, view alignment, record, provenance, or attestation can
         // happen first. Refusal requests capture-or-reuse WIP for both managed
         // and direct agent sessions.
-        let boundary_refusal =
-            guard_agent_boundary(&repo_root, &mut managed, &event.session_id, hook_type)?;
+        let (boundary_refusal, managed_commit) =
+            match guard_agent_boundary(&repo_root, &mut managed, &event.session_id, hook_type)? {
+                AgentBoundary::Ready => (None, None),
+                AgentBoundary::Refused(refusal) => (Some(refusal), None),
+                AgentBoundary::ManagedCommit(commit) => (None, Some(commit)),
+            };
 
         // Session selection can now publish a Git projection. Validate the
         // original boundary before the orchestrator changes the desired view;
@@ -307,10 +311,29 @@ impl Command for Hooks {
                 atomic_repository::database_lock_wait(),
             )
             .map_err(CliError::Repository)?;
-            let _workspace = crate::commands::workspace_txn::enter_workspace(
+            let entered = crate::commands::workspace_txn::enter_workspace(
                 &mut repo,
                 WorkspaceTxnMode::Reconcile,
-            )?;
+            )
+            .map(drop);
+            if let Err(refusal) = entered {
+                // The redb handle must be released before the adoption opens
+                // its own; a workspace that is still unanchored keeps the
+                // original refusal.
+                drop(repo);
+                if !recover_interrupted_adoption(&repo_root) {
+                    return Err(refusal);
+                }
+                let mut repo = Repository::open_for_workspace_transaction_wait(
+                    &repo_root,
+                    atomic_repository::database_lock_wait(),
+                )
+                .map_err(CliError::Repository)?;
+                crate::commands::workspace_txn::enter_workspace(
+                    &mut repo,
+                    WorkspaceTxnMode::Reconcile,
+                )?;
+            }
         }
 
         // Create a tokio runtime for the async orchestrator
@@ -406,7 +429,13 @@ impl Command for Hooks {
                         &repo_root,
                         view,
                         &outcome.hash,
+                        managed_commit
+                            .as_ref()
+                            .map(|commit| commit.commit_oid.as_str()),
                     )?;
+                }
+                if let Some(commit) = &managed_commit {
+                    ensure_anchored_after_managed_commit(&repo_root, commit)?;
                 }
             }
             Ok::<_, CliError>(dispatch_result)
@@ -546,16 +575,184 @@ pub(crate) fn hold_turn_publication_lock(
     }
 }
 
+/// What the ending boundary of an agent hook decided.
+#[derive(Debug)]
+pub(crate) enum AgentBoundary {
+    /// The workspace is safely anchored, or the hook has no ending boundary.
+    Ready,
+    /// The boundary refused: the turn must not interpret the working copy.
+    Refused(IncompleteSession),
+    /// The workspace is unanchored only because the turn ended on its own
+    /// exact Git commit. The turn records, then adopts that commit as the
+    /// session view's projection.
+    ManagedCommit(atomic_agent::record::ExactManagedCommit),
+}
+
+#[cfg(test)]
+impl AgentBoundary {
+    /// The durable refusal, when the boundary refused.
+    pub(crate) fn into_refusal(self) -> Option<IncompleteSession> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Ready | Self::ManagedCommit(_) => None,
+        }
+    }
+}
+
+/// The exact managed commit that explains a detached-HEAD refusal at turn
+/// end, if there is one (CB-12A follow-up AC-8).
+///
+/// The agent library proves the commit is the turn's own work (authenticated
+/// commit-time capture, no worktree remainder). This adds the checks only the
+/// CLI can make: the verified checkpoint still names the session's Draft view
+/// at the commit's parent, and the commit is that parent's single direct
+/// child, so an amend, rebase, merge or foreign commit never qualifies.
+fn exact_managed_commit(
+    repository: &Repository,
+    repository_root: &std::path::Path,
+    session_id: &str,
+    remediation: &atomic_repository::WorkspaceRemediation,
+) -> Option<atomic_agent::record::ExactManagedCommit> {
+    let atomic_repository::WorkspaceRemediation::Unanchored {
+        state: atomic_repository::UnanchoredWorkspace::DetachedHead { oid },
+        ..
+    } = remediation
+    else {
+        return None;
+    };
+    match exact_managed_commit_at(repository, repository_root, session_id, oid) {
+        Ok(commit) => Some(commit),
+        Err(reason) => {
+            log::info!(
+                "hooks: detached HEAD {oid} is not absorbed into the turn of session \
+                 {session_id}: {reason}"
+            );
+            None
+        }
+    }
+}
+
+/// [`exact_managed_commit`] with the reason a commit does not qualify.
+fn exact_managed_commit_at(
+    repository: &Repository,
+    repository_root: &std::path::Path,
+    session_id: &str,
+    head_oid: &str,
+) -> Result<atomic_agent::record::ExactManagedCommit, String> {
+    let sessions = Repository::canonical_dot_dir(repository_root)
+        .map_err(|error| format!("session store unavailable: {error}"))?
+        .join("sessions");
+    let session = atomic_agent::turn::session::SessionStore::new(sessions)
+        .and_then(|store| store.load(session_id))
+        .map_err(|error| format!("cannot load the session: {error}"))?
+        .ok_or("the session has no durable record")?;
+    // An incomplete session is terminal until repaired (first writer wins).
+    if session.incomplete().is_some() {
+        return Err("the session is already incomplete".to_string());
+    }
+    let commit = atomic_agent::record::exact_managed_commit_at_turn_end(
+        repository,
+        repository_root,
+        &session,
+    )
+    .ok_or("the commit is not exactly this turn's work")?;
+    if commit.commit_oid != head_oid {
+        return Err(format!("HEAD moved again to {}", commit.commit_oid));
+    }
+    let checkpoint = crate::commands::git::checkpoint::read_checkpoint(repository_root)
+        .map_err(|error| format!("cannot read the shim checkpoint: {error}"))?
+        .ok_or("there is no verified shim checkpoint")?;
+    if checkpoint.git_head_symref.is_some()
+        || checkpoint.git_head != commit.parent_oid
+        || checkpoint.view != session.view_name
+    {
+        return Err(format!(
+            "the checkpoint names view '{}' at {}, not the session view '{}' at the \
+             commit's parent {}",
+            checkpoint.view, checkpoint.git_head, session.view_name, commit.parent_oid
+        ));
+    }
+    let single_child = git2::Repository::open(repository_root)
+        .and_then(|git| {
+            let head = git.find_commit(git2::Oid::from_str(&commit.commit_oid)?)?;
+            Ok(head.parent_count() == 1 && head.parent_id(0)?.to_string() == commit.parent_oid)
+        })
+        .map_err(|error| format!("cannot read the commit: {error}"))?;
+    if !single_child {
+        return Err("the commit is not the single direct child of the turn's start".to_string());
+    }
+    Ok(commit)
+}
+
+/// Finish an adoption an earlier hook recorded but could not complete.
+///
+/// The next agent boundary completes it exactly as `atomic git shim
+/// reconcile` would, and under the same evidence: a recorded turn that ended
+/// on this commit with a verifying capture. Returns whether the workspace
+/// was re-anchored.
+fn recover_interrupted_adoption(repository_root: &std::path::Path) -> bool {
+    let view = Repository::open_readonly(repository_root).and_then(|repository| {
+        let working_copy = repository.require_working_copy_id()?;
+        repository.desired_view_name(working_copy)
+    });
+    let view = match view {
+        Ok(view) => view,
+        Err(error) => {
+            log::debug!("hooks: cannot resolve the view to re-anchor: {error}");
+            return false;
+        }
+    };
+    match crate::commands::git::shadow::complete_interrupted_adoption(repository_root, &view) {
+        Ok(adopted) => adopted,
+        Err(error) => {
+            log::debug!("hooks: detached HEAD is not adoptable as '{view}': {error}");
+            false
+        }
+    }
+}
+
+/// After a turn was let through for its own commit, the workspace must be
+/// anchored at Git HEAD again: adopted, or re-projected. A skipped
+/// projection (a contended lock, an unsupported view) would otherwise end
+/// the turn as a quiet success with Git ahead of the checkpoint.
+fn ensure_anchored_after_managed_commit(
+    repository_root: &std::path::Path,
+    commit: &atomic_agent::record::ExactManagedCommit,
+) -> CliResult<()> {
+    let head = git2::Repository::open(repository_root)
+        .ok()
+        .and_then(|git| git.head().ok()?.target())
+        .map(|oid| oid.to_string());
+    let checkpoint = crate::commands::git::checkpoint::read_checkpoint(repository_root)
+        .ok()
+        .flatten()
+        .map(|checkpoint| checkpoint.git_head);
+    if head.is_some() && head == checkpoint {
+        return Ok(());
+    }
+    Err(CliError::StaleBaseline {
+        report: format!(
+            "Unsafe operation: agent turn-end
+The turn ended on its own Git commit {} but the \
+             workspace is not anchored to it yet (Git HEAD {}, checkpoint {}).\n\
+             Remediation: atomic git shim reconcile",
+            commit.commit_oid,
+            head.as_deref().unwrap_or("<unreadable>"),
+            checkpoint.as_deref().unwrap_or("<none>"),
+        ),
+    })
+}
+
 pub(crate) fn guard_agent_boundary(
     repository_root: &std::path::Path,
     managed: &mut Option<super::lifecycle::ManagedLifecycle>,
     session_id: &str,
     hook_type: HookType,
-) -> CliResult<Option<IncompleteSession>> {
+) -> CliResult<AgentBoundary> {
     let operation = match hook_type {
         HookType::TurnEnd => GuardOperation::AgentTurnEnd,
         HookType::SessionEnd => GuardOperation::AgentSessionEnd,
-        _ => return Ok(None),
+        _ => return Ok(AgentBoundary::Ready),
     };
 
     // A managed run is terminal after its first refusal. Reuse that exact
@@ -565,7 +762,7 @@ pub(crate) fn guard_agent_boundary(
         .as_ref()
         .and_then(|lifecycle| lifecycle.refusal.as_ref())
     {
-        return Ok(Some(existing.outcome.clone()));
+        return Ok(AgentBoundary::Refused(existing.outcome.clone()));
     }
 
     // A transient writer (stop checkpoint publication, recording) must not
@@ -612,10 +809,10 @@ pub(crate) fn guard_agent_boundary(
                 match capture {
                     Ok(evidence) if evidence.paths.is_empty() => {
                         // Nothing pending — a quiet ending claims nothing.
-                        return Ok(None);
+                        return Ok(AgentBoundary::Ready);
                     }
                     Ok(evidence) => {
-                        return Ok(Some(IncompleteSession::new(
+                        return Ok(AgentBoundary::Refused(IncompleteSession::new(
                             format!(
                                 "Unsafe operation: agent session-end\n\
                                  Ending session with pending tracked work preserved as \
@@ -632,7 +829,7 @@ pub(crate) fn guard_agent_boundary(
                         )));
                     }
                     Err(wip_error) => {
-                        return Ok(Some(IncompleteSession::new(
+                        return Ok(AgentBoundary::Refused(IncompleteSession::new(
                             format!(
                                 "Unsafe operation: agent session-end\n\
                                  WIP preservation failed before the session ended: {wip_error}\n\
@@ -645,9 +842,36 @@ pub(crate) fn guard_agent_boundary(
                     }
                 }
             }
-            Ok(None)
+            Ok(AgentBoundary::Ready)
         }
         WorkspaceTxnStart::Remediation(remediation) => {
+            // The one unanchored state a turn end may pass: HEAD moved only
+            // because the agent committed exactly this turn's work. Decided
+            // before any refusal evidence is written, so an absorbed commit
+            // leaves no WIP ref and no incomplete marker behind.
+            if hook_type == HookType::TurnEnd {
+                if let Some(commit) =
+                    exact_managed_commit(&repository, repository_root, session_id, &remediation)
+                {
+                    return Ok(AgentBoundary::ManagedCommit(commit));
+                }
+            }
+            // An adoption a previous hook recorded but did not finish: Git
+            // HEAD already is the view's exact projection. Complete it and
+            // judge the boundary again instead of refusing a workspace that
+            // never diverged.
+            if matches!(
+                remediation,
+                atomic_repository::WorkspaceRemediation::Unanchored {
+                    state: atomic_repository::UnanchoredWorkspace::DetachedHead { .. },
+                    ..
+                }
+            ) {
+                drop(repository);
+                if recover_interrupted_adoption(repository_root) {
+                    return guard_agent_boundary(repository_root, managed, session_id, hook_type);
+                }
+            }
             // Refused: classify with the typed remediation and preserve
             // pending work as capture-or-reuse WIP evidence. Never import,
             // project, or claim a successful recording during a Git-owned
@@ -696,9 +920,11 @@ pub(crate) fn guard_agent_boundary(
                 return Ok(lifecycle
                     .refusal
                     .as_ref()
-                    .map(|refusal| refusal.outcome.clone()));
+                    .map_or(AgentBoundary::Ready, |refusal| {
+                        AgentBoundary::Refused(refusal.outcome.clone())
+                    }));
             }
-            Ok(Some(incomplete))
+            Ok(AgentBoundary::Refused(incomplete))
         }
     }
 }
@@ -1112,6 +1338,7 @@ mod tests {
         let mut managed = Some(lifecycle);
         let refusal = guard_agent_boundary(root, &mut managed, "agent-session", HookType::TurnEnd)
             .unwrap()
+            .into_refusal()
             .expect("shared guard must refuse Git drift");
 
         assert_eq!(refusal.paths, vec!["tracked.txt"]);
@@ -1144,6 +1371,7 @@ mod tests {
 
         let later = guard_agent_boundary(root, &mut managed, "agent-session", HookType::SessionEnd)
             .unwrap()
+            .into_refusal()
             .unwrap();
         assert_eq!(later, refusal, "the first lifecycle refusal must win");
     }
@@ -1159,10 +1387,12 @@ mod tests {
 
         let first = guard_agent_boundary(root, &mut managed, "direct-session", HookType::TurnEnd)
             .unwrap()
+            .into_refusal()
             .unwrap();
         let retry =
             guard_agent_boundary(root, &mut managed, "direct-session", HookType::SessionEnd)
                 .unwrap()
+                .into_refusal()
                 .unwrap();
 
         assert_eq!(retry.recovery_ref, first.recovery_ref);
@@ -1183,6 +1413,7 @@ mod tests {
             HookType::TurnEnd,
         )
         .unwrap()
+        .into_refusal()
         .is_none());
     }
 
@@ -1227,6 +1458,7 @@ mod tests {
             HookType::SessionEnd,
         )
         .unwrap()
+        .into_refusal()
         .is_none());
         assert!(managed.as_ref().unwrap().refusal.is_none());
     }
