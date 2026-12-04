@@ -128,8 +128,36 @@ src/
 | **handlers/event.ts**      | Routes event bus events to session lifecycle hooks                            | `createEventHandler()`                                                           |
 | **handlers/chat.ts**       | Captures prompt text and model info on user messages                         | `createChatHandler()`, `extractPrompt()`                                         |
 | **handlers/tool.ts**       | Tracks tool timing, classifies file mutations, truncates output              | `createBeforeToolHandler()`, `createAfterToolHandler()`, `isEditTool()`          |
-| **handlers/shell.ts**      | Injects `ATOMIC_AGENT` and `ATOMIC_AGENT_VERSION` into shell env             | `createShellHandler()`                                                           |
+| **handlers/shell.ts**      | Injects agent identity and forwards per-shell session context as `ATOMIC_SESSION_ID` | `createShellHandler()`, `createSessionShellHandler()`                              |
 | **handlers/compaction.ts** | Reads a pre-cutover graph cache when present; current provenance is owner-journaled | `createCompactionHandler()`                                               |
+
+### Session context contract
+
+V2 callbacks must be registered even if the location has not been initialized.
+`createDeferredActivation()` retries negative readiness checks, buffers the
+original prompt by session, and starts capture after `atomic init` completes.
+Invoke activation from the existing per-session serialized queue; never use one
+global current-session value. Do not create `.atomic` during plugin setup or
+permanently return before registering hooks. The after-tool callback for a
+successful initialization can activate capture before the next command.
+
+Atomic's CLI consumes only `--session-id` or `ATOMIC_SESSION_ID`, regardless of
+agent. This adapter translates OpenCode's native per-shell context into that
+common contract; it does not store a process-global "current session".
+
+V2 adapters register the shell handler on `ctx.shell.hook("create.before", ...)`:
+
+```typescript
+await ctx.shell.hook("create.before", createSessionShellHandler())
+```
+
+The host adds its native session variable when it spawns the child, after this
+hook. The handler therefore prepends a shell-local environment assignment that
+resolves at execution time. This applies to the whole command, including compound
+commands and child processes. POSIX shells, PowerShell and cmd have explicit
+syntax; unknown shells require an explicit `--session-id` for work start rather
+than guessed syntax or inherited parent context. Environment-only legacy hooks
+can use `createShellHandler()` where the host context is already available.
 
 ### Dependency Graph
 

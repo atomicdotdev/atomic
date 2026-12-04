@@ -4479,6 +4479,61 @@ pub struct ProvenanceImpl {
     pub state: Arc<DaemonState>,
 }
 
+// Keep transport and embedded validation in one place. Bad explicit values
+// must not be silently discarded or replaced with the server's clock.
+fn typed_turn_event(body: TurnEventBody) -> Result<TurnEvent, Status> {
+    atomic_agent::turn::session::validate_session_id(&body.session_id)
+        .map_err(|error| domain_status(ErrorCode::InvalidArgument, error.to_string()))?;
+    if let Some(parent) = &body.parent_session_id {
+        atomic_agent::turn::session::validate_session_id(parent)
+            .map_err(|error| domain_status(ErrorCode::InvalidArgument, error.to_string()))?;
+    }
+    let event_type = hook_type(&body.event_type).ok_or_else(|| {
+        domain_status(
+            ErrorCode::InvalidArgument,
+            format!("unknown event type '{}'", body.event_type),
+        )
+    })?;
+    let timestamp = if let Some(stamp) = &body.timestamp {
+        if !(-62135596800..=253402300799).contains(&stamp.seconds)
+            || !(0..1_000_000_000).contains(&stamp.nanos)
+        {
+            return Err(domain_status(
+                ErrorCode::InvalidArgument,
+                "invalid typed event timestamp",
+            ));
+        }
+        chrono::DateTime::from_timestamp(stamp.seconds, stamp.nanos as u32).ok_or_else(|| {
+            domain_status(ErrorCode::InvalidArgument, "invalid typed event timestamp")
+        })?
+    } else {
+        // Preserve the existing RPC seam's absent-timestamp compatibility.
+        // Node callers require/provide an explicit Timestamp before dispatch.
+        chrono::Utc::now()
+    };
+    let raw_json = body
+        .raw_json
+        .as_deref()
+        .map(serde_json::from_slice::<Value>)
+        .transpose()
+        .map_err(|error| {
+            domain_status(
+                ErrorCode::InvalidArgument,
+                format!("invalid typed event raw_json: {error}"),
+            )
+        })?;
+    Ok(TurnEvent {
+        session_id: body.session_id,
+        event_type,
+        transcript_path: None,
+        prompt: body.prompt,
+        tool_name: body.tool_name,
+        tool_use_id: body.tool_use_id,
+        timestamp,
+        raw_json,
+    })
+}
+
 #[tonic::async_trait]
 impl provenance_service_server::ProvenanceService for ProvenanceImpl {
     async fn append_hook_log(
@@ -4499,7 +4554,11 @@ impl provenance_service_server::ProvenanceService for ProvenanceImpl {
         request: Request<DispatchTurnEventRequest>,
     ) -> Result<Response<DispatchTurnEventResponse>, Status> {
         let request = request.into_inner();
-        let handle = self.state.resolve(request.repository.as_ref().unwrap())?;
+        let reference = request
+            .repository
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("repository reference is required"))?;
+        let handle = self.state.resolve(reference)?;
         self.state.log_rpc("DispatchTurnEvent", Some(&handle));
         let gate_handle = handle.clone();
         let _gate = gate_handle.exclusive().await;
@@ -4539,34 +4598,19 @@ impl provenance_service_server::ProvenanceService for ProvenanceImpl {
             }
         }
         let dispatch = async {
+            if atomic_agent::hooks::AgentRegistry::with_defaults()
+                .get(&agent_id)
+                .is_none()
+            {
+                return Err(domain_status(
+                    ErrorCode::InvalidArgument,
+                    format!("unknown agent '{agent_id}'"),
+                ));
+            }
             let body = request
                 .event
                 .ok_or_else(|| domain_status(ErrorCode::InvalidArgument, "typed event required"))?;
-            let hook_type = hook_type(&body.event_type).ok_or_else(|| {
-                domain_status(
-                    ErrorCode::InvalidArgument,
-                    format!("unknown event type '{}'", body.event_type),
-                )
-            })?;
-            let raw_json = body
-                .raw_json
-                .as_ref()
-                .filter(|bytes| !bytes.is_empty())
-                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
-            let event = TurnEvent {
-                session_id: body.session_id.clone(),
-                event_type: hook_type,
-                transcript_path: None,
-                prompt: body.prompt.clone(),
-                tool_name: body.tool_name.clone(),
-                tool_use_id: body.tool_use_id.clone(),
-                timestamp: body
-                    .timestamp
-                    .as_ref()
-                    .map(timestamp_domain)
-                    .unwrap_or_else(chrono::Utc::now),
-                raw_json,
-            };
+            let event = typed_turn_event(body)?;
 
             // Local and RPC transports share this handler and its health report.
             let sink = DirectJournalSink::open(&handle.root)

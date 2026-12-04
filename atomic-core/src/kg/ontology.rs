@@ -121,6 +121,7 @@ classes! {
     ReviewEvaluation => E(OwlThing), VerificationRecord => E(OwlThing), SigningKey => E(OwlThing),
     ReviewEvidence => E(OwlThing), IntentObservation => A(Class::ReviewEvidence),
     CriterionJudgment => E(OwlThing), ReviewFinding => A(Class::Finding),
+    ReviewApproval => A(Class::Attestation),
 }
 
 macro_rules! predicates {
@@ -150,6 +151,9 @@ const fn range(class: Class) -> Option<Range> {
 use Class::*;
 use Predicate::*;
 predicates! {
+    ReviewSubjectLink => ("https://atomic.dev/ns/workflow#reviewSubject", "atomic:reviewSubject", domain(ReviewIntent), range(ReviewSubject), None, None),
+    ApprovesReview => ("https://atomic.dev/ns/workflow#approvesReview", "atomic:approvesReview", domain(ReviewApproval), range(ReviewIntent), None, None),
+    ApprovedBy => ("https://atomic.dev/ns/workflow#approvedBy", "atomic:approvedBy", domain(ReviewApproval), range(Identity), None, None),
     IncludesSetAside => ("https://atomic.dev/ns/workflow#includesSetAside", "atomic:includesSetAside", domain(ReviewSubject), range(WorkIntent), None, None),
     ObservationRole => ("https://atomic.dev/ns/workflow#observationRole", "atomic:observationRole", domain(IntentObservation), Some(Range::Datatype(Datatype::String)), None, None),
     SubjectEvidence => ("https://atomic.dev/ns/workflow#subjectEvidence", "atomic:subjectEvidence", domain(ReviewSubject), range(ReviewEvidence), None, None),

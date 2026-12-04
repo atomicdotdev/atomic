@@ -241,9 +241,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-audit"
+version = "0.22.1"
+dependencies = [
+ "atomic-semantic",
+ "serde",
+ "serde_json",
+ "similar",
+]
+
+[[package]]
 name = "atomic-canonical"
 version = "0.22.1"
 dependencies = [
+ "atomic-audit",
  "atomic-identity",
  "blake3",
  "bs58",
@@ -264,6 +275,7 @@ version = "0.22.1"
 dependencies = [
  "anyhow",
  "atomic-agent",
+ "atomic-audit",
  "atomic-canonical",
  "atomic-client",
  "atomic-config",
@@ -285,6 +297,7 @@ dependencies = [
  "data-encoding",
  "dialoguer",
  "dirs",
+ "flate2",
  "fs2",
  "futures-core",
  "git2",
@@ -1302,9 +1315,9 @@ dependencies = [
 
 [[package]]
 name = "dsse"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9524561ff84aed3ba342b130e2a36ca20e968609efb3cb71b27149b6a2675f8a"
+checksum = "68b8da5cb091455b720c41fc121e037cf6608b61254b6cf87e9e50b5f87c6d7e"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -2271,6 +2284,7 @@ version = "0.22.1"
 dependencies = [
  "anyhow",
  "atomic-agent",
+ "atomic-audit",
  "atomic-canonical",
  "atomic-core",
  "atomic-identity",
@@ -2283,6 +2297,8 @@ dependencies = [
  "bytes",
  "chrono",
  "data-encoding",
+ "flate2",
+ "fs2",
  "futures-core",
  "hyper-util",
  "napi",
@@ -2295,8 +2311,10 @@ dependencies = [
  "redb 4.4.0",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "similar",
  "tempfile",
+ "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
  "tonic",

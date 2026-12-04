@@ -1387,7 +1387,8 @@ pub const FEATURE_SCAFFOLD: &str = "\
 
 /// The directive scaffold emitted for a `--review <TARGET>` intent.
 ///
-/// Identical in shape to [`FEATURE_SCAFFOLD`] but carries a
+/// A review needs linked work, tasks and criteria rather than a second rationale.
+/// Carries a
 /// `:::ref{to=<TARGET> edge=reviews}` leaf. The gate's `ReviewShape` couples the
 /// `review` kind to the `reviews` edge (kind==review ⟺ exactly-a-reviews-edge),
 /// so seeding the ref here makes a `--review` intent conform out of the box. The
@@ -1396,11 +1397,6 @@ pub const FEATURE_SCAFFOLD: &str = "\
 /// `{id}` is replaced with the intent's ULID (child-id namespacing) and
 /// `{target}` with the reviewed intent reference.
 pub const REVIEW_SCAFFOLD: &str = "\
-:::why
-<!-- Why does this review matter? State what makes reviewing the target work
-     worthwhile. The content is never graded — but it must be present. -->
-:::
-
 :::acceptance-criterion{#{id}-ac-1 status=unmet}
 <!-- Review verdict: the reviewed work is correct, tested, in scope, and its
      own acceptance criteria are genuinely met. A single checkable outcome. -->
@@ -1412,18 +1408,6 @@ pub const REVIEW_SCAFFOLD: &str = "\
 :::
 
 :::ref{to={target} edge=reviews}
-:::
-
-:::scope-in
-<!-- What this review covers. -->
-:::
-
-:::scope-out
-<!-- What this review deliberately does NOT cover. -->
-:::
-
-:::constraint
-<!-- A rule this review must respect. -->
 :::
 ";
 

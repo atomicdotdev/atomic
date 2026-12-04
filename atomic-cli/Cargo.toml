@@ -117,6 +117,8 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+atomic-audit = { workspace = true }
+flate2 = "1.0"
 serial_test = { workspace = true }
 # The remote-sandbox end-to-end test serves libatomic over a temp Unix socket.
 tokio-stream = { workspace = true, features = ["net"] }

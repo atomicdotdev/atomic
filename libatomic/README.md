@@ -8,7 +8,7 @@ Atomic workspace; consumers do not need to become workspace members.
 
 ```toml
 [dependencies]
-libatomic = { path = "../atomic/libatomic", version = "=0.19.1" }
+libatomic = { path = "../atomic/libatomic", version = "=0.22.1" }
 prost = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
@@ -70,12 +70,30 @@ Supported local methods include repository resolution; status, log, change and
 restore-preview reads; add/record and view lifecycle operations; knowledge
 queries; repository-wide vault get/list/context; attestation verification; and
 SyncService PushChanges, PullChanges, ListRemotes and ManageRemotes plus
-RepositoryMutationService.InsertChanges. Other methods return `Unimplemented`.
+RepositoryMutationService.InsertChanges; the complete ReviewService surface; and
+ProvenanceService.DispatchTurnEvent.
+Other methods return `Unimplemented`.
 Malformed messages and missing repository references return `InvalidArgument`.
 Repository references belong to the resolving service instance; its clones share
 them. Methods delegate to the existing handlers, not a parallel implementation.
 This API is for trusted local callers and does not run remote authentication
 middleware. Existing redb locking and database-open recovery behavior remain.
+
+### Typed lifecycle dispatch
+
+`/atomic.ProvenanceService/DispatchTurnEvent` delegates to the existing
+`ProvenanceImpl` handler and `TurnOrchestrator`, preserving the normal recording,
+provenance journal and hook-health path. There is no embedded-only recorder or
+CLI fallback. Callers supply an explicit registered agent ID and typed event.
+Malformed IDs (including parent IDs), unknown events/agents, invalid explicit
+timestamps and malformed supplementary JSON fail with `InvalidArgument` rather
+than creating sessions or silently dropping bad values. Session IDs are bounded
+by UTF-8 byte length; error formatting is safe for multibyte input.
+
+Node callers provide explicit protobuf timestamps. The shared handler preserves
+the earlier RPC seam's fallback only when a timestamp is absent; invalid supplied
+timestamps are never clamped or replaced with the server clock. Existing
+validation-failure hook-health reporting remains intact.
 
 ### Trusted-local sync credentials
 
@@ -127,6 +145,22 @@ Existing repository upgrade/repair-on-open behavior is unchanged; healthy-read
 non-mutation is covered by tests.
 
 ## Optional Node addon
+
+### Review workflows for Node and VS Code
+
+`ReviewService` exposes generation, text/HTML rendering, source-review preview,
+pinned opening/reading, explicit human approval, historical inspection and legacy
+job cleanup through both protobuf and `LocalService::call`. The CLI uses the
+same `libatomic::review::workflow` APIs. Mutation endpoints are trusted-local,
+require UUID request metadata, and retain exact review pins and durable retry
+outcomes. Signing secrets remain in Rust; no automatic record/insert/push occurs.
+
+See [`proto/REVIEW-API.md`](proto/REVIEW-API.md) for the full method/schema inventory,
+security/consent boundaries and nodeatomic message-generation changes. Standalone
+and Node builds explicitly include full historical-review policy validation;
+this crate requires the same Rust 1.98 toolchain as that policy engine.
+
+### Build the addon
 
 All Rust code, including Node-API exports, belongs to this crate. Build them with:
 

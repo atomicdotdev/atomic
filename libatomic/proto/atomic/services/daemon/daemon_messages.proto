@@ -84,7 +84,7 @@ message HealthResponse {
 message GetCapabilitiesRequest {}
 
 message GetCapabilitiesResponse {
-  uint32 protocol_version = 1;    // contract version 2; mismatch fails hard
+  uint32 protocol_version = 1;    // active contract version 3; mismatch fails hard
                                   // BOTH directions (version discipline)
   string implementation_version = 2;
   EndpointKind endpoint_kind = 3;

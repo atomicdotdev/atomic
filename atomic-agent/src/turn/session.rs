@@ -1410,9 +1410,10 @@ impl fmt::Debug for SessionStore {
 
 /// Validate a session ID to prevent path traversal.
 ///
-/// Rejects IDs containing `..`, `/`, `\`, or null bytes.
-pub(crate) fn validate_session_id(session_id: &str) -> AgentResult<()> {
-    if session_id.is_empty() {
+/// Rejects blank IDs, IDs containing `..`, `/`, `\` or null bytes, and IDs
+/// longer than 255 UTF-8 bytes (the filesystem component limit).
+pub fn validate_session_id(session_id: &str) -> AgentResult<()> {
+    if session_id.trim().is_empty() {
         return Err(AgentError::SessionIdInvalid {
             session_id: "(empty)".to_string(),
         });
@@ -1432,8 +1433,8 @@ pub(crate) fn validate_session_id(session_id: &str) -> AgentResult<()> {
     if session_id.len() > 255 {
         return Err(AgentError::SessionIdInvalid {
             session_id: format!(
-                "{}... (too long: {} chars)",
-                &session_id[..20],
+                "{}... (too long: {} bytes)",
+                session_id.chars().take(20).collect::<String>(),
                 session_id.len()
             ),
         });
@@ -1994,6 +1995,12 @@ mod tests {
         let long_id = "a".repeat(256);
         let err = validate_session_id(&long_id).unwrap_err();
         assert!(matches!(err, AgentError::SessionIdInvalid { .. }));
+    }
+
+    #[test]
+    fn test_validate_session_id_unicode_length_error_does_not_slice_a_codepoint() {
+        assert!(validate_session_id(&"界".repeat(100)).is_err());
+        assert!(validate_session_id(" \t\n").is_err());
     }
 
     // SessionStore: save / load

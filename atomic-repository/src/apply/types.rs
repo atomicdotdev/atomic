@@ -154,6 +154,9 @@ pub struct InsertOptions {
     /// inserting its first dependency does not invalidate its own review pin.
     /// Default: `false`
     pub(crate) skip_publication_gate: bool,
+    /// Set only after native review verification inside the evidence boundary.
+    pub(crate) review_decision: Option<Hash>,
+    pub(crate) review_approval: Option<crate::repository::NativeReviewEvidence>,
     #[cfg(feature = "prototype-context-completion")]
     pub(crate) prototype_context:
         Option<std::sync::Arc<crate::repository::prototype_context::Projection>>,
@@ -169,6 +172,8 @@ impl Default for InsertOptions {
             track_conflicts: true,
             skip_validation: false,
             skip_publication_gate: false,
+            review_decision: None,
+            review_approval: None,
             #[cfg(feature = "prototype-context-completion")]
             prototype_context: None,
         }
@@ -289,6 +294,8 @@ impl InsertStats {
 /// The result of inserting a change.
 #[derive(Debug, Clone)]
 pub struct InsertOutcome {
+    /// Content approval consumed by native insertion, independent of agent capture.
+    pub review_approval: Option<crate::repository::NativeReviewEvidence>,
     /// The new Merkle state of the view after insertion.
     pub new_state: Merkle,
 
@@ -306,6 +313,7 @@ impl InsertOutcome {
     /// Create a new outcome.
     pub fn new(new_state: Merkle, sequence: u64, has_conflicts: bool, stats: InsertStats) -> Self {
         Self {
+            review_approval: None,
             new_state,
             sequence,
             has_conflicts,

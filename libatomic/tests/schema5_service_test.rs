@@ -11,7 +11,7 @@ use atomic_core::change::{
 use atomic_core::pristine::{CapabilityMutTxnT, MutTxnT, SPAN_RANGE_CAPABILITY};
 use atomic_identity::KeyPair;
 use atomic_repository::{RecordOptions, Repository};
-use libatomic::{daemon::sandbox_wire as wire, proto, LocalService};
+use libatomic::{daemon::sandbox_wire as wire, proto, LocalService, CONTRACT_VERSION};
 use prost::Message;
 
 async fn invoke<Req: Message, Res: Message + Default>(
@@ -254,7 +254,9 @@ async fn capabilities_advertise_schema_five_without_changing_rpc_protocol_versio
         proto::GetCapabilitiesRequest {},
     )
     .await;
-    assert_eq!(response.protocol_version, 2);
+    // Schema 5 is a feature flag, not a protocol bump: the advertised
+    // protocol version stays the daemon's current contract version.
+    assert_eq!(response.protocol_version, CONTRACT_VERSION);
     assert!(response
         .features
         .iter()

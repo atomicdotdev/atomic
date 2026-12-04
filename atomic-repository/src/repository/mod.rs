@@ -129,8 +129,10 @@ pub use remote_cache::{
 pub(crate) mod prototype_context;
 mod revise;
 mod sandbox;
+mod schema_upgrade;
 mod semantic_closure;
 mod semantic_materialize;
+mod semantic_review;
 mod set_id;
 mod snapshot;
 mod snapshot_split;
@@ -139,6 +141,7 @@ mod staging;
 mod stash;
 mod switch;
 mod syntax_index;
+pub use semantic_review::RecordedSemanticView;
 mod synthesis;
 pub use syntax_index::{Caller, SyntaxIndex};
 mod tag_projection;
@@ -259,10 +262,16 @@ mod history;
 mod insert;
 mod kg_attestation;
 mod kg_rebuild;
+mod native_review;
 mod project_identity;
 pub mod provenance_gate;
 mod provenance_summary;
 pub mod publication_review;
+pub mod review_decision;
+pub mod review_workflow;
+pub use native_review::NativeReviewEvidence;
+pub use review_decision::ReviewDecisionEvidence;
+pub mod review_authorization;
 pub use project_identity::{
     build_project_identity, project_identity_hash, verify_project_identity, IdentityAdoption,
 };

@@ -49,6 +49,7 @@ pub mod services_agent;
 pub mod services_maintenance;
 pub mod services_provenance;
 pub mod services_query;
+pub mod services_review;
 pub mod services_sandbox;
 pub mod services_sync;
 pub mod services_sync_remote;
