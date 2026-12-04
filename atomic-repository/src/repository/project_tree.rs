@@ -244,14 +244,29 @@ pub enum ExclusionReason {
 pub enum ExclusionPolicy {
     ShimPrivate,
     IncludeVault,
+    IncludeAtomicIgnore,
+    IncludeVaultAndAtomicIgnore,
 }
 
 impl ExclusionPolicy {
+    pub fn includes_vault(self) -> bool {
+        matches!(self, Self::IncludeVault | Self::IncludeVaultAndAtomicIgnore)
+    }
+
+    pub fn includes_atomic_ignore(self) -> bool {
+        matches!(
+            self,
+            Self::IncludeAtomicIgnore | Self::IncludeVaultAndAtomicIgnore
+        )
+    }
+
     pub fn exclusion(self, path: &RepoPath) -> Option<ExclusionReason> {
-        if atomic_private_path(path.as_bytes()) {
+        if atomic_private_path(path.as_bytes())
+            && (path.as_bytes() != b".atomicignore" || !self.includes_atomic_ignore())
+        {
             Some(ExclusionReason::AtomicPrivate)
         } else if path.components().next().unwrap_or_default() == b".vault"
-            && self == Self::ShimPrivate
+            && !self.includes_vault()
         {
             Some(ExclusionReason::VaultPrivate)
         } else {
@@ -296,7 +311,7 @@ impl ExclusionPolicy {
                 // repository) — the HEAD tree decides.
                 match Repository::canonical_dot_dir(workdir) {
                     Ok(dot_dir) => dot_dir,
-                    Err(_) => return Ok(Self::from_git_head(git)),
+                    Err(_) => return Ok(Self::from_git_head(git, None)),
                 }
             };
             let config_path = dot_dir.join("config.toml");
@@ -309,30 +324,35 @@ impl ExclusionPolicy {
                         ))
                     })?;
                 if let Some(vault) = config.git.shim.vault {
-                    return Ok(match vault {
-                        atomic_config::ShimVaultPolicy::Tracked => Self::IncludeVault,
-                        atomic_config::ShimVaultPolicy::Private => Self::ShimPrivate,
-                    });
+                    return Ok(Self::from_git_head(
+                        git,
+                        Some(matches!(vault, atomic_config::ShimVaultPolicy::Tracked)),
+                    ));
                 }
             }
         }
-        Ok(Self::from_git_head(git))
+        Ok(Self::from_git_head(git, None))
     }
 
-    /// Auto-detect from the Git HEAD tree: does the tracked root tree hold
-    /// a `.vault` entry? An unborn or detached-without-commit HEAD reads
-    /// as untracked.
-    fn from_git_head(git: &git2::Repository) -> Self {
-        let tracks_vault = git
+    /// Resolve tracked root paths from Git HEAD, honoring the vault override.
+    fn from_git_head(git: &git2::Repository, vault_override: Option<bool>) -> Self {
+        let tree = git
             .head()
             .ok()
             .and_then(|head| head.peel_to_commit().ok())
-            .and_then(|commit| commit.tree().ok())
-            .is_some_and(|tree| tree.get_name(".vault").is_some());
-        if tracks_vault {
-            Self::IncludeVault
-        } else {
-            Self::ShimPrivate
+            .and_then(|commit| commit.tree().ok());
+        let tracked = |name| {
+            tree.as_ref()
+                .is_some_and(|tree| tree.get_name(name).is_some())
+        };
+        match (
+            vault_override.unwrap_or_else(|| tracked(".vault")),
+            tracked(".atomicignore"),
+        ) {
+            (false, false) => Self::ShimPrivate,
+            (true, false) => Self::IncludeVault,
+            (false, true) => Self::IncludeAtomicIgnore,
+            (true, true) => Self::IncludeVaultAndAtomicIgnore,
         }
     }
 }
@@ -584,6 +604,8 @@ impl ConversionPolicy {
         encoder.u8(match self.exclusions {
             ExclusionPolicy::ShimPrivate => 0,
             ExclusionPolicy::IncludeVault => 1,
+            ExclusionPolicy::IncludeAtomicIgnore => 2,
+            ExclusionPolicy::IncludeVaultAndAtomicIgnore => 3,
         });
         encoder.u8(match self.losses {
             LossPolicy::Refuse => 0,
@@ -1186,14 +1208,12 @@ pub(super) fn git_object_id(
 impl Repository {
     /// Build the canonical repository manifest and Git tree from recorded view state.
     /// Stored bytes are used verbatim; no smudge filter or working-copy read occurs.
+    /// Native filesystem capabilities do not restrict this in-memory projection.
     pub fn project_tree(
         &self,
         view_name: &str,
         policy: &ConversionPolicy,
     ) -> Result<ProjectTree, ProjectTreeError> {
-        if !policy.platform.lossless_unix_paths {
-            return Err(ProjectTreeError::UnsupportedPlatformPath);
-        }
         let txn = self.pristine.read_txn().map_err(repo_error)?;
         let debug_tree = std::env::var("ATOMIC_DEBUG_PROJECTION").is_ok();
         let tree_start = std::time::Instant::now();
@@ -1342,15 +1362,13 @@ impl Repository {
 
     /// Project the complete tree represented by explicit Atomic change roots and
     /// their validated dependency closure, without creating or mutating a view.
+    /// Like [`Self::project_tree`], this does not convert paths to native paths.
     pub fn project_tree_for_change_closure(
         &self,
         view_name: &str,
         roots: &[Hash],
         policy: &ConversionPolicy,
     ) -> Result<ProjectTree, ProjectTreeError> {
-        if !policy.platform.lossless_unix_paths {
-            return Err(ProjectTreeError::UnsupportedPlatformPath);
-        }
         let txn = self.pristine.read_txn().map_err(repo_error)?;
         txn.get_view(view_name)
             .map_err(repo_error)?
@@ -1778,6 +1796,116 @@ mod tests {
         let mut changed = policy.clone();
         changed.object_format = GitHashAlgorithm::Sha256;
         assert_ne!(policy.root(), changed.root());
+    }
+
+    #[test]
+    fn recorded_projection_does_not_require_unix_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        let path = "src/caf\u{e9} file.rs";
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join(path), b"pub fn value() -> u8 { 1 }\n").unwrap();
+        repo.add(working_copy, path, crate::TrackingOptions::default())
+            .unwrap();
+        let record = || {
+            repo.record(
+                working_copy,
+                atomic_core::change::ChangeHeader::new("recorded projection fixture"),
+                crate::RecordOptions::new()
+                    .with_all(true)
+                    .save_to_store(true)
+                    .apply_after_record(true)
+                    .enrich_kg(false),
+            )
+            .unwrap();
+        };
+        record();
+        let view = repo.current_view().to_string();
+        let first_state = repo.get_view_info(&view).unwrap().state;
+        let first_roots: Vec<_> = repo
+            .effective_history(None)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.hash)
+            .collect();
+        std::fs::write(dir.path().join(path), b"pub fn value() -> u8 { 2 }\n").unwrap();
+        record();
+        let database = repo.dot_dir().join(super::super::DATABASE_FILE);
+        drop(repo);
+        // Recorded projection must not read or materialize the native worktree.
+        std::fs::remove_file(dir.path().join(path)).unwrap();
+        let before = std::fs::read(&database).unwrap();
+        let repo = Repository::open_readonly_without_migration(dir.path()).unwrap();
+        let mut portable = ConversionPolicy::new(GitHashAlgorithm::Sha1);
+        portable.platform = PlatformCapabilities {
+            lossless_unix_paths: false,
+            symlinks: false,
+            executable_bit: false,
+            case_sensitive: false,
+            unicode_normalizing: false,
+        };
+        let mut reference = portable.clone();
+        reference.platform.lossless_unix_paths = true;
+        for algorithm in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            portable.object_format = algorithm;
+            reference.object_format = algorithm;
+            let expected = repo.project_tree(&view, &reference).unwrap();
+            let current = repo
+                .project_tree(&view, &portable)
+                .expect("recorded view projection must not require native Unix paths");
+            assert_eq!(current.manifest.entries, expected.manifest.entries);
+            assert_eq!(current.git.root, expected.git.root);
+            assert_eq!(current.manifest.set_id, expected.manifest.set_id);
+            assert_eq!(
+                current.manifest.conversion_policy_root,
+                portable.root().content_key
+            );
+            let explicit = repo
+                .project_tree_for_change_closure(&view, &first_roots, &portable)
+                .expect("explicit recorded closure must not require native Unix paths");
+            let historical = repo
+                .project_tree_at_state(&view, first_state, &portable)
+                .expect("historical recorded projection must not require native Unix paths");
+            assert_eq!(explicit.manifest.entries, historical.manifest.entries);
+            assert_eq!(explicit.git.root, historical.git.root);
+            assert_eq!(explicit.manifest.set_id, historical.manifest.set_id);
+            assert_eq!(current.manifest.entries.len(), 1);
+            assert_eq!(
+                current.manifest.entries[0].path.as_bytes(),
+                b"src/caf%C3%A9%20file.rs"
+            );
+            assert_eq!(
+                current.manifest.entries[0].repository_bytes.as_ref(),
+                b"pub fn value() -> u8 { 2 }\n"
+            );
+            assert_eq!(
+                historical.manifest.entries[0].repository_bytes.as_ref(),
+                b"pub fn value() -> u8 { 1 }\n"
+            );
+            assert_ne!(current.git.root, historical.git.root);
+        }
+        drop(repo);
+        assert_eq!(before, std::fs::read(&database).unwrap());
+        assert!(!dir.path().join(path).exists());
+    }
+
+    #[test]
+    fn physical_worktree_observation_still_refuses_without_unix_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = ConversionPolicy::new(GitHashAlgorithm::Sha1);
+        policy.platform.lossless_unix_paths = false;
+        let filter = crate::GitAttributesFilter::new(dir.path(), Default::default());
+        let result = crate::repository::git_observation::observe_worktree(
+            dir.path(),
+            None,
+            &filter,
+            &policy,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::repository::git_observation::ObservationError::UnsupportedPlatform)
+        ));
     }
 
     /// RFC §6.2: the vault exclusion policy follows an explicit config

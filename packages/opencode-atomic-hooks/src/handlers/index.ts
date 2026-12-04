@@ -83,7 +83,8 @@ export type { ToolHandlerDeps, ToolBeforeInput, ToolBeforeOutput, ToolAfterInput
 // Shell Environment Handler
 // =============================================================================
 
-export { createShellHandler, defaultShellConfig } from "./shell"
+export { createShellHandler, createSessionShellHandler, defaultShellConfig } from "./shell"
+export { createDeferredActivation } from "./activation"
 export type { ShellHandlerConfig, ShellEnvInput, ShellEnvOutput } from "./shell"
 
 // =============================================================================

@@ -567,6 +567,13 @@ impl Import {
             }
         }
 
+        shas.extend(checkpoint_projection_markers(
+            repo.root(),
+            view_name,
+            &shas,
+            &states,
+        ));
+
         // Repair the acceleration index while scanning older repositories.
         // The explicit target-view history is authoritative; index repair is
         // best-effort and batched so a no-op sync never commits once per
@@ -788,6 +795,58 @@ impl Import {
 
         Ok(())
     }
+}
+
+/// The Git commits the verified shim checkpoint already accounts for in
+/// `view`, beyond the markers the importer has.
+///
+/// A checkpoint records that, at the Atomic state it names, its Git commit
+/// was the view's exact projection. That is the claim a push trailer makes,
+/// for a commit that cannot carry one: an agent's own commit, adopted as the
+/// projection of the turn that recorded it. When the view's history contains
+/// that state, the commit and its ancestors up to the nearest marker add
+/// nothing to the view. Without this the importer synthesizes an adopted
+/// commit a second time, as a Git-authored change beside the agent's.
+fn checkpoint_projection_markers(
+    root: &Path,
+    view: &str,
+    imported_shas: &HashSet<String>,
+    known_states: &HashSet<atomic_core::types::Merkle>,
+) -> HashSet<String> {
+    let mut covered = HashSet::new();
+    let checkpoint = match super::checkpoint::read_checkpoint(root) {
+        Ok(Some(checkpoint)) => checkpoint,
+        Ok(None) => return covered,
+        Err(error) => {
+            log::debug!("no checkpoint markers for view '{view}': {error}");
+            return covered;
+        }
+    };
+    let state_in_view = known_states
+        .iter()
+        .any(|state| state.to_string() == checkpoint.atomic_state);
+    if checkpoint.view != view || !state_in_view {
+        return covered;
+    }
+    let Ok(git_repo) = GitRepository::open(root) else {
+        return covered;
+    };
+    let Ok(head) = git2::Oid::from_str(&checkpoint.git_head) else {
+        return covered;
+    };
+    let mut pending = vec![head];
+    while let Some(oid) = pending.pop() {
+        let sha = oid.to_string();
+        if imported_shas.contains(&sha) || covered.contains(&sha) {
+            continue;
+        }
+        let Ok(commit) = git_repo.find_commit(oid) else {
+            continue;
+        };
+        covered.insert(sha);
+        pending.extend(commit.parent_ids());
+    }
+    covered
 }
 
 impl Command for Import {
@@ -1344,7 +1403,7 @@ impl Import {
         // then the unambiguous Git HEAD-tree detection, the exact one the
         // preflight plan above used. The value is persisted immediately
         // after init so every later command reads the recorded policy.
-        let fresh_vault_tracked = if repo_exists {
+        let fresh_exclusions = if repo_exists {
             None
         } else {
             Some(
@@ -1354,7 +1413,7 @@ impl Import {
                             "cannot resolve the shim vault policy: {error}"
                         ))
                     },
-                )? == atomic_repository::ExclusionPolicy::IncludeVault,
+                )?,
             )
         };
 
@@ -1379,12 +1438,11 @@ impl Import {
             repo
         };
 
-        // Record the detected vault policy for a freshly created repository
-        // (RFC §6.2): explicit and durable, so the conversion policy is
-        // frozen for every later command instead of re-detected against a
-        // moving HEAD.
-        if let Some(tracked) = fresh_vault_tracked {
-            super::parallel::record_imported_vault_policy(&repo, tracked)?;
+        // Persist the detected vault policy for a freshly created repository
+        // (RFC §6.2). The independent .atomicignore policy follows Git HEAD
+        // so the projection includes the file exactly when Git tracks it.
+        if let Some(exclusions) = fresh_exclusions {
+            super::parallel::record_imported_vault_policy(&repo, exclusions.includes_vault())?;
         }
 
         // Enter the shared workspace boundary. Import is also the bootstrap
@@ -1549,6 +1607,7 @@ impl Import {
                     self.kind.as_deref(),
                     self.no_vault,
                     working_copy,
+                    fresh_exclusions.is_some_and(|policy| policy.includes_atomic_ignore()),
                 )?;
             }
 
@@ -1712,6 +1771,7 @@ impl Import {
                     self.kind.as_deref(),
                     self.no_vault,
                     working_copy,
+                    fresh_exclusions.is_some_and(|policy| policy.includes_atomic_ignore()),
                 )?;
             }
 
@@ -2031,9 +2091,10 @@ fn init_atomicignore_and_vault(
     kind: Option<&str>,
     no_vault: bool,
     working_copy: WorkingCopyId,
+    git_tracks_atomic_ignore: bool,
 ) -> CliResult<()> {
-    // Step 1: .atomicignore
-    {
+    // Git import already recorded a tracked .atomicignore.
+    if !git_tracks_atomic_ignore {
         let ignore_path = workdir.join(".atomicignore");
         if !ignore_path.exists() {
             // Use explicit --kind if provided, otherwise auto-detect from project files

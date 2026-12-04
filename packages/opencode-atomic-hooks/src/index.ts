@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode-ai/plugin";
 import { appendFileSync, mkdirSync } from "fs";
 import { join } from "path";
+import { createShellHandler } from "./handlers/shell";
 
 interface ToolCall {
   tool: string;
@@ -788,8 +789,6 @@ export const AtomicHooksPlugin: Plugin = async ({ $, directory }) => {
       }
     },
 
-    "shell.env": async (_input: any, output: any) => {
-      output.env.ATOMIC_AGENT = "opencode";
-    },
+    "shell.env": createShellHandler(),
   };
 };

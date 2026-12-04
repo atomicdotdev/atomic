@@ -6,8 +6,11 @@ use std::fmt;
 pub const REQUIRED_CAPABILITY_PREFIX: &str = "required-capability/";
 
 /// Capability required by repositories containing vNext change objects.
+/// Version 2 adds schema-4 compact semantics; version 3 adds schema-5 graph
+/// fields/predictive semantics and their hashed codec manifest. Earlier required
+/// versions remain readable and upgrade before a new-format writer stores objects.
 pub const CHANGE_FORMAT_VNEXT_CAPABILITY: RepositoryCapability =
-    RepositoryCapability::new("change-format-vnext", 1);
+    RepositoryCapability::new("change-format-vnext", 3);
 
 /// CB-13B: capability a repository requires once the transactional shadow
 /// migration has cut over to the colocated shim.
@@ -35,6 +38,15 @@ pub const SPAN_RANGE_CAPABILITY: RepositoryCapability =
 pub const SPAN_PROJECTED_SEMANTICS_CAPABILITY: RepositoryCapability =
     RepositoryCapability::new("span-projected-semantics", 1);
 
+/// Span edits may address original legacy graph ranges without copying them.
+pub const SPAN_LEGACY_CONTEXT_CAPABILITY: RepositoryCapability =
+    RepositoryCapability::new("span-legacy-context", 1);
+
+/// Private experimental artifacts; ordinary builds must refuse these sandboxes.
+#[cfg(feature = "prototype-context-completion")]
+pub const PROTOTYPE_CONTEXT_CAPABILITY: RepositoryCapability =
+    RepositoryCapability::new("prototype-semantic-context-NOT-FOR-PUBLICATION", 1);
+
 /// Capabilities supported by this Atomic build.
 pub const SUPPORTED_REPOSITORY_CAPABILITIES: &[RepositoryCapability] = &[
     CHANGE_FORMAT_VNEXT_CAPABILITY,
@@ -43,6 +55,9 @@ pub const SUPPORTED_REPOSITORY_CAPABILITIES: &[RepositoryCapability] = &[
     GIT_CLOSURE_SHARING_CAPABILITY,
     SPAN_RANGE_CAPABILITY,
     SPAN_PROJECTED_SEMANTICS_CAPABILITY,
+    SPAN_LEGACY_CONTEXT_CAPABILITY,
+    #[cfg(feature = "prototype-context-completion")]
+    PROTOTYPE_CONTEXT_CAPABILITY,
 ];
 
 /// A repository capability and the minimum version required to use it.

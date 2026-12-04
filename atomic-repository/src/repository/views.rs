@@ -115,6 +115,7 @@ impl Repository {
         parent_name: Option<&str>,
         seed_from: Option<&str>,
     ) -> Result<(), RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
         // The overlay chain is anchored on the nearest Shared ancestor of the
         // current view unless a parent is given. Using the nearest SHARED
@@ -216,6 +217,7 @@ impl Repository {
     ///
     /// Returns `ViewAlreadyExists` if the view already exists.
     pub fn create_shared_view(&mut self, name: &str) -> Result<(), RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
         ensure_workspace_dir(&self.dot_dir, name)?;
 
@@ -252,6 +254,7 @@ impl Repository {
     /// This is useful after `git import` which creates Draft views by
     /// default.
     pub fn set_view_scope(&self, name: &str, scope: ViewScope) -> Result<(), RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
         let mut txn = self
             .pristine
@@ -307,6 +310,7 @@ impl Repository {
         scope: ViewScope,
         parent_name: Option<&str>,
     ) -> Result<(), RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
         let mut txn = self
             .pristine
@@ -594,6 +598,7 @@ impl Repository {
     /// - The view is the current view (cannot delete current view)
     /// - The database operation fails
     pub fn delete_view(&mut self, name: &str) -> Result<(), RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
         // Cannot delete the current view
         if name == self.current_view {
@@ -787,6 +792,7 @@ impl Repository {
         scope: ViewScope,
         parent_name: Option<&str>,
     ) -> Result<(), RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
         ensure_workspace_dir(&self.dot_dir, name)?;
 
@@ -930,6 +936,7 @@ impl Repository {
         &mut self,
         manifest: &ViewManifest,
     ) -> Result<ManifestApplyOutcome, RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         manifest.verify()?;
 
         for hash in &manifest.changes {
@@ -993,10 +1000,17 @@ impl Repository {
             .iter()
             .filter(|hash| present.contains(hash))
             .count();
+        // The publication gate is skipped for the same reason as in
+        // `apply_view_manifest`: what the remote's manifest adds was already
+        // published there, and this repository holds none of the publisher's
+        // session evidence. Local membership is untouched, and publishing
+        // from this repository stays gated at its own boundaries.
         let mut replayed = 0usize;
         for hash in &manifest.changes {
             if present.insert(*hash) {
-                self.insert_change(hash, InsertOptions::default().view(&manifest.name))?;
+                let mut options = InsertOptions::default().view(&manifest.name);
+                options.skip_publication_gate = true;
+                self.insert_change(hash, options)?;
                 replayed += 1;
             }
         }
@@ -1038,6 +1052,7 @@ impl Repository {
         &mut self,
         manifest: &ViewManifest,
     ) -> Result<ManifestApplyOutcome, RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         // 1. Structural integrity: declared state == fold of the log.
         manifest.verify()?;
 
@@ -1186,9 +1201,18 @@ impl Repository {
         //    this view's log (put_change) and skips hunk application for
         //    changes already in the global graph, so replaying a draft's
         //    inherited prefix is a metadata-only operation.
+        //
+        //    The publication gate is skipped: a manifest describes a view
+        //    that was already published, so this replay reconstructs that
+        //    decision rather than making it. The publisher's session
+        //    evidence (MAC keys, identity store, trust roots) never leaves
+        //    its machine, so re-running the gate here could only refuse.
+        //    Publishing from this repository stays gated at its own
+        //    boundaries (insert, promotion, push).
         let mut replayed = 0usize;
         for hash in &manifest.changes[prefix_len..] {
-            let options = InsertOptions::default().view(&manifest.name);
+            let mut options = InsertOptions::default().view(&manifest.name);
+            options.skip_publication_gate = true;
             self.insert_change(hash, options)?;
             replayed += 1;
         }

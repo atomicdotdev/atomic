@@ -284,7 +284,7 @@ impl Repository {
     }
 }
 
-fn write_recorded_graph_and_spans(
+pub(super) fn write_recorded_graph_and_spans(
     repository: &Repository,
     txn: &mut atomic_core::pristine::WriteTxn<'_>,
     view_name: &str,
@@ -308,6 +308,12 @@ fn write_recorded_graph_and_spans(
     }
     use atomic_core::change::span_patch::SpanOp;
     use atomic_core::pristine::{span_patch_storage::SpanPatchReadTxn, CrdtTxnT};
+    atomic_core::pristine::span_patch_storage::prepare_legacy_files(
+        txn,
+        &repository.change_store,
+        change,
+    )
+    .map_err(|e| RepositoryError::Apply(e.to_string()))?;
     let semantic = atomic_core::change::span_patch::localize_file_ops(txn, change)
         .map_err(|error| RepositoryError::Apply(error.to_string()))?;
     let graph_only_git = is_graph_only_git_span(change);
@@ -334,7 +340,9 @@ fn write_recorded_graph_and_spans(
                 .ok_or_else(|| {
                     RepositoryError::Apply("projected semantic file mapping missing".into())
                 })?;
-            if txn.get_crdt_inode_trunk(inode.get())?.is_some() {
+            if txn.get_crdt_inode_trunk(inode.get())?.is_some()
+                && patch.version != atomic_core::change::span_patch::LEGACY_SOURCE_VERSION
+            {
                 return Err(RepositoryError::Apply(
                     "projected semantic edit cannot replace an existing CRDT trunk".into(),
                 ));
@@ -2420,9 +2428,11 @@ impl Repository {
     pub fn insert_change(
         &self,
         hash: &Hash,
-        options: InsertOptions,
+        mut options: InsertOptions,
     ) -> Result<InsertOutcome, RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         let change = self.load_change(hash)?;
+        self.fence_legacy_span_storage(&change)?;
         let view_name = options
             .view
             .as_deref()
@@ -2440,11 +2450,9 @@ impl Repository {
         let trace_insert = std::env::var_os("ATOMIC_TRACE_INSERT").is_some();
         let t0 = std::time::Instant::now();
 
-        // The change was checked before any repository mutation.
-        // CB-12B: trusted provenance publication gate. Before any metadata
-        // operation or mutation on a Shared target, the complete reachable
-        // closure of this change must carry trusted managed-session evidence.
-        // Draft targets are unaffected (work stays local until promotion).
+        // Native shared insertion checks approved application content, not
+        // agent capture. An explicitly retained legacy decision keeps its own
+        // compatibility policy; plain native VCS does not need an agent session.
         if !options.skip_publication_gate {
             let shared_target = {
                 let txn = self
@@ -2457,16 +2465,31 @@ impl Repository {
                     .unwrap_or(false)
             };
             if shared_target {
-                let closure =
-                    super::provenance_gate::reachable_closure(self, std::slice::from_ref(hash))?;
-                let provider = super::provenance_gate::local_session_mac_key_provider(self);
-                let did_provider = super::provenance_gate::local_did_key_provider(self);
-                self.enforce_publication_gate(
-                    "shared-view insertion",
-                    &closure,
-                    Some(&provider),
-                    Some(&did_provider),
-                )?;
+                let admission =
+                    self.native_review_for_insert(&view_name, std::slice::from_ref(hash))?;
+                options.review_approval = admission.approval;
+                if !admission.configured {
+                    options.review_decision = self
+                        .review_decision_for_direct_insert(&view_name, std::slice::from_ref(hash))?
+                        .map(|review| {
+                            Hash::from_base32(review.decision.as_bytes())
+                                .expect("verified review decision")
+                        });
+                    if options.review_decision.is_some() {
+                        let closure = super::provenance_gate::reachable_closure(
+                            self,
+                            std::slice::from_ref(hash),
+                        )?;
+                        let provider = super::provenance_gate::local_session_mac_key_provider(self);
+                        let did_provider = super::provenance_gate::local_did_key_provider(self);
+                        self.enforce_publication_gate(
+                            "shared-view insertion",
+                            &closure,
+                            Some(&provider),
+                            Some(&did_provider),
+                        )?;
+                    }
+                }
             }
         }
 
@@ -2548,7 +2571,13 @@ impl Repository {
                     expected_old: MetadataValue::Absent,
                     expected_new: MetadataValue::Sequence(sequence),
                 }],
-                vec![*hash],
+                std::iter::once(*hash)
+                    .chain(options.review_decision)
+                    .chain(options.review_approval.as_ref().map(|review| {
+                        Hash::from_base32(review.approval.as_bytes())
+                            .expect("verified native approval hash")
+                    }))
+                    .collect(),
                 ActorRef::System {
                     name: "repository-insert".to_string(),
                 },
@@ -2822,6 +2851,7 @@ impl Repository {
             );
         }
 
+        outcome.review_approval = options.review_approval.clone();
         Ok(outcome)
     }
 
@@ -2858,6 +2888,18 @@ impl Repository {
         hash: &Hash,
         mut options: InsertOptions,
     ) -> Result<InsertOutcome, RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
+        self.fence_legacy_span_storage(&self.load_change(hash)?)?;
+        #[cfg(feature = "prototype-context-completion")]
+        if !self
+            .prototype_projection_for_hashes(&[*hash])?
+            .effects
+            .is_empty()
+        {
+            return Err(RepositoryError::InvalidOperation {
+                message: "experimental context closure requires prototype_insert_composed before any membership mutation".into(),
+            });
+        }
         let _span_lock = if self.span_in_closure(std::slice::from_ref(hash))? {
             let lock = self.try_lock_workspace_operation(self.require_working_copy_id()?)?;
             self.preflight_span_references(
@@ -2872,7 +2914,7 @@ impl Repository {
         let trace_insert = std::env::var_os("ATOMIC_TRACE_INSERT").is_some();
         let t0 = std::time::Instant::now();
 
-        // Load the target change to get its dependencies
+        // Load the target change to get its dependencies.
         let _change = self.load_change(hash)?;
 
         // Get the view name
@@ -2935,23 +2977,32 @@ impl Repository {
         }
         drop(read_txn);
 
-        // CB-12B: gate the complete reachable closure ONCE before any
-        // mutation when the target is Shared. The per-change gate inside
-        // `insert_change` is then skipped for this loop via the internal
-        // flag — the closure above is a superset of every per-change
-        // closure, so coverage is complete and diagnostics are exact.
+        // Check the complete prospective content once before any mutation.
+        // Intermediate per-change states are not separate review subjects.
         if !to_insert.is_empty() {
             let shared_target = view.kind == atomic_core::pristine::ViewScope::Shared;
-            if shared_target {
-                let closure = super::provenance_gate::reachable_closure(self, &to_insert)?;
-                let provider = super::provenance_gate::local_session_mac_key_provider(self);
-                let did_provider = super::provenance_gate::local_did_key_provider(self);
-                self.enforce_publication_gate(
-                    "shared-view insertion",
-                    &closure,
-                    Some(&provider),
-                    Some(&did_provider),
-                )?;
+            if shared_target && !options.skip_publication_gate {
+                let admission = self.native_review_for_insert(view_name, &to_insert)?;
+                options.review_approval = admission.approval;
+                if !admission.configured {
+                    options.review_decision = self
+                        .review_decision_for_direct_insert(view_name, std::slice::from_ref(hash))?
+                        .map(|review| {
+                            Hash::from_base32(review.decision.as_bytes())
+                                .expect("verified review decision")
+                        });
+                    if options.review_decision.is_some() {
+                        let closure = super::provenance_gate::reachable_closure(self, &to_insert)?;
+                        let provider = super::provenance_gate::local_session_mac_key_provider(self);
+                        let did_provider = super::provenance_gate::local_did_key_provider(self);
+                        self.enforce_publication_gate(
+                            "shared-view insertion",
+                            &closure,
+                            Some(&provider),
+                            Some(&did_provider),
+                        )?;
+                    }
+                }
                 options.skip_publication_gate = true;
             }
         }
@@ -3000,12 +3051,10 @@ impl Repository {
             );
         }
 
-        Ok(InsertOutcome::new(
-            final_state,
-            final_sequence,
-            has_conflicts,
-            aggregate_stats,
-        ))
+        let mut outcome =
+            InsertOutcome::new(final_state, final_sequence, has_conflicts, aggregate_stats);
+        outcome.review_approval = options.review_approval;
+        Ok(outcome)
     }
 
     /// Write a recorded change to the repository.
@@ -3055,6 +3104,7 @@ impl Repository {
         mut options: InsertOptions,
         removal: Option<(&str, Hash)>,
     ) -> Result<InsertOutcome, RepositoryError> {
+        let _review_boundary = self.review_evidence_lock()?;
         if self.is_remote_sandbox() {
             return self.submit_recorded(outcome);
         }
@@ -3404,6 +3454,11 @@ impl Repository {
         &self,
         options: CrossViewInsertOptions,
     ) -> Result<CrossViewInsertOutcome, RepositoryError> {
+        let _review_boundary = if options.dry_run {
+            None
+        } else {
+            self.review_evidence_lock()?
+        };
         let trace_insert = std::env::var_os("ATOMIC_TRACE_INSERT").is_some();
         let t0 = std::time::Instant::now();
 
@@ -3503,26 +3558,45 @@ impl Repository {
 
         // If dry run, just return what would be inserted
         if options.dry_run {
+            if target_is_shared {
+                outcome.review_approval = self
+                    .native_review_for_insert(&options.to_view, &missing)?
+                    .approval;
+            }
             outcome.applied_hashes = missing;
             outcome.changes_applied = outcome.applied_hashes.len();
             return Ok(outcome);
         }
 
-        // CB-12B: trusted provenance publication gate before cross-view
-        // promotion into a Shared target. The gate covers the complete
-        // reachable closure of the source delta (transitive dependencies,
-        // not just the selected changes) and fails closed before any
-        // VIEW_CHANGES metadata movement.
+        // Validate the prospective target content before changing membership.
+        // Native approval is independent of session capture and change shape.
         if target_is_shared {
-            let closure = super::provenance_gate::reachable_closure(self, &source_changes)?;
-            let provider = super::provenance_gate::local_session_mac_key_provider(self);
-            let did_provider = super::provenance_gate::local_did_key_provider(self);
-            self.enforce_publication_gate(
-                "triage promotion",
-                &closure,
-                Some(&provider),
-                Some(&did_provider),
-            )?;
+            let admission = self.native_review_for_insert(&options.to_view, &missing)?;
+            outcome.review_approval = admission.approval;
+            if !admission.configured {
+                outcome.review_decision = match self.review_decision_for_insert(
+                    &options.from_view,
+                    &options.to_view,
+                    &missing,
+                )? {
+                    Some(review) => Some(review),
+                    // Hash-set/cherry-pick callers have no source label. A
+                    // different unreviewed label must not bypass a known
+                    // decision over the same incoming changes either.
+                    None => self.review_decision_for_direct_insert(&options.to_view, &missing)?,
+                };
+                if outcome.review_decision.is_some() {
+                    let closure = super::provenance_gate::reachable_closure(self, &source_changes)?;
+                    let provider = super::provenance_gate::local_session_mac_key_provider(self);
+                    let did_provider = super::provenance_gate::local_did_key_provider(self);
+                    self.enforce_publication_gate(
+                        "triage promotion",
+                        &closure,
+                        Some(&provider),
+                        Some(&did_provider),
+                    )?;
+                }
+            }
         }
 
         // When the source view is Draft, its changes were recorded against
@@ -3545,9 +3619,13 @@ impl Repository {
         let mut apply_opts = InsertOptions::default()
             .view(&options.to_view)
             .allow_conflict(options.allow_conflicts || source_is_draft);
-        // The closure-level gate above already covered every change this
-        // loop is about to insert; skip the redundant per-change gate.
+        // The batch admission above covers this result; individual intermediate
+        // revisions must not be mistaken for different, unapproved content.
         apply_opts.skip_publication_gate = target_is_shared;
+        apply_opts.review_decision = outcome.review_decision.as_ref().map(|review| {
+            Hash::from_base32(review.decision.as_bytes()).expect("verified review decision hash")
+        });
+        apply_opts.review_approval = outcome.review_approval.clone();
 
         let total_missing = missing.len();
         for (i, hash) in missing.iter().enumerate() {

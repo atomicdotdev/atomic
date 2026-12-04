@@ -5,7 +5,7 @@
 //!  * the **contract** — the canonical protobuf sources under `proto/`,
 //!    the tonic/prost codegen (`build.rs`, protox — no system protoc),
 //!    and the descriptor contract gate (`proto/check_contract.py`,
-//!    add-only at 97 RPCs). The atomic repo is the contract's single
+//!    including the revision-3 review-service migration). The atomic repo is the contract's single
 //!    source of truth; there is no vendored copy synced anywhere.
 //!    The generated module is [`atomic`] (also re-exported as [`proto`]),
 //!    and `atomic-client` re-exports it so `atomic_client::proto` keeps
@@ -36,12 +36,16 @@ pub use crate::atomic as proto;
 pub mod daemon;
 pub mod identity_transport;
 pub mod local;
+pub mod review;
 pub mod signer_refresh;
 
 #[cfg(feature = "node")]
 mod node;
 
 pub use local::LocalService;
+
+/// Active protocol revision; v3 replaces the legacy triage-review RPC.
+pub const CONTRACT_VERSION: u32 = 3;
 
 /// Protobuf descriptor set built from this crate's canonical `proto/` tree.
 /// Bindings can generate their language types from these bytes without protoc

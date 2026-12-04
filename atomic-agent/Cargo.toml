@@ -67,6 +67,12 @@ git2 = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
+[features]
+# Opt-in test-only instrumentation: compiles the deterministic turn-end crash
+# seam (`ATOMIC_FAIL_TURN_END_*` failpoints) the CLI test suite uses.
+# Shipping builds never compile it: no environment value can alter a turn.
+adoption-test-injection = []
+
 [dev-dependencies]
 tempfile = { workspace = true }
 

@@ -20,7 +20,7 @@ from grpc_tools import protoc
 SANDBOX_METHODS = {
     "DaemonService": {"Health", "GetCapabilities"},
     "SandboxService": {
-        "Materialize", "GetFileStates", "GetChanges", "SubmitChange", "PublishProvenance",
+        "Materialize", "GetFileStates", "GetChanges", "SubmitChange", "PublishProvenance", "SubmitAttestation",
     },
     "ProvenanceService": {
         "ReserveTurn", "AppendEnvelopes", "PrepareCheckpoint", "LoadFrozenEnvelopes",
@@ -78,6 +78,7 @@ def main():
         options = importlib.import_module("atomic.common.options_pb2")
         common = importlib.import_module("atomic.common.common_pb2")
         check(common.CONTRACT_VERSION_2 == 2, "Contract revision 2 constant changed")
+        check(common.CONTRACT_VERSION_3 == 3, "Review service migration requires contract revision 3")
         descriptors = descriptor_pb2.FileDescriptorSet.FromString(descriptor_path.read_bytes())
         messages = {
             f".atomic.{message.name}": message
@@ -131,7 +132,21 @@ def main():
                 check(not effects & (workspace | {options.RPC_EFFECT_DAEMON_WRITE}), f"{label}: sandbox mutates host/daemon state")
             if options.RPC_EFFECT_WORKSPACE_WRITE in effects:
                 check("working-copy.write" in capabilities, f"{label}: workspace write lacks workspace permission")
-        check(observed_sandbox == SANDBOX_METHODS, "Sandbox method allowlist differs from reviewed contract")
+        check(observed_sandbox == SANDBOX_METHODS, f"Sandbox method allowlist differs from reviewed contract: actual={observed_sandbox!r}, expected={SANDBOX_METHODS!r}")
+
+        # This session-owned submission is already admitted by the runtime's
+        # sandbox/scoped allowlists. Pin its narrow authority, not just membership.
+        submission = methods.get(("SandboxService", "SubmitAttestation"))
+        check(submission is not None, "SandboxService.SubmitAttestation: missing reviewed method")
+        if submission is not None:
+            opt = submission.options
+            check(set(opt.Extensions[options.required_capability]) == {"attestation.write"}, "SandboxService.SubmitAttestation: requires exactly attestation.write")
+            check(opt.Extensions[options.execution_scope] == options.EXECUTION_SCOPE_BOTH, "SandboxService.SubmitAttestation: requires BOTH scope")
+            check(set(opt.Extensions[options.allowed_caller]) == {
+                options.CALLER_CLASS_LOCAL, options.CALLER_CLASS_REMOTE_IDENTITY,
+                options.CALLER_CLASS_SANDBOX,
+            }, "SandboxService.SubmitAttestation: caller allowlist differs from reviewed contract")
+            check(set(opt.Extensions[options.effect]) == {options.RPC_EFFECT_REPOSITORY_WRITE}, "SandboxService.SubmitAttestation: requires repository-write effect only")
 
         def field(message, name, kind):
             fields = messages[f".atomic.{message}"].field
@@ -143,6 +158,21 @@ def main():
             for number in numbers:
                 check(number not in active and any(r.start <= number < r.end for r in msg.reserved_range), f"{name}: retired field {number} not reserved")
         field("SubmitChangeRequest", "expected_snapshot", "ViewSnapshot")
+        field("GenerateReviewResponse", "report", "VersionedBytes")
+        review_reads = {"GenerateReview", "RenderReview", "PrepareSourceReview", "GetReview", "InspectReviews"}
+        review_writes = {"OpenReview", "ApproveReview", "CancelReviewJob"}
+        check({name for service, name in methods if service == "ReviewService"} == review_reads | review_writes, "ReviewService differs from complete CLI operation surface")
+        for name in review_reads:
+            opt = methods[("ReviewService", name)].options
+            check(set(opt.Extensions[options.effect]) == {options.RPC_EFFECT_REPOSITORY_READ}, f"ReviewService.{name}: review read has effects")
+        for name in review_writes:
+            opt = methods[("ReviewService", name)].options
+            check(opt.Extensions[options.execution_scope] == options.EXECUTION_SCOPE_LOCAL and set(opt.Extensions[options.allowed_caller]) == {options.CALLER_CLASS_LOCAL}, f"ReviewService.{name}: host credential/filesystem operation is not LOCAL-only")
+        for name in ["confirm", "identity", "expected_subject", "expected_review_source_hash"]:
+            check(any(f.name == name for f in messages[".atomic.ApproveReviewRequest"].field), f"ApproveReview: missing explicit approval/lease field {name}")
+        field("OpenReviewRequest", "subject", "VersionedBytes")
+        check(("TriageService", "GenerateTriageReview") not in methods, "Legacy review RPC must be replaced, not duplicated")
+        check(".atomic.GenerateTriageReviewRequest" not in messages and ".atomic.GenerateTriageReviewResponse" not in messages, "Retired triage report messages remain exposed")
         field("InsertChangesRequest", "expected_snapshot", "ViewSnapshot")
         field("PublishProvenanceRequest", "turn", "SessionTurn")
         field("ResolveRepositoryResponse", "workspace", "WorkspaceInfo")
@@ -164,7 +194,8 @@ def main():
             "ViewService": {"CreateView", "DeleteView", "SetViewScope"},
             "RepositoryMutationService": {"InsertChanges", "Unrecord"},
             "ProvenanceService": {"ForkSession"},
-            "TriageService": {"ListTriageCandidates", "GenerateTriageReview"},
+            "TriageService": {"ListTriageCandidates"},
+            "ReviewService": review_reads,
             "MaintenanceService": {"CheckRepository"},
         }.items():
             for name in names:

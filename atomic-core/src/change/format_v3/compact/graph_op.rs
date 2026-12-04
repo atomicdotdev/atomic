@@ -195,10 +195,17 @@ pub enum CompactGraphOp {
         /// Canonical attribute value.
         value: InodeAttr,
     },
+    /// Private experimental sandbox operation; not a production discriminant.
+    #[cfg(feature = "prototype-context-completion")]
+    PrototypeContext {
+        effect: crate::change::prototype_context::PrototypeContextEffect,
+    },
 }
 
 impl CompactGraphOp {
-    pub(super) fn validate_serialized_name_conflict(&self) -> Result<(), String> {
+    pub(in crate::change::format_v3) fn validate_serialized_name_conflict(
+        &self,
+    ) -> Result<(), String> {
         if let CompactGraphOp::SetAttr { inode, path, value } = self {
             if path.is_empty() {
                 return Err("SetAttr requires a non-empty path".to_string());
@@ -273,6 +280,8 @@ impl CompactGraphOp {
             | CompactGraphOp::ResurrectZombies { local, .. } => Some(&local.path),
             CompactGraphOp::SetAttr { path, .. } => Some(path),
             CompactGraphOp::AddRoot { .. } | CompactGraphOp::DelRoot { .. } => None,
+            #[cfg(feature = "prototype-context-completion")]
+            CompactGraphOp::PrototypeContext { .. } => None,
         }
     }
 
@@ -296,6 +305,8 @@ impl CompactGraphOp {
             CompactGraphOp::AddRoot { .. } => "AddRoot",
             CompactGraphOp::DelRoot { .. } => "DelRoot",
             CompactGraphOp::SetAttr { .. } => "SetAttr",
+            #[cfg(feature = "prototype-context-completion")]
+            CompactGraphOp::PrototypeContext { .. } => "PrototypeContext",
         }
     }
 }

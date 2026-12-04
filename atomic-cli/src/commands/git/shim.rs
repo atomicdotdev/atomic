@@ -1368,6 +1368,50 @@ pub(crate) fn reconcile_transaction_budgeted(
             projected
         }
         ReconcileDirection::Diverged => {
+            // CB-12A AC-8 recovery: both sides moved, but to the same
+            // content, and a session durably recorded a turn ending on this
+            // exact commit with a capture that still verifies. That is what
+            // an agent turn leaves when it recorded its own commit and was
+            // interrupted before adopting it. Nothing diverged; the commit
+            // is adopted as the projection. Anything else — including a
+            // foreign commit that merely has the same tree — keeps the
+            // refusal below. Only a command boundary may move refs (RFC
+            // §11.2 rule 4).
+            if budget.allows_projection() {
+                let view = current.view.clone();
+                drop(git);
+                drop(repo);
+                drop(workspace);
+                match super::shadow::complete_interrupted_adoption(root, &view) {
+                    Ok(true) => {
+                        print_success(
+                            "Adopted Git HEAD as the projection of the current Atomic view",
+                        );
+                        journal.emit_lossy(BridgeEventKind::Reconcile {
+                            direction: ReconcileDirectionCode::Diverged,
+                            outcome: EventOutcome::Applied,
+                            refusal_class: None,
+                        });
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    // The adoption may have journaled effects before it
+                    // failed, so `Refused` (before any mutation) would be a
+                    // false promise; the cause is reported, not swallowed.
+                    Err(error) => {
+                        journal.emit_lossy(BridgeEventKind::Reconcile {
+                            direction: ReconcileDirectionCode::Diverged,
+                            outcome: EventOutcome::Failed,
+                            refusal_class: Some(RefusalClass::CheckpointDiverged),
+                        });
+                        return Err(git_error(format!(
+                            "Git HEAD and Atomic state both changed since the shim checkpoint; \
+                             reconcile the divergence explicitly (Git HEAD could not be adopted \
+                             as the view's projection: {error})"
+                        )));
+                    }
+                }
+            }
             journal.emit_lossy(BridgeEventKind::Reconcile {
                 direction: ReconcileDirectionCode::Diverged,
                 outcome: EventOutcome::Refused,

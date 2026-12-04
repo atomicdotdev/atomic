@@ -9,6 +9,7 @@
 mod adaptation_regression_test;
 mod agent_capture_oracle_cb12a_test;
 mod agent_error_integration_test;
+mod agent_git_commit_absorb_test;
 mod agent_repair_cb12a_test;
 mod bridge_agent_workflow_regression_test;
 mod build_version_integration_test;
@@ -18,8 +19,10 @@ mod cli_surface_integration_test;
 mod clone_sidecar_integration_test;
 mod compact_service_integration_test;
 mod concurrent_intent_reads_test;
+mod criterion_review_workflow_test;
 mod cross_stream_matrix_test;
 mod diagnostics_integration_test;
+mod doctor_schema_upgrade_test;
 mod git_adoption_cb7b_test;
 mod git_anchor_cb7a_test;
 mod git_binding_cb6a_test;

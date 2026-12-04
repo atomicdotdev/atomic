@@ -742,6 +742,7 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
         &root,
         &view,
         &atomic_core::types::Hash::from_bytes(bytes),
+        None,
     )?;
     println!(
         "[{} {}/{}] {}",
@@ -3969,6 +3970,25 @@ fn insert_cross_view_outcome(
     response: &pb::InsertChangesResponse,
 ) -> atomic_repository::CrossViewInsertOutcome {
     atomic_repository::CrossViewInsertOutcome {
+        review_approval: insert_review_approval(response),
+        review_decision: response.review_decision.as_ref().map(|review| {
+            let disposition = |value: &str| match value {
+                "ready" => atomic_canonical::review_decision::Disposition::Ready,
+                "accepted_degradation" => {
+                    atomic_canonical::review_decision::Disposition::AcceptedDegradation
+                }
+                _ => atomic_canonical::review_decision::Disposition::NotReady,
+            };
+            atomic_repository::repository::ReviewDecisionEvidence {
+                decision: review.decision.clone(),
+                report_hash: review.report_hash.clone(),
+                readiness: disposition(&review.readiness),
+                disposition: disposition(&review.disposition),
+                accepted_degradations: usize::try_from(review.accepted_degradations)
+                    .unwrap_or(usize::MAX),
+                signer: review.signer.clone(),
+            }
+        }),
         changes_applied: response.inserted.len(),
         applied_hashes: insert_applied_hashes(response),
         skipped_hashes: vec![Merkle::ZERO; response.skipped_count as usize],
@@ -3983,6 +4003,20 @@ fn insert_cross_view_outcome(
         has_conflicts: response.has_conflicts,
         was_dry_run: false,
     }
+}
+
+fn insert_review_approval(
+    response: &pb::InsertChangesResponse,
+) -> Option<atomic_repository::NativeReviewEvidence> {
+    response
+        .review_approval
+        .as_ref()
+        .map(|review| atomic_repository::NativeReviewEvidence {
+            approval: review.approval.clone(),
+            review: review.review.clone(),
+            content_hash: review.content_hash.clone(),
+            signer: review.signer.clone(),
+        })
 }
 
 /// The inline conflicted-file entries off the response's listing (the
@@ -4067,6 +4101,9 @@ pub fn insert_single(
         .map(Merkle)
         .unwrap_or_default();
     super::insert::print_insert_outcome(&applied, new_state, response.has_conflicts);
+    if let Some(review) = insert_review_approval(&response) {
+        super::insert::print_review_approval(&review);
+    }
     print_insert_refresh(&response, false);
     Ok(true)
 }
@@ -4227,6 +4264,9 @@ pub fn insert_promote(args: &super::insert::Insert) -> CliResult<bool> {
     if args.dry_run {
         // The local dry-run branch: the numbered missing list (full hash
         // plus the 50-byte-truncated message), then the dry-run notice.
+        if let Some(review) = insert_review_approval(&response) {
+            super::insert::print_review_approval(&review);
+        }
         println!();
         for (i, change) in response.inserted.iter().enumerate() {
             let hash = short_hash_full(&change.hash);
@@ -7111,6 +7151,7 @@ pub(crate) fn workflow_snapshot(
     })?;
     let response = session.get_workflow_snapshot(pb::GetWorkflowSnapshotRequest {
         repository: Some(session.reference.clone()),
+        review_document: None,
     })?;
     decode_workflow_snapshot(response)
 }
@@ -7144,6 +7185,7 @@ fn decode_workflow_snapshot(
 pub(crate) fn intent_graph(
     id: &str,
     max_nodes: usize,
+    review: Option<&atomic_canonical::publication_review::PublicationReview>,
 ) -> CliResult<atomic_repository::intent_graph::IntentGraph> {
     let root = super::find_repository_root()?;
     let session = Service::open_root(&root)?.ok_or_else(|| CliError::InvalidArgument {
@@ -7183,11 +7225,19 @@ pub(crate) fn intent_graph(
     } else {
         None
     };
-    let snapshot = decode_workflow_snapshot(session.get_workflow_snapshot(
-        pb::GetWorkflowSnapshotRequest {
-            repository: Some(session.reference.clone()),
-        },
-    )?)?;
+    let response = session.get_workflow_snapshot(pb::GetWorkflowSnapshotRequest {
+        repository: Some(session.reference.clone()),
+        review_document: review
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| CliError::Internal(e.into()))?,
+    })?;
+    let expected_preview = review.map(|review| review.artifact_hash());
+    require_review_preview_identity(
+        expected_preview.as_deref(),
+        response.review_preview_identity.as_deref(),
+    )?;
+    let snapshot = decode_workflow_snapshot(response)?;
     let canonical = match canonical {
         Some(id) => id,
         None => {
@@ -7206,8 +7256,41 @@ pub(crate) fn intent_graph(
             candidates[0].id.clone()
         }
     };
-    atomic_repository::intent_graph::IntentGraph::from_snapshot(&snapshot, &canonical, max_nodes)
-        .map_err(CliError::Repository)
+    let graph = atomic_repository::intent_graph::IntentGraph::from_snapshot(
+        &snapshot, &canonical, max_nodes,
+    )
+    .map_err(CliError::Repository)?;
+    if let Some(review) = review {
+        let evaluation = format!("urn:atomic:review:evaluation:{}", review.artifact_hash());
+        if !graph.truncated && !graph.nodes.iter().any(|node| node.id == evaluation) {
+            return Err(CliError::InvalidArgument {
+                message: "prepared review is not connected to the selected intent".into(),
+            });
+        }
+    }
+    Ok(graph)
+}
+
+fn require_review_preview_identity(
+    expected: Option<&str>,
+    returned: Option<&str>,
+) -> CliResult<()> {
+    if expected.is_some() && expected != returned {
+        return Err(CliError::InvalidArgument { message: "the repository service did not resolve the requested review preview; update/restart it before retrying".into() });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod intent_review_preview_tests {
+    use super::*;
+    #[test]
+    fn old_or_wrong_service_preview_response_is_not_silent_success() {
+        assert!(require_review_preview_identity(None, None).is_ok());
+        assert!(require_review_preview_identity(Some("exact"), Some("exact")).is_ok());
+        assert!(require_review_preview_identity(Some("exact"), None).is_err());
+        assert!(require_review_preview_identity(Some("exact"), Some("other")).is_err());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7391,35 +7474,40 @@ pub(crate) fn triage_candidates(
 // tags (TagService)
 // ---------------------------------------------------------------------------
 
-/// `triage review` over GenerateTriageReview — the full report bundle (the
-/// verdict, findings, intents, criteria, changes, walkthrough), versioned
-/// `atomic.triage.report.v1`, so the CLI renders the same report over the
-/// service as the local builder produced.
-pub(crate) fn triage_review(
-    args: &super::triage::TriageReview,
-) -> CliResult<Option<atomic_repository::triage::TriageReport>> {
+/// Current review AST, generated by the shared libatomic service implementation.
+pub(crate) fn review(
+    args: &libatomic::review::ReviewRequest,
+) -> CliResult<libatomic::review::ReviewReport> {
     let Some(session) = Service::open()? else {
-        return Ok(None);
+        let root = super::find_repository_root()?;
+        let repo = super::open_readonly_repository(&root).map_err(CliError::Repository)?;
+        return libatomic::review::incremental::resolve(&repo, args).map_err(Into::into);
     };
-    let request = pb::GenerateTriageReviewRequest {
+    let request = pb::GenerateReviewRequest {
         repository: Some(session.reference.clone()),
-        from_view: args.feature.clone().unwrap_or_default(),
-        to_view: args.into.clone().unwrap_or_default(),
-        report: None,
+        turn: args.turn.clone(),
+        intent: args.intent.clone(),
+        change: args.change.clone(),
+        view: args.view.clone(),
+        from_view: args.from.clone(),
+        to_view: args.to.clone(),
+        findings: args.findings.clone(),
+        risk_profile: args.risk_profile.clone(),
+        session_id: args.session_id.clone(),
     };
-    let response = session.generate_triage_review(request)?;
+    let response = session.generate_review(request)?;
     let Some(bundle) = response
         .report
         .as_ref()
-        .filter(|bytes| bytes.schema == "atomic.triage.report.v1")
+        .filter(|bytes| bytes.schema == libatomic::review::REPORT_SCHEMA)
     else {
         return Err(CliError::Internal(anyhow::anyhow!(
-            "the service returned no triage report bundle"
+            "the service returned no supported review AST bundle"
         )));
     };
     let report = serde_json::from_slice(&bundle.payload)
         .map_err(|e| CliError::Internal(anyhow::anyhow!("the wire report does not parse: {e}")))?;
-    Ok(Some(report))
+    Ok(report)
 }
 
 /// One wire tag → the domain record shape the local render functions

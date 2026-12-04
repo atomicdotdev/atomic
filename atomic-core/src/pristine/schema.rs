@@ -14,6 +14,9 @@ use crate::crdt::tables as crdt;
 use crate::pristine::error::{PristineError, PristineResult};
 use crate::pristine::tables::*;
 
+mod upgrade;
+pub use upgrade::{inspect_schema_upgrade, upgrade_schema, SchemaUpgradeReport};
+
 /// Highest schema version understood by this build.
 pub const SCHEMA_VERSION: u64 = 2;
 

@@ -291,6 +291,15 @@ pub struct GateVerdict {
     /// Honest statement of what this verdict does NOT prove (CB-12A open
     /// findings, policy-dependent gaps). Never empty for a managed gate run.
     pub limitations: Vec<String>,
+    /// Present-day exact-change approvals; never original-session attestations.
+    pub retrospective_reviews: Vec<RetrospectiveApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RetrospectiveApproval {
+    pub change: String,
+    pub session: String,
+    pub review_hash: String,
 }
 
 impl GateVerdict {
@@ -494,6 +503,7 @@ impl Repository {
             managed_changes: 0,
             blocks: Vec::new(),
             limitations: default_limitations(),
+            retrospective_reviews: Vec::new(),
         };
 
         // Per-session caches: ledger status and MAC keys are session-scoped;
@@ -501,6 +511,8 @@ impl Repository {
         let mut ledger_cache: BTreeMap<String, LedgerStatus> = BTreeMap::new();
         let mut mac_key_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut did_key_cache: BTreeMap<String, Option<[u8; 32]>> = BTreeMap::new();
+        // Stored reviews are resolved once for the whole evaluation.
+        let mut review_cache = super::publication_review::ReviewGateCache::default();
 
         for hash in changes {
             let change_b32 = hash.to_base32();
@@ -675,7 +687,14 @@ impl Repository {
             // signature, trusted signer. EVERY same-session attestation must
             // verify: a second attestation that fails under the session key
             // is tamper/forgery evidence, never an alternative to trust.
-            let attestations = self.find_attestations_for_change(hash).unwrap_or_default();
+            let attestations = if self
+                .vault_list(super::publication_review::PREFIX, None)?
+                .is_empty()
+            {
+                self.find_attestations_for_change(hash).unwrap_or_default()
+            } else {
+                self.review_original_attestations(hash)?
+            };
             let same_session: Vec<_> = attestations
                 .iter()
                 .filter(|(_, attest)| attest.session_id == session)
@@ -775,10 +794,30 @@ impl Repository {
 
             match check {
                 None => {
-                    verdict.blocks.push(GateBlocker::MissingAttestation {
-                        change: change_b32.clone(),
-                        session: session.clone(),
-                    });
+                    match self.retrospective_review_for(
+                        &change_b32,
+                        &session,
+                        config,
+                        did_key_provider,
+                        &mut review_cache,
+                    ) {
+                        Ok(Some(review_hash)) => {
+                            verdict.retrospective_reviews.push(RetrospectiveApproval {
+                                change: change_b32.clone(),
+                                session: session.clone(),
+                                review_hash,
+                            });
+                        }
+                        outcome => {
+                            if let Err(limitation) = outcome {
+                                verdict.limitations.push(limitation);
+                            }
+                            verdict.blocks.push(GateBlocker::MissingAttestation {
+                                change: change_b32.clone(),
+                                session: session.clone(),
+                            });
+                        }
+                    }
                 }
                 Some(AttestationCheck {
                     hash: attest_b32,
@@ -1570,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_insertion_is_refused_and_draft_insertion_is_not_gated() {
+    fn native_insert_is_session_independent_but_strict_publication_still_refuses_missing_capture() {
         let (_dir, mut repo) = create_temp_repo();
         // Ensure a Shared target exists (Repository::init seeds the default
         // view lazily; create it explicitly so the test is self-contained).
@@ -1584,20 +1623,108 @@ mod tests {
         let hash = repo.save_change(&change).expect("save");
         // No evidence at all: the strongest refusal case.
 
-        // Shared target: refused before mutation, nothing recorded.
+        // Explicit strict publication keeps the original capture policy. Native
+        // local insertion is a different boundary and must not require a chat.
         let error = repo
-            .insert_change(&hash, crate::InsertOptions::default().view("main"))
-            .expect_err("shared insertion must refuse");
+            .enforce_publication_gate("strict publication", &[hash], None, None)
+            .expect_err("strict publication still refuses missing capture");
         assert!(
             matches!(error, RepositoryError::PublicationGateRefused { .. }),
             "{error:?}"
         );
 
-        // Draft target: the gate does not apply; insertion proceeds.
-        let _draft = crate::CrossViewInsertOptions::new("main", "gate-draft");
-        repo.create_view("gate-draft").expect("draft view");
+        repo.insert_change(&hash, crate::InsertOptions::default().view("main"))
+            .expect("native insertion does not depend on agent capture");
+        repo.create_draft_view("gate-draft", "main")
+            .expect("draft view");
         let outcome = repo.insert_change(&hash, crate::InsertOptions::default().view("gate-draft"));
         assert!(outcome.is_ok(), "draft insertion is not gated: {error:?}");
+    }
+
+    /// Applying a view manifest rebuilds a state that was already published
+    /// somewhere else (a clone, a server read-model). The decision to publish
+    /// was made, and gated, on the machine that pushed it; the replica holds
+    /// none of that machine's session evidence and must not re-decide it.
+    /// Strict remote publication from the replica is still gated; local native
+    /// view insertion does not pretend it is original capture verification.
+    #[test]
+    fn manifest_replay_into_a_shared_view_is_not_a_publication() {
+        use crate::manifest::ViewManifest;
+        use atomic_core::pristine::ViewScope;
+
+        let (_dir, mut repo) = create_temp_repo();
+        let published = repo
+            .save_change(&managed_change("published elsewhere"))
+            .expect("save");
+        let manifest = ViewManifest::new("main", ViewScope::Shared, None, vec![published]);
+
+        let outcome = repo
+            .apply_view_manifest(&manifest)
+            .expect("replaying a published view is not gated");
+        assert_eq!(outcome.replayed, 1);
+        assert_eq!(outcome.state, manifest.state);
+
+        let local = repo
+            .save_change(&managed_change("new local work"))
+            .expect("save");
+        let error = repo
+            .enforce_publication_gate("strict replica publication", &[local], None, None)
+            .expect_err("strict publication from the replica must still refuse");
+        assert!(
+            matches!(error, RepositoryError::PublicationGateRefused { .. }),
+            "{error:?}"
+        );
+        repo.insert_change(&local, crate::InsertOptions::default().view("main"))
+            .expect("native local insertion remains independent of capture");
+    }
+
+    /// A pull reconciles the remote's manifest into a view that already
+    /// exists here. What it adds was published, and gated, on the machine
+    /// that pushed it, so adding it to the local view is not a publication
+    /// either. Strict remote publication from this repository is still gated.
+    #[test]
+    fn manifest_reconciliation_into_a_shared_view_is_not_a_publication() {
+        use crate::manifest::ViewManifest;
+        use atomic_core::pristine::ViewScope;
+
+        let (_dir, mut repo) = create_temp_repo();
+        let cloned = repo
+            .save_change(&managed_change("published before the clone"))
+            .expect("save");
+        repo.apply_view_manifest(&ViewManifest::new(
+            "main",
+            ViewScope::Shared,
+            None,
+            vec![cloned],
+        ))
+        .expect("clone");
+
+        let pulled = repo
+            .save_change(&managed_change("published after the clone"))
+            .expect("save");
+        let remote = ViewManifest::new("main", ViewScope::Shared, None, vec![cloned, pulled]);
+        let outcome = repo
+            .reconcile_view_manifest(&remote)
+            .expect("reconciling a published view is not gated");
+        assert_eq!(outcome.already_present, 1);
+        assert_eq!(outcome.replayed, 1);
+        assert_eq!(
+            repo.view_manifest("main").expect("manifest").changes,
+            vec![cloned, pulled]
+        );
+
+        let local = repo
+            .save_change(&managed_change("new local work"))
+            .expect("save");
+        let error = repo
+            .enforce_publication_gate("strict publication after pull", &[local], None, None)
+            .expect_err("strict publication after a pull must still refuse");
+        assert!(
+            matches!(error, RepositoryError::PublicationGateRefused { .. }),
+            "{error:?}"
+        );
+        repo.insert_change(&local, crate::InsertOptions::default().view("main"))
+            .expect("native local insertion does not require the remote agent session");
     }
 
     /// A DID signer written into the clone's repo-local identity store
