@@ -17,6 +17,7 @@
 
     "humanKey": "atom:humanKey",
     "title": "atom:title",
+    "kind": "atom:kind",
     "status": "atom:status",
     "priority": "atom:priority",
     "view": "atom:view",
@@ -42,6 +43,15 @@
     "taskStatus": "atom:taskStatus",
     "touchesFile": "atom:touchesFile",
     "satisfies": { "@id": "atom:satisfies", "@type": "@id" },
+    "reviewCard": "atom:reviewCard",
+    "reviewedIntent": { "@id": "atom:reviewedIntent", "@type": "@id" },
+    "reviewedCriterion": { "@id": "atom:reviewedCriterion", "@type": "@id" },
+    "cardReference": { "@id": "atom:cardReference", "@type": "@id" },
+    "cardResultHash": "atom:cardResultHash",
+    "reviewOutcome": "atom:reviewOutcome",
+    "reviewEvidence": "atom:reviewEvidence",
+    "rationale": "atom:rationale",
+    "approvedBy": { "@id": "atom:approvedBy", "@type": "@id" },
 
     "to": { "@id": "atom:to", "@type": "@id" },
     "edge": "atom:edge",

@@ -21,10 +21,9 @@ use atomic_repository::{FEATURE_SCAFFOLD, REVIEW_SCAFFOLD};
 /// lift → validate → attest.
 ///
 /// `{id}` is replaced with the allocated intent ID so the acceptance-criterion
-/// gets a stable, prefixed local id. A `:::why` stub is mandatory (the gate
-/// hard-requires a non-empty `why`), and because it emits a `:::scope-in` it
-/// must also emit a `:::scope-out` (the gate requires the out-of-scope boundary
-/// whenever scope is declared).
+/// gets a stable, prefixed local id. Ordinary work includes a required `:::why`
+/// and paired scope boundaries. Reviews instead name their linked work; publish
+/// generates the complete report-pinned review template.
 /// Scaffold a new directive-based intent into the vault.
 #[derive(Parser, Debug)]
 #[command(name = "new")]
@@ -89,7 +88,17 @@ fn create_intent(
                 ),
             });
         }
-        (kind.to_string(), FEATURE_SCAFFOLD.to_string())
+        (
+            kind.to_string(),
+            if kind == "review" {
+                REVIEW_SCAFFOLD.replace(
+                    ":::ref{to={target} edge=reviews}\n:::\n",
+                    "<!-- Add one or more ::ref{to=urn:atomic:intent:UID edge=reviews} links. -->\n",
+                )
+            } else {
+                FEATURE_SCAFFOLD.to_string()
+            },
+        )
     };
 
     // A non-default kind is threaded into `IntentCreateOptions` so create writes

@@ -425,6 +425,19 @@ pub enum CliError {
     Repository(#[from] atomic_repository::RepositoryError),
 }
 
+impl From<libatomic::review::ReviewError> for CliError {
+    fn from(error: libatomic::review::ReviewError) -> Self {
+        use libatomic::review::ReviewError;
+        match error {
+            ReviewError::InvalidArgument { message } => Self::InvalidArgument { message },
+            ReviewError::Repository(error) => Self::Repository(error),
+            ReviewError::ChangeNotFound { hash } => Self::ChangeNotFound { hash },
+            ReviewError::Internal(error) => Self::Internal(error),
+            ReviewError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 impl From<atomic_remote::auth::AuthError> for CliError {
     fn from(error: atomic_remote::auth::AuthError) -> Self {
         match error {

@@ -51,14 +51,29 @@ def capture(binary, legacy):
                     caller = row["caller_id"].removeprefix("entity:").rsplit(":", 2)
                     identities.append(f"{caller[0]}#{caller[1]}")
             callers[f"{path}#{name}"] = sorted(set(identities))
-        report = run("triage", "review", "feature", "--into", "main", "--json", json_output=True)
-        layers = [
-            {"title": layer["title"], "files": sorted(
-                path.removeprefix("file:") if legacy else unquote(path.split(":file:", 1)[1])
-                for path in layer["files"])}
-            for layer in report["walkthrough"]
-        ]
-        return {"callers": callers, "layers": layers}
+        if legacy:
+            report = run("triage", "review", "feature", "--into", "main", "--json", json_output=True)
+            review_files = {
+                path.removeprefix("file:") if path.startswith("file:") else unquote(path.split(":file:", 1)[1])
+                for layer in report["walkthrough"] for path in layer["files"]
+            }
+        else:
+            report = run("review", "--from", "feature", "--to", "main", "--json", json_output=True)
+            comparison = report["view_comparison"]
+            assert comparison["from"]["view"] == "feature"
+            assert comparison["to"]["view"] == "main"
+            # Paired-view ASTs include inherited context as well as changes.
+            # Select changed name/identity/content pins, not presentation rows
+            # for unchanged tool/vault files whose code analysis is unavailable.
+            changed = [row for row in comparison["files"] if any(
+                row[f"before_{field}"] != row[f"after_{field}"]
+                for field in ("path", "inode", "hash")
+            )]
+            assert all(row["status"] == "added" for row in changed), [(row["path"], row["status"]) for row in changed]
+            review_files = {row["path"] for row in changed}
+        # Legacy presentation layers were retired. Preserve the exact reviewed
+        # file set from the pre-cutover baseline, not an invented grouping.
+        return {"callers": callers, "review_files": sorted(review_files)}
 
 
 if __name__ == "__main__":
@@ -71,6 +86,6 @@ if __name__ == "__main__":
     if args.check:
         expected = json.loads((Path(__file__).parent / "fixtures/kg-closure-baseline.json").read_text())
         assert result == expected, json.dumps({"expected": expected, "actual": result}, indent=2)
-        print("Callers and triage result sets match the captured pre-cutover baseline.")
+        print("Callers and reviewed file sets match the captured pre-cutover baseline.")
     else:
         print(json.dumps(result, indent=2, sort_keys=True))

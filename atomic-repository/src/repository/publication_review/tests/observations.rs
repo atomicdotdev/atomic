@@ -305,15 +305,20 @@ fn feedback_updates_the_original_review_instead_of_creating_replacement_intents(
         .unwrap();
     assert!(!report.conforms);
     assert_eq!(
-        report.results.len(),
+        report
+            .results
+            .iter()
+            .filter(|result| result["source_shape"]
+                .as_str()
+                .is_some_and(|shape| shape.ends_with("#Subject")))
+            .count(),
         1,
         "Repeated receipts must produce one actionable work-scope finding: {:?}",
         report.results
     );
-    assert!(report.results[0]["value"]
+    assert!(report.results.iter().any(|result| result["value"]
         .as_str()
-        .unwrap()
-        .ends_with(&other));
+        .is_some_and(|value| value.ends_with(&other))));
     let mut body = bridge::read_intent(&f.repo, &f.review).unwrap().body;
     body.push_str(&format!(
         "\n:::ref{{to=urn:atomic:intent:{other} edge=reviews}}\n:::\n"

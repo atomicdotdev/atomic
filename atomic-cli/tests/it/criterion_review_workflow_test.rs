@@ -1,0 +1,274 @@
+//! Real source analysis -> criterion worklist -> explicit signed card approval.
+
+use std::{collections::BTreeMap, path::Path, process::Command};
+
+use atomic_core::{change::ChangeHeader, pristine::VaultEntryType};
+use atomic_identity::{Identity, IdentityStore, KeyPair};
+use atomic_repository::{
+    intent_bridge, IntentCreateOptions, IntentUpdateOptions, RecordOptions, Repository,
+    TrackingOptions,
+};
+use serde_json::{json, Value};
+
+fn cli(root: &Path, global: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_atomic"))
+        .current_dir(root)
+        .env("ATOMIC_CONFIG_DIR", global)
+        .env("ATOMIC_SERVICE", "local")
+        .env_remove("ATOMIC_SESSION_ID")
+        .env_remove("ATOMIC_AGENT")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stdout)))
+}
+
+fn fixture(evidence: &str) -> (tempfile::TempDir, tempfile::TempDir, String, String, String) {
+    let root = tempfile::tempdir().unwrap();
+    let global = tempfile::tempdir().unwrap();
+    let repo = Repository::init(root.path()).unwrap();
+    repo.init_vault().unwrap();
+    let wc = repo.require_working_copy_id().unwrap();
+    std::fs::write(root.path().join("lib.rs"), "pub fn answer() -> u8 { 42 }\n").unwrap();
+    repo.add(wc, "lib.rs", TrackingOptions::default()).unwrap();
+    repo.record(
+        wc,
+        ChangeHeader::new("source evidence"),
+        RecordOptions::new()
+            .with_all(true)
+            .save_to_store(true)
+            .apply_after_record(true)
+            .enrich_kg(false),
+    )
+    .unwrap();
+    let created = repo
+        .vault_intent_create(IntentCreateOptions {
+            title: "Review this criterion, not every catalog card".into(),
+            priority: None,
+            assignee: None,
+            labels: vec![],
+            session_id: None,
+            turn_id: None,
+            kind: None,
+        })
+        .unwrap();
+    repo.vault_intent_update(&created.id,IntentUpdateOptions {
+        content:Some(format!(":::why\nKeep the recorded function maintainable.\n:::\n:::acceptance-criterion{{#{}-ac-1 status=met verifiedBy=fixture evidence={}}}\nThe recorded implementation is suitable for the stated contract.\n:::\n:::task{{#{}-1 status=done criteria={}-ac-1}}\nImplement the function.\n::file-ref{{path=lib.rs}}\n:::\n",created.uid,serde_json::to_string(evidence).unwrap(),created.uid,created.uid)),
+        status:Some("needs-review".into()),force:true,..Default::default()
+    }).unwrap();
+    let pair = KeyPair::generate();
+    let identity = Identity::new("reviewer", &pair);
+    let mut store = IdentityStore::open(&global.path().join("identities")).unwrap();
+    store.save_with_keypair(&identity, &pair, None).unwrap();
+    store.set_default(&identity.id).unwrap();
+    IdentityStore::open(&repo.dot_dir().join("identities"))
+        .unwrap()
+        .save(&identity)
+        .unwrap();
+    let inputs = intent_bridge::read_intent(&repo, &created.id).unwrap();
+    let signed =
+        atomic_canonical::lift_and_attest(&inputs.frontmatter, &inputs.body, &identity, &pair)
+            .unwrap();
+    let attestation = intent_bridge::attestation_vault_path(&repo, &created.id).unwrap();
+    repo.vault_store(
+        &attestation,
+        VaultEntryType::Attestation,
+        serde_json::to_vec(&signed).unwrap(),
+        json!({"sourceContentHash":intent_bridge::source_content_hash(&inputs)}).to_string(),
+    )
+    .unwrap();
+    repo.vault_materialize(&attestation).unwrap();
+    // Synthetic protocol fixture: declare the change's governance explicitly.
+    // No file-path overlap is used to manufacture ownership in production.
+    let hash = repo.effective_history(None).unwrap().last().unwrap().hash;
+    let graph = atomic_core::change::provenance_graph::ProvenanceGraph::builder(
+        "criterion-fixture",
+        "test",
+    )
+    .timestamp(1)
+    .plan_id(&created.id)
+    .add_change_explained(hash)
+    .build();
+    let provenance_hash = atomic_core::types::Hash::of(&graph.serialize().unwrap());
+    repo.publish_provenance_checkpoint(
+        &graph,
+        atomic_core::change::session::SessionTurn {
+            session_id: "criterion-fixture".into(),
+            turn_number: 0,
+            goal: None,
+            provenance_hash,
+            change_hashes: vec![hash],
+            previous_provenance: None,
+            timestamp: 1,
+            plan_id: Some(created.id.clone()),
+            todos: vec![],
+            boundary_start: None,
+            boundary_end: None,
+            outcome: None,
+        },
+    )
+    .unwrap();
+    let view = repo.current_view().to_string();
+    (
+        root,
+        global,
+        created.id,
+        format!("urn:atomic:ac:{}-ac-1", created.uid),
+        view,
+    )
+}
+
+#[test]
+fn generated_draft_and_human_approval_preserve_exact_original_criterion_card_links() {
+    let (root, global, work, criterion, _view) = fixture("lib.rs");
+    let preview = cli(
+        root.path(),
+        global.path(),
+        &[
+            "review",
+            "publish",
+            "--source",
+            &work,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    let cards = preview["subject"]["criterion_review"]["cards"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(cards
+        .iter()
+        .all(|card| card["assessment"]["reviewedCriterion"] == criterion
+            && card["assessment"]["reviewOutcome"] == "pending"
+            && card["assessment"].get("approvedBy").is_none()));
+    assert!(!preview["template"]
+        .as_str()
+        .unwrap()
+        .contains("Assess the anti_slop"));
+    let published = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", "--source", &work, "--json"],
+    );
+    let review = published["review"]["intent"].as_str().unwrap().to_string();
+    {
+        let repo = Repository::open(root.path()).unwrap();
+        let inputs = intent_bridge::read_intent(&repo, &review).unwrap();
+        let mut body = String::new();
+        for line in inputs.body.lines() {
+            let line = if line.starts_with("::review-card{") {
+                line.replace("outcome=pending","outcome=met rationale=\"Inspected the retained observation against this exact criterion\" evidence=\"retained card and recorded lib.rs\"")
+            } else if line.starts_with(":::task{")
+                && !line.contains("-task-approval ")
+                && !line.contains("-task-finding-")
+            {
+                line.replace("status=open", "status=done")
+            } else {
+                line.into()
+            };
+            body.push_str(&line);
+            body.push('\n');
+        }
+        repo.vault_intent_update(
+            &review,
+            IntentUpdateOptions {
+                content: Some(body),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let approved = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", &review, "--approve", "--json"],
+    );
+    assert_eq!(approved["status"], "approved");
+    let repo = Repository::open_readonly(root.path()).unwrap();
+    let approvals = repo.review_workflow_approvals().unwrap();
+    let approval = &approvals[0];
+    assert_eq!(approval["coverageComplete"], true);
+    assert_eq!(
+        approval["criterionReviews"].as_array().unwrap().len(),
+        cards.len()
+    );
+    assert!(
+        approval["criterionReviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|card| card["criterion"] == criterion
+                && card["approvedBy"] == approval["approvedBy"])
+    );
+    let node = intent_bridge::lift(&intent_bridge::read_intent(&repo, &review).unwrap()).unwrap();
+    let typed: BTreeMap<_, _> = node
+        .has_task
+        .iter()
+        .filter_map(|task| {
+            task.review_card
+                .as_ref()
+                .map(|card| (task.id.clone(), card))
+        })
+        .collect();
+    assert_eq!(typed.len(), cards.len());
+    assert!(typed
+        .values()
+        .all(|card| card.approved_by.as_deref() == approval["approvedBy"].as_str()));
+    assert_eq!(repo.vault_manifest().unwrap().intents[&work].status, "done");
+}
+
+#[test]
+fn missing_machine_observations_do_not_remove_the_original_criterion_obligation() {
+    let (root, global, work, _criterion, _view) = fixture("no-observation-and-no-source-path");
+    let result = cli(
+        root.path(),
+        global.path(),
+        &[
+            "review",
+            "publish",
+            "--source",
+            &work,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(!result["subject"]["criterion_review"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let cards = result["subject"]["criterion_review"]["cards"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0]["result"]["observations"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        result["template"]
+            .as_str()
+            .unwrap()
+            .matches(":::task{")
+            .count(),
+        1
+    );
+    let repo = Repository::open_readonly(root.path()).unwrap();
+    assert!(repo
+        .vault_manifest()
+        .unwrap()
+        .intents
+        .values()
+        .all(|summary| summary.kind != "review"));
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&work].status,
+        "needs-review"
+    );
+}

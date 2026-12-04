@@ -77,6 +77,37 @@ original command directory in its upgrade instructions instead of targeting the
 immutable release directory. Restart editors to adopt a newly registered runtime;
 do not remove an older release while a process still uses its library.
 
+### Explicit database schema upgrades
+
+After updating Atomic, inspect and install missing compatible additive storage:
+
+```bash
+atomic doctor upgrade-schema --dry-run
+atomic doctor upgrade-schema
+```
+
+The dry run is read-only. Apply takes the common repository maintenance lock and
+adds approved missing tables (including `PENDING_UNTRACKS`, file-index caches,
+view-set identity and dependency-index storage) in one durable transaction. It
+preserves existing rows, reports the migrating build, and is safe to repeat.
+Run from a normal repository working copy with other database users closed;
+this is offline local maintenance, not a Reactor RPC or an agent-sandbox action.
+It does not upgrade an old redb engine format or consolidate legacy split files.
+
+Missing `PENDING_UNTRACKS` is initialized **empty**. Atomic cannot distinguish a
+pre-feature database from one that lost this table, and cannot reconstruct lost
+`remove --keep` intent. Existing pending markers are never cleared by this command.
+
+The command validates known table types and refuses unsupported schema or
+capability versions, missing required authority, unfinished path-claim migration,
+and incomplete/divergent operations. Absent domain-owned tables are reported but
+left to their owners; some are intentionally created lazily. This is not a graph
+integrity check or an index backfill. Use `atomic doctor check` for verification,
+`atomic doctor repair-dependency-index` for dependency backfill, and the targeted
+doctor repairs only when their diagnosis calls for them. Complete legacy layout
+or data migrations separately. Schema/capability fences are not raised merely
+because a newer binary supports a newer semantic format.
+
 ### Upgrading from legacy database owners (0.19.1 and earlier)
 
 Replacing the executable does not stop existing processes. Before upgrading,

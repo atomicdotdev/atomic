@@ -214,7 +214,7 @@ impl daemon_service_server::DaemonService for DaemonImpl {
             })
             .collect();
         Ok(Response::new(GetCapabilitiesResponse {
-            protocol_version: 2u32,
+            protocol_version: crate::CONTRACT_VERSION,
             implementation_version: env!("CARGO_PKG_VERSION").to_string(),
             endpoint_kind: EndpointKind::LocalDaemon as i32,
             methods,
@@ -2359,6 +2359,8 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                 let cross_view_error = |error: atomic_repository::RepositoryError| -> Status {
                     domain_status(ErrorCode::ChangeRejected, error.to_string())
                 };
+                let mut review_decision = None;
+                let review_approval;
                 let report = match request.source {
                     // A resolved single change: the direct domain calls the
                     // local single-insert body makes (the --deps=false
@@ -2373,6 +2375,7 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                             request.allow_conflicts,
                         )
                         .map_err(cross_view_error)?;
+                        review_approval = outcome.review_approval.clone();
                         ArmReport {
                             applied: outcome.stats.applied_hashes.clone(),
                             affected_paths: outcome.stats.affected_paths.clone(),
@@ -2399,6 +2402,7 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                             request.allow_conflicts,
                         )
                         .map_err(cross_view_error)?;
+                        review_approval = outcome.review_approval.clone();
                         ArmReport {
                             applied: outcome.stats.applied_hashes.clone(),
                             affected_paths: outcome.stats.affected_paths.clone(),
@@ -2418,6 +2422,8 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                             .allow_conflicts(request.allow_conflicts)
                             .dry_run(dry_run);
                         let outcome = repo.insert_from_view(options).map_err(cross_view_error)?;
+                        review_decision = outcome.review_decision.clone();
+                        review_approval = outcome.review_approval.clone();
                         ArmReport {
                             applied: outcome.applied_hashes.clone(),
                             affected_paths: outcome.affected_paths.clone(),
@@ -2445,6 +2451,8 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                             .allow_conflicts(request.allow_conflicts)
                             .dry_run(dry_run);
                         let outcome = repo.insert_from_view(options).map_err(cross_view_error)?;
+                        review_decision = outcome.review_decision.clone();
+                        review_approval = outcome.review_approval.clone();
                         ArmReport {
                             applied: outcome.applied_hashes.clone(),
                             affected_paths: outcome.affected_paths.clone(),
@@ -2506,6 +2514,14 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                             );
                         }
                         if dry_run {
+                            let preview = repo
+                                .insert_from_view(
+                                    CrossViewInsertOptions::new(&source, &target)
+                                        .with_dependencies(apply_dependencies)
+                                        .dry_run(true),
+                                )
+                                .map_err(cross_view_error)?;
+                            review_approval = preview.review_approval;
                             // The preview: list what would move; insert
                             // nothing. (The local dry-run branch lists the
                             // missing set from this same read.)
@@ -2529,6 +2545,8 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                                 .allow_conflicts(request.allow_conflicts);
                             let outcome =
                                 repo.insert_from_view(options).map_err(cross_view_error)?;
+                            review_decision = outcome.review_decision.clone();
+                            review_approval = outcome.review_approval.clone();
                             ArmReport {
                                 applied: outcome.applied_hashes.clone(),
                                 affected_paths: outcome.affected_paths.clone(),
@@ -2563,6 +2581,8 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                             repo.cherry_pick(&hashes, "", Some(&target))
                                 .map_err(cross_view_error)?
                         };
+                        review_decision = outcome.review_decision.clone();
+                        review_approval = outcome.review_approval.clone();
                         ArmReport {
                             applied: outcome.applied_hashes.clone(),
                             affected_paths: outcome.affected_paths.clone(),
@@ -2657,6 +2677,20 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                     files_updated,
                     directories_created,
                     has_conflicts: report.has_conflicts,
+                    review_decision: review_decision.map(|review| NativeReviewDecisionEvidence {
+                        decision: review.decision,
+                        report_hash: review.report_hash,
+                        readiness: review.readiness.as_str().into(),
+                        disposition: review.disposition.as_str().into(),
+                        accepted_degradations: review.accepted_degradations as u64,
+                        signer: review.signer,
+                    }),
+                    review_approval: review_approval.map(|review| NativeReviewApprovalEvidence {
+                        approval: review.approval,
+                        review: review.review,
+                        content_hash: review.content_hash,
+                        signer: review.signer,
+                    }),
                     meta: None,
                 })
             })

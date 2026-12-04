@@ -45,6 +45,8 @@ enum ContractVersion {
   CONTRACT_VERSION_UNSPECIFIED = 0;
   reserved 1;
   CONTRACT_VERSION_2 = 2;
+  // ReviewService replaces the incompatible legacy triage-report endpoint.
+  CONTRACT_VERSION_3 = 3;
 }
 
 // Globally qualified repository reference. Field numbering matches the RFC.

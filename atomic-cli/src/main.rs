@@ -97,6 +97,7 @@ use commands::{
     Remove,
     Repo,
     Restore,
+    Review,
     Revise,
     Sandbox,
     ServerCmd,
@@ -934,6 +935,9 @@ enum Commands {
     /// with no arguments asks whether the current view is ready to promote.
     Triage(Triage),
 
+    /// Review recorded work, or attest native source-to-target readiness and accepted risk.
+    Review(Box<Review>),
+
     /// Generate a shell completion script.
     ///
     /// Emits a static completion script for the given shell. For live
@@ -1114,6 +1118,7 @@ fn main() {
         Commands::Provenance(provenance) => provenance.run(),
 
         Commands::Triage(triage) => triage.run(),
+        Commands::Review(review) => review.run(),
     };
 
     // Handle errors with user-friendly output
@@ -1147,6 +1152,20 @@ mod agent_help_tests {
     #[test]
     fn clap_command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn boxed_review_command_preserves_approval_arguments() {
+        let cli = Cli::try_parse_from([
+            "atomic",
+            "review",
+            "publish",
+            "intent:review-fixture",
+            "--approve",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Review(_)));
     }
 
     /// The agent-help walk must produce a structurally valid clap tree.

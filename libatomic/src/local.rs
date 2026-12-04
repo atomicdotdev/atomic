@@ -42,7 +42,10 @@ use crate::daemon::{
 /// change insertion, configured remote registry management and authenticated push/pull,
 /// read-only restore previews (including recorded file bytes),
 /// read-only knowledge queries, vault get/list/context, attestation verification, and
-/// bounded evidence replay. View-scoped vault reads are not supported; unsupported
+/// bounded evidence replay and the complete review surface (generation/render,
+/// source preparation, pinned open/get/approval, historical inspection and cleanup).
+/// Typed turn dispatch uses the canonical provenance handler and recording engine.
+/// View-scoped vault reads are not supported; unsupported
 /// methods fail explicitly with `Unimplemented`.
 #[derive(Clone)]
 pub struct LocalService {
@@ -88,7 +91,58 @@ impl LocalService {
     /// # Ok(()) }
     /// ```
     pub async fn call(&self, method: &str, request: &[u8]) -> Result<Vec<u8>, Status> {
+        macro_rules! review_call {
+            ($input:ty, $method:ident) => {{
+                use crate::atomic::review_service_server::ReviewService;
+                let response = crate::daemon::services_review::ReviewImpl {
+                    state: self.state.clone(),
+                }
+                .$method(crate::daemon::services_review::local_request(decode::<
+                    $input,
+                >(
+                    request
+                )?))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }};
+        }
         match method {
+            "/atomic.ProvenanceService/DispatchTurnEvent" => {
+                use crate::atomic::provenance_service_server::ProvenanceService;
+                let request = decode::<crate::atomic::DispatchTurnEventRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = crate::daemon::services_agent::ProvenanceImpl {
+                    state: self.state.clone(),
+                }
+                .dispatch_turn_event(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.ReviewService/GenerateReview" => {
+                review_call!(crate::atomic::GenerateReviewRequest, generate_review)
+            }
+            "/atomic.ReviewService/RenderReview" => {
+                review_call!(crate::atomic::RenderReviewRequest, render_review)
+            }
+            "/atomic.ReviewService/PrepareSourceReview" => review_call!(
+                crate::atomic::PrepareSourceReviewRequest,
+                prepare_source_review
+            ),
+            "/atomic.ReviewService/OpenReview" => {
+                review_call!(crate::atomic::OpenReviewRequest, open_review)
+            }
+            "/atomic.ReviewService/GetReview" => {
+                review_call!(crate::atomic::GetReviewRequest, get_review)
+            }
+            "/atomic.ReviewService/ApproveReview" => {
+                review_call!(crate::atomic::ApproveReviewRequest, approve_review)
+            }
+            "/atomic.ReviewService/InspectReviews" => {
+                review_call!(crate::atomic::InspectReviewsRequest, inspect_reviews)
+            }
+            "/atomic.ReviewService/CancelReviewJob" => {
+                review_call!(crate::atomic::CancelReviewJobRequest, cancel_review_job)
+            }
             "/atomic.DaemonService/ResolveRepository" => {
                 let mut request = decode::<ResolveRepositoryRequest>(request)?;
                 // Filesystem discovery belongs to libatomic, not a foreign

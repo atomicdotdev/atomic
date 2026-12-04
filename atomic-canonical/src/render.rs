@@ -111,20 +111,62 @@ fn render_cli(node: &CanonicalNode) -> String {
             })
             .collect(),
     );
+    let render_task = |task: &crate::node::Task| {
+        let mark = if task.task_status == "done" { "x" } else { " " };
+        let mut item = Tree::new(format!("[{mark}] {}", task.text));
+        // Preserve the legacy scalar/list representation; rendering is read-only.
+        item.group(
+            "Satisfies",
+            task.satisfies.as_slice().iter().map(Tree::new).collect(),
+        );
+        item.group("Files", task.touches_file.iter().map(Tree::new).collect());
+        if let Some(card) = &task.review_card {
+            let mut review = Tree::new(format!("Card judgment: {:?}", card.outcome));
+            review.push(format!("Original criterion: {}", card.criterion));
+            review.push(format!(
+                "Observation: {} · result {}",
+                card.card, card.result_hash
+            ));
+            if let Some(reason) = &card.rationale {
+                review.push(format!("Rationale: {reason}"));
+            }
+            if let Some(evidence) = &card.evidence {
+                review.push(format!("Evidence: {evidence}"));
+            }
+            review.push(format!(
+                "Approval: {}",
+                card.approved_by
+                    .as_deref()
+                    .unwrap_or("pending explicit human approval")
+            ));
+            item.children.push(review);
+        }
+        item
+    };
     root.group(
         "Tasks",
         node.has_task
             .iter()
-            .map(|task| {
-                let mark = if task.task_status == "done" { "x" } else { " " };
-                let mut item = Tree::new(format!("[{mark}] {}", task.text));
-                // Preserve the legacy scalar/list representation; rendering is read-only.
-                item.group(
-                    "Satisfies",
-                    task.satisfies.as_slice().iter().map(Tree::new).collect(),
-                );
-                item.group("Files", task.touches_file.iter().map(Tree::new).collect());
-                item
+            .filter(|task| task.review_card.is_none())
+            .map(&render_task)
+            .collect(),
+    );
+    let mut criterion_tasks = std::collections::BTreeMap::<&str, Vec<Tree>>::new();
+    for task in &node.has_task {
+        if let Some(card) = &task.review_card {
+            criterion_tasks
+                .entry(&card.criterion)
+                .or_default()
+                .push(render_task(task));
+        }
+    }
+    root.group(
+        "Criterion reviews",
+        criterion_tasks
+            .into_iter()
+            .map(|(criterion, children)| Tree {
+                label: format!("Original criterion: {criterion}"),
+                children,
             })
             .collect(),
     );

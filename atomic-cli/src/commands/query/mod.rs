@@ -676,6 +676,7 @@ fn html_node_color(kind: &str) -> String {
         Class::ProjectIdentity => "#bba2a0",
         Class::VerificationStatus => "#d4d8e3",
         Class::PublicationReview => "#c49bff",
+        Class::ReviewApproval => "#d9adff",
         Class::ReviewSubject => "#93b4e8",
         Class::ReviewEvaluation => "#7fdeb6",
         Class::VerificationRecord => "#efb788",

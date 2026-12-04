@@ -5,7 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+# Matches the full historical-review SHACL policy engine, not the repository
+# crate's lower-MSRV subset. Standalone consumers get the same review behavior.
+rust-version = "1.98"
 description = "The one Atomic service-layer library: the protobuf contract (proto + codegen + the descriptor checker) and the handlers the atomicd transport serves and the CLI calls in-process"
 
 [lib]
@@ -20,12 +22,15 @@ napi = { version = "2", optional = true, default-features = false, features = ["
 napi-derive = { version = "2", optional = true }
 # Domain crates — the service layer executes on these.
 atomic-agent = { workspace = true }
+atomic-audit = { workspace = true, features = ["structural"] }
 atomic-canonical = { workspace = true }
 atomic-core = { workspace = true }
 atomic-identity = { workspace = true }
 atomic-objects = { workspace = true }
 atomic-remote = { workspace = true }
-atomic-repository = { workspace = true }
+# Full review inspection must not depend on CLI feature unification. Embedded
+# and Node builds need the same historical signature/SHACL policy engine.
+atomic-repository = { workspace = true, features = ["review-shacl"] }
 atomic-semantic = { workspace = true }
 bytes = { workspace = true }
 
@@ -41,6 +46,10 @@ futures-core = "0.3"
 
 # Domain support.
 serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+flate2 = "1.0"
+serde_yaml_ng = "0.10"
 chrono = { workspace = true }
 blake3 = { workspace = true }
 data-encoding = { workspace = true }
@@ -50,13 +59,14 @@ redb = { workspace = true }
 anyhow = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
+fs2 = "0.4"
+tempfile = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
 # Loopback protocol acceptance harness only; no production listener is added.
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
-tempfile = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 # agent_sandbox_bench: the real tonic client stack over a Unix socket.
 hyper-util = { workspace = true }

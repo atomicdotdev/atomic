@@ -208,9 +208,12 @@ fn replay_is_opt_in_bound_to_native_state_and_does_not_mark_a_criterion_met() {
     );
     let report: Value = serde_json::from_slice(&changed.stdout).unwrap();
     assert_eq!(report["conforms"], false);
-    assert!(report["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["shape"] == "EvidenceReplayFreshness"));
+    assert!(
+        report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["shape"] == "EvidenceReplayFreshness"),
+        "expected a freshness violation after native mutation; report: {report:#}"
+    );
 }

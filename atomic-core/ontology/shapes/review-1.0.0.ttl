@@ -35,7 +35,7 @@ shape:Approval a sh:NodeShape ;
   sh:property [ sh:path atomic:authorityResult ; sh:hasValue atomic:Verified ; sh:maxCount 1 ] ;
   sh:property [ sh:path atomic:freshnessResult ; sh:hasValue atomic:Verified ; sh:maxCount 1 ] ;
   sh:property [ sh:path atomic:signedBy ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:Identity ] ;
-  sh:property [ sh:path atomic:reviewsClosure ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:ReviewSubject ] ;
+  sh:property [ sh:path atomic:reviewsClosure ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:ReviewSubject ; sh:node shape:Subject ] ;
   sh:property [ sh:path atomic:reviewIntent ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:ReviewIntent ] ;
   sh:sparql [
     sh:message "The approval must be signed by the authenticated review-intent author." ;
@@ -61,7 +61,17 @@ shape:Approval a sh:NodeShape ;
   ] .
 
 shape:Subject a sh:NodeShape ;
-  sh:targetClass atomic:ReviewSubject ;
+  # This is publication-readiness policy, not a universal shape for an open
+  # review work item's pinned evidence. Target only PublicationReview subjects
+  # so diagnostics retain the actual missing intent/change rather than only
+  # the enclosing Approval's generic sh:node failure. Keep that nested check
+  # above as well, including when Approval is explicitly selected on its own.
+  sh:target [ a sh:SPARQLTarget ; sh:select """
+    PREFIX atomic: <https://atomic.dev/ns/workflow#>
+    SELECT DISTINCT ?this WHERE {
+      ?approval a atomic:PublicationReview ; atomic:reviewsClosure ?this .
+    }
+  """ ] ;
   sh:property [ sh:path atomic:reviewedState ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ] ;
   sh:property [ sh:path atomic:reviewedContext ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ] ;
   sh:property [ sh:path atomic:reviewsChange ; sh:minCount 1 ; sh:class atomic:Change ] ;
@@ -105,6 +115,13 @@ shape:Subject a sh:NodeShape ;
       }
     """
   ] .
+
+shape:HumanApproval a sh:NodeShape ;
+  sh:targetClass atomic:ReviewApproval ;
+  sh:property [ sh:path atomic:approvedBy ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:Identity ] ;
+  sh:property [ sh:path atomic:signedBy ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:Identity ] ;
+  sh:property [ sh:path atomic:approvesReview ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:ReviewIntent ] ;
+  sh:property [ sh:path atomic:reviewsClosure ; sh:minCount 1 ; sh:maxCount 1 ; sh:class atomic:ReviewSubject ] .
 
 shape:IntentObservation a sh:NodeShape ;
   sh:targetClass atomic:IntentObservation ;

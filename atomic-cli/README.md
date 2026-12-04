@@ -38,6 +38,56 @@ atomic remote add origin https://api.example.com/repo
 atomic push origin
 ```
 
+## Review
+
+`atomic review` inspects the current recorded intent/change in the current agent
+session. It is a deterministic worklist, not an automatic substantive approval:
+
+```sh
+atomic review --json
+atomic review --turn <session>:<turn>
+atomic review --intent <intent-id>
+atomic review --change <change-hash>
+atomic review --view dev --html
+atomic review --from feature-shipping --to dev --html
+atomic review --from feature-shipping --to dev --json
+```
+
+Ordinary review is local-only: `atomic-semantic` / `atomic-audit`, no model or
+credentials. `--view` audits one recorded snapshot. `--from SOURCE --to TARGET`
+uses pull-request direction: draft/source to shared/destination. Measurements
+compare target-before with source-after without switching the working copy, showing measured
+deltas and new/existing/resolved or uncertain local observations. The offline
+HTML embeds Atomic's real logo and colors; no remote assets or analytics load.
+Unsupported/missing analysis stays explicit, not a fabricated pass or zero.
+Paired-view conformance includes governing-intent criteria and recorded task
+evidence. Blast radius includes static callers, contract checks and the local
+risk estimate over the two actual view states. Every JSON finding is available
+in HTML; contract findings are not truncated at 100. These remain local review
+observations, not independent acceptance approval or runtime proof.
+
+Prepare one review of a source intent's original acceptance criteria:
+
+```sh
+atomic review publish --source ATOM::author::123 --dry-run --json
+atomic review publish --source ATOM::author::123 --json
+# Inspect retained evidence and complete each original AC judgment, then a human:
+atomic review publish REVIEW_ID --approve --identity reviewer
+atomic review publish inspect
+```
+
+Audit/metric cards, structural KG and blast-radius analysis are evidence for AC
+judgments, not separate checklists. Explicit human approval signs exact bindings
+and completes the source intent; high/critical findings need finding-specific
+acceptance. Signatures, freshness and mutation leases remain enforced. Recording
+uses the normal workflow, never automatic review-specific vault recording.
+
+View review validates recorded state and existing signed intent review coverage.
+It creates no spanning review intent and requires no second approval. Historical
+signed artifacts remain inspectable; old evaluation generation is retired. No
+agent, model, credential, grant, automatic insertion or push is created.
+The single agent-facing wrapper is [`skills/review/SKILL.md`](skills/review/SKILL.md).
+
 ## Global Options
 
 | Flag | Description |

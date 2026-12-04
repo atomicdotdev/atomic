@@ -248,6 +248,31 @@ describe("truncateOutput", () => {
 // =============================================================================
 
 describe("createShellHandler", () => {
+  test("forwards each shell's session through the agent-neutral contract", async () => {
+    const handler = createShellHandler()
+    const first = { env: { OPENCODE_SESSION_ID: "session-first", ATOMIC_SESSION_ID: "stale-parent" } as Record<string, string> }
+    const second = { env: { OPENCODE_SESSION_ID: "session-second" } as Record<string, string> }
+    await Promise.all([
+      handler({ cwd: "/tmp" }, first),
+      handler({ cwd: "/tmp" }, second),
+    ])
+    expect(first.env.ATOMIC_SESSION_ID).toBe("session-first")
+    expect(second.env.ATOMIC_SESSION_ID).toBe("session-second")
+    expect(first.env.OPENCODE_SESSION_ID).toBe("session-first")
+  })
+
+  test("does not inherit another session when host context is absent or empty", async () => {
+    const handler = createShellHandler()
+    for (const env of [
+      { ATOMIC_SESSION_ID: "stale-parent" },
+      { ATOMIC_SESSION_ID: "stale-parent", OPENCODE_SESSION_ID: "" },
+    ]) {
+      const output = { env: env as Record<string, string> }
+      await handler({ cwd: "/tmp" }, output)
+      expect(output.env.ATOMIC_SESSION_ID).toBe("")
+    }
+  })
+
   test("injects ATOMIC_AGENT with default value", async () => {
     const handler = createShellHandler()
     const output = { env: {} as Record<string, string> }
