@@ -111,6 +111,15 @@ message ResolveRepositoryResponse {
   WorkspaceInfo workspace = 3;
 }
 
+// InitRepository: create an empty repository at `path` (parent directories
+// are created too). Fails when the path already holds a repository.
+message InitRepositoryRequest {
+  string path = 1;
+}
+message InitRepositoryResponse {
+  RepositoryRef repository = 1;      // resolved after initialization
+}
+
 // Returned only to local principals. CLI normalizes cwd-relative arguments to
 // root-relative paths before sending working-copy requests. Daemon cwd is never
 // consulted. workspace_id is bound to this repository/root and its current view.
