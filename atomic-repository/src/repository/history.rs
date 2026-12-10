@@ -104,6 +104,46 @@ impl Repository {
         Ok(entries)
     }
 
+    /// The hashes of every change in a view's validated effective closure:
+    /// its membership, its ancestors' and every transitive dependency of
+    /// those. This is the set that decides what the view shows, so it is the
+    /// one to compare when asking whether one view has what another has.
+    /// (`effective_history` is membership only and leaves out dependencies
+    /// that were not inserted as members.)
+    ///
+    /// Fails closed, like every reader of the closure, when the dependency
+    /// index is incomplete.
+    pub fn effective_closure_hashes(
+        &self,
+        view_name: Option<&str>,
+    ) -> Result<std::collections::BTreeSet<Hash>, RepositoryError> {
+        let txn = self
+            .pristine
+            .read_txn()
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        let view_name = view_name.unwrap_or(&self.current_view);
+        let view = txn
+            .get_view(view_name)
+            .map_err(|e| RepositoryError::Database(e.to_string()))?
+            .ok_or_else(|| RepositoryError::ViewNotFound {
+                name: view_name.to_string(),
+            })?;
+        let closure = effective_projection_closure(&txn, &view)?;
+        let mut hashes = std::collections::BTreeSet::new();
+        for id in closure.iter_dependency_first() {
+            let hash = txn
+                .get_external(*id)
+                .map_err(|e| RepositoryError::Database(e.to_string()))?
+                .ok_or_else(|| {
+                    RepositoryError::Database(format!(
+                        "change {id:?} of view {view_name} has no recorded hash"
+                    ))
+                })?;
+            hashes.insert(hash);
+        }
+        Ok(hashes)
+    }
+
     /// Get the ordered direct membership of a view and its full parent chain.
     ///
     /// Unlike [`log`](Self::log) — which for a draft view returns only that

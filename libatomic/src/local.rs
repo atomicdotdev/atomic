@@ -24,8 +24,8 @@ use crate::atomic::{
     StatusRequest, SwitchViewRequest, VerifyAttestationRequest,
 };
 use crate::atomic::{
-    insights_service_server::InsightsService, GetInsightsIntentRequest, GetInsightsOverviewRequest,
-    GetInsightsUsageRequest, ListInsightsIntentsRequest, ListInsightsOutcomesRequest,
+    insights_service_server::InsightsService, GetIntentInsightsRequest, GetOverviewInsightsRequest,
+    GetUsageInsightsRequest, ListIntentInsightsRequest, ListOutcomeInsightsRequest,
 };
 use crate::daemon::services_insights::InsightsImpl;
 use crate::daemon::{
@@ -413,52 +413,52 @@ impl LocalService {
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.InsightsService/GetInsightsUsage" => {
-                let request = decode::<GetInsightsUsageRequest>(request)?;
+            "/atomic.InsightsService/GetUsageInsights" => {
+                let request = decode::<GetUsageInsightsRequest>(request)?;
                 require_repository(&request.repository)?;
                 let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .get_insights_usage(Request::new(request))
+                .get_usage_insights(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.InsightsService/ListInsightsIntents" => {
-                let request = decode::<ListInsightsIntentsRequest>(request)?;
+            "/atomic.InsightsService/ListIntentInsights" => {
+                let request = decode::<ListIntentInsightsRequest>(request)?;
                 require_repository(&request.repository)?;
                 let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .list_insights_intents(Request::new(request))
+                .list_intent_insights(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.InsightsService/GetInsightsIntent" => {
-                let request = decode::<GetInsightsIntentRequest>(request)?;
+            "/atomic.InsightsService/GetIntentInsights" => {
+                let request = decode::<GetIntentInsightsRequest>(request)?;
                 require_repository(&request.repository)?;
                 let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .get_insights_intent(Request::new(request))
+                .get_intent_insights(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.InsightsService/ListInsightsOutcomes" => {
-                let request = decode::<ListInsightsOutcomesRequest>(request)?;
+            "/atomic.InsightsService/ListOutcomeInsights" => {
+                let request = decode::<ListOutcomeInsightsRequest>(request)?;
                 require_repository(&request.repository)?;
                 let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .list_insights_outcomes(Request::new(request))
+                .list_outcome_insights(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.InsightsService/GetInsightsOverview" => {
-                let request = decode::<GetInsightsOverviewRequest>(request)?;
+            "/atomic.InsightsService/GetOverviewInsights" => {
+                let request = decode::<GetOverviewInsightsRequest>(request)?;
                 let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .get_insights_overview(Request::new(request))
+                .get_overview_insights(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }

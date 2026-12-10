@@ -2,22 +2,22 @@
 
 use crate::outcomes::{Condition, Outcome};
 use crate::overview::tests::{day, outcome, project};
-use crate::overview::{overview, ProjectPart};
+use crate::overview::{overview, RepositoryPart};
 use crate::usage::Window;
 
-/// Two projects that both write the goal's file can describe it
+/// Two repositories that both write the goal's file can describe it
 /// differently. The one that says more is shown — more conditions, a budget,
 /// a due date — and the answer says whose words these are and which other
-/// projects say something else, instead of passing one off as the goal.
+/// repositories say something else, instead of passing one off as the goal.
 #[test]
-fn projects_that_describe_an_outcome_differently_are_told_apart() {
+fn repositories_that_describe_an_outcome_differently_are_told_apart() {
     let condition = |text: &str, met: bool| Condition {
         text: text.into(),
         met,
         met_at: None,
         met_by: None,
     };
-    // `invoices` is first by slug; `web` says more.
+    // `invoices` is first by key; `web` says more.
     let brief = Outcome {
         conditions: vec![condition("Invoices for new sign-ups", false)],
         ..outcome("signup", true, 30)
@@ -52,9 +52,9 @@ fn projects_that_describe_an_outcome_differently_are_told_apart() {
     assert_eq!(signup.usage.cost_usd_micros, 105);
 }
 
-/// Projects that say the same thing about a goal do not differ.
+/// Repositories that say the same thing about a goal do not differ.
 #[test]
-fn projects_that_describe_an_outcome_alike_are_not_reported_as_differing() {
+fn repositories_that_describe_an_outcome_alike_are_not_reported_as_differing() {
     let report = overview(
         Window::default(),
         vec![
@@ -68,11 +68,11 @@ fn projects_that_describe_an_outcome_alike_are_not_reported_as_differing() {
     assert!(report.outcomes[0].described_differently_in.is_empty());
 }
 
-/// Which projects differ does not depend on the order they are read in: two
+/// Which repositories differ does not depend on the order they are read in: two
 /// that agreed with each other both differ from the fuller one read last,
-/// and the list is by slug whatever order the fuller ones came in.
+/// and the list is by key whatever order the fuller ones came in.
 #[test]
-fn every_project_that_says_something_else_is_listed_by_slug() {
+fn every_repository_that_says_something_else_is_listed_by_slug() {
     let with = |count: usize, micros: u64| Outcome {
         conditions: (0..count)
             .map(|n| Condition {
@@ -84,8 +84,8 @@ fn every_project_that_says_something_else_is_listed_by_slug() {
             .collect(),
         ..outcome("adopt", true, micros)
     };
-    let differing = |projects: Vec<ProjectPart>| {
-        let report = overview(Window::default(), projects).unwrap();
+    let differing = |repositories: Vec<RepositoryPart>| {
+        let report = overview(Window::default(), repositories).unwrap();
         let adopt = &report.outcomes[0];
         (
             adopt.described_in.clone(),

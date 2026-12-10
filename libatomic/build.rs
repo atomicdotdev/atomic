@@ -37,6 +37,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // without carrying a second copy of the protobuf sources.
     let out = PathBuf::from(std::env::var("OUT_DIR")?);
     std::fs::write(out.join("atomic_descriptor.bin"), fds.encode_to_vec())?;
+    // The stock descriptor types drop extensions, and the contract's method
+    // declarations (scope, callers, capabilities, effects) are extensions.
+    // This second encoding keeps them, for `contract::declared_methods`.
+    let mut declarations = protox::Compiler::new([proto_root.clone()])?;
+    declarations.include_imports(true).open_files(&files)?;
+    std::fs::write(
+        out.join("atomic_declarations.bin"),
+        declarations.encode_file_descriptor_set(),
+    )?;
     println!("cargo:rerun-if-changed={}", proto_root.display());
 
     // InsightsService's report messages mirror, field for field, the reports
@@ -51,9 +60,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
         );
     }
+    // An instant is a Timestamp in the contract and an RFC 3339 string in
+    // the reports' serde form.
+    for field in INSIGHTS_INSTANTS {
+        config = config.field_attribute(
+            format!(".atomic.{field}"),
+            "#[serde(with = \"crate::insights_serde::instant\")]",
+        );
+    }
     config.compile_fds(fds)?;
     Ok(())
 }
+
+/// The instants of the report messages (`Message.field`).
+const INSIGHTS_INSTANTS: &[&str] = &[
+    "InsightsIntentReview.status_since",
+    "InsightsIntentSummary.first_recorded_at",
+    "InsightsIntentSummary.last_recorded_at",
+    "InsightsIntentSummary.status_since",
+    "InsightsIntentChange.recorded_at",
+    "InsightsStatusChange.at",
+    "InsightsIntentSession.first_turn_at",
+    "InsightsIntentSession.last_turn_at",
+    "InsightsCondition.met_at",
+    "InsightsOutcome.started_at",
+    "InsightsOverviewOutcome.started_at",
+];
 
 /// The messages of `insights_messages.proto` that carry a report.
 const INSIGHTS_REPORTS: &[&str] = &[
@@ -70,6 +102,8 @@ const INSIGHTS_REPORTS: &[&str] = &[
     "InsightsContributor",
     "InsightsIntentReview",
     "InsightsIntentSummary",
+    "InsightsViewState",
+    "InsightsUnreadableIntent",
     "InsightsCriterion",
     "InsightsTask",
     "InsightsIntentChange",
@@ -82,9 +116,9 @@ const INSIGHTS_REPORTS: &[&str] = &[
     "InsightsOutcomeReport",
     "InsightsDayCount",
     "InsightsDelivery",
-    "InsightsProjectOverview",
-    "InsightsOutcomeProject",
-    "InsightsWorkspaceOutcome",
+    "InsightsRepositoryOverview",
+    "InsightsOutcomeRepository",
+    "InsightsOverviewOutcome",
     "InsightsUnlinkedWork",
     "InsightsOverview",
 ];

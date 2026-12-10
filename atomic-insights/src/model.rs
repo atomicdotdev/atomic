@@ -17,6 +17,7 @@ use super::graph::{meta_str, Graph};
 use super::history::{since, StatusPoint};
 use super::intents::{
     IntentChange, IntentDetail, IntentSession, IntentSummary, Progress, StatusChange,
+    UnreadableIntent, ViewState,
 };
 use super::outcomes::GoalDoc;
 use super::usage::{
@@ -69,6 +70,34 @@ pub struct ModelInputs<'a> {
     /// intent's file was taken from when it is not `view`, by vault-relative
     /// path.
     pub state_views: &'a BTreeMap<String, String>,
+    /// What the vault's files show beside their content.
+    pub notes: &'a FileNotes,
+}
+
+/// What rendering a model's vault showed about its files, by vault-relative
+/// path.
+#[derive(Debug, Clone, Default)]
+pub struct FileNotes {
+    /// Every intent file the vault holds, readable as an intent or not.
+    pub intent_files: BTreeSet<String>,
+    /// The files the view's changes disagree about, unresolved.
+    pub conflicted: BTreeSet<String>,
+    /// What other views say an intent is, where they and the view whose
+    /// state is shown do not have each other's change.
+    pub concurrent: BTreeMap<String, Vec<ViewState>>,
+}
+
+static NO_NOTES: FileNotes = FileNotes {
+    intent_files: BTreeSet::new(),
+    conflicted: BTreeSet::new(),
+    concurrent: BTreeMap::new(),
+};
+
+impl FileNotes {
+    /// Nothing to note: for a model derived from a snapshot alone.
+    pub fn none() -> &'static FileNotes {
+        &NO_NOTES
+    }
 }
 
 /// A view's workflow, ready to answer the read API.
@@ -83,6 +112,8 @@ pub struct InsightsModel {
     intents: BTreeMap<String, IntentFacts>,
     /// The goals marked as business outcomes, by goal id.
     goals: BTreeMap<String, GoalDoc>,
+    /// Intent files that did not read as an intent, by path.
+    unreadable: Vec<UnreadableIntent>,
 }
 
 /// The snapshot does not have the shape this module reads.
@@ -105,7 +136,9 @@ impl InsightsModel {
 
         let mut intents = BTreeMap::new();
         let mut serves: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut read: BTreeSet<&str> = BTreeSet::new();
         for node in graph.nodes_of(Class::WorkIntent) {
+            read.extend(meta_str(node, "vault_path"));
             let facts = intent_facts(&graph, &files, node, inputs);
             for hash in facts.links.keys() {
                 serves
@@ -129,8 +162,27 @@ impl InsightsModel {
             );
         }
 
+        // An intent file that produced no intent is said, not dropped.
+        let unreadable = inputs
+            .notes
+            .intent_files
+            .iter()
+            .filter(|path| !read.contains(path.as_str()))
+            .map(|path| UnreadableIntent {
+                uid: uid_of(path).to_string(),
+                path: path.clone(),
+                reason: if inputs.notes.conflicted.contains(path) {
+                    UNREADABLE_CONFLICT
+                } else {
+                    UNREADABLE_OTHER
+                }
+                .to_string(),
+            })
+            .collect();
+
         Ok(Self {
             view: inputs.view.to_string(),
+            unreadable,
             changes,
             in_view: inputs.view_changes.iter().cloned().collect(),
             intents,
@@ -156,6 +208,13 @@ impl InsightsModel {
     /// The outcome `intent` counts under: the first one it names.
     fn outcome_of<'a>(&'a self, intent: &'a IntentFacts) -> Option<&'a str> {
         self.outcomes_named(intent).next()
+    }
+
+    /// The intent files of the view that did not read as an intent. They are
+    /// in no list and no count; a caller shows them so the work is not lost
+    /// from sight.
+    pub fn unreadable_intents(&self) -> &[UnreadableIntent] {
+        &self.unreadable
     }
 
     pub fn view(&self) -> &str {
@@ -384,6 +443,8 @@ impl InsightsModel {
             outcome: self.outcome_of(intent).map(str::to_string),
             signed_by: intent.signed_by.clone(),
             state_from_view: intent.state_view.clone(),
+            concurrent_states: intent.concurrent.clone(),
+            conflicted: intent.conflicted,
             review: review_state(&reviews).to_string(),
             reviews,
             view: intent.view.clone(),
@@ -407,6 +468,16 @@ impl InsightsModel {
             usage_in_period: self.spend_of_intents(&[intent], period)?,
         })
     }
+}
+
+const UNREADABLE_CONFLICT: &str = "conflict";
+const UNREADABLE_OTHER: &str = "unreadable";
+
+/// The uid an intent file's path names (`intents/<uid>/intent.md`).
+fn uid_of(path: &str) -> &str {
+    path.strip_prefix("intents/")
+        .and_then(|rest| rest.strip_suffix("/intent.md"))
+        .unwrap_or(path)
 }
 
 /// A person's name without the address that may follow it (`Dana <d@x>`).

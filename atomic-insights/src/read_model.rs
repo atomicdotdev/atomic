@@ -18,7 +18,7 @@
 //! ([`reviews`](super::reviews)), and the status each intent's file held
 //! after the changes that wrote it ([`history`](super::history)).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 
@@ -30,8 +30,9 @@ use atomic_repository::{vault_entry_for_file, Repository, ViewEntryKind, Workflo
 
 use super::graph::{is_a, meta_str, Graph};
 use super::history::StatusPoint;
+use super::intents::ViewState;
 use super::latest::{latest_vault_files, Latest};
-use super::model::{InsightsModel, ModelError, ModelInputs, VaultDoc};
+use super::model::{FileNotes, InsightsModel, ModelError, ModelInputs, VaultDoc};
 use super::outcomes::{conditions_of, ticked_since, ChecklistPoint, GoalDoc};
 use super::reviews::split_reviews;
 use super::vault_file::{scalar, split_front_matter};
@@ -56,12 +57,29 @@ pub type VaultFiles = BTreeMap<String, String>;
 /// The markdown files under `.vault/` as a checkout of `view` would write
 /// them. Rendered from the graph; no working copy is touched.
 pub fn view_vault_files(repo: &Repository, view: &str) -> Result<VaultFiles, String> {
-    let mut files = VaultFiles::new();
+    Ok(view_vault(repo, view)?.files)
+}
+
+/// A view's vault as a checkout of the view renders it.
+#[derive(Debug, Clone, Default)]
+pub struct RenderedVault {
+    pub files: VaultFiles,
+    /// The files the renderer reports as conflicted: changes in the view
+    /// disagree about them and nobody has resolved it.
+    pub conflicted: BTreeSet<String>,
+}
+
+/// The vault of `view` with what the renderer says about each file.
+pub fn view_vault(repo: &Repository, view: &str) -> Result<RenderedVault, String> {
+    let mut vault = RenderedVault::default();
     repo.materialize_view_entries::<()>(view, |entry| {
         if entry.kind == ViewEntryKind::File {
             if let Some(rel) = entry.path.strip_prefix(VAULT_PREFIX) {
                 if rel.ends_with(".md") {
-                    files.insert(
+                    if entry.conflict_marker_line.is_some() {
+                        vault.conflicted.insert(rel.to_string());
+                    }
+                    vault.files.insert(
                         rel.to_string(),
                         String::from_utf8_lossy(&entry.content).into_owned(),
                     );
@@ -72,7 +90,52 @@ pub fn view_vault_files(repo: &Repository, view: &str) -> Result<VaultFiles, Str
     })
     .map_err(|e| format!("render view {view}: {e}"))?
     .map_err(|()| format!("render view {view}: interrupted"))?;
-    Ok(files)
+    Ok(vault)
+}
+
+/// Where intent files live inside a vault, and the file each intent has.
+const INTENTS_PREFIX: &str = "intents/";
+const INTENT_FILE: &str = "/intent.md";
+
+/// Whether `path` (vault-relative) is an intent's own file.
+fn is_intent_file(path: &str) -> bool {
+    path.strip_prefix(INTENTS_PREFIX)
+        .and_then(|rest| rest.strip_suffix(INTENT_FILE))
+        .is_some_and(|uid| !uid.is_empty() && !uid.contains('/'))
+}
+
+/// The status a vault file's front matter states, if any.
+fn stated_status(content: &str) -> Option<String> {
+    let (front_matter, _) = split_front_matter(content);
+    scalar(front_matter, STATUS_KEY).map(str::to_string)
+}
+
+/// What the files of a model's vault show beside their content.
+fn file_notes(latest: &Latest) -> FileNotes {
+    FileNotes {
+        intent_files: latest
+            .files
+            .keys()
+            .filter(|path| is_intent_file(path))
+            .cloned()
+            .collect(),
+        conflicted: latest.conflicted.clone(),
+        concurrent: latest
+            .concurrent
+            .iter()
+            .map(|(path, views)| {
+                let states = views
+                    .iter()
+                    .map(|beside| ViewState {
+                        view: beside.view.clone(),
+                        status: beside.content.as_deref().and_then(stated_status),
+                        ahead: beside.ahead,
+                    })
+                    .collect();
+                (path.clone(), states)
+            })
+            .collect(),
+    }
 }
 
 /// One view's vault as the library reads it: each file's entry, by
@@ -408,8 +471,7 @@ pub fn stamp(repo: &Repository, provenance_keys: &[String]) -> Result<String, Bu
 
 /// Build the workflow of `view` from a materialized repository.
 ///
-/// Rewrites the redb graph tables, so callers serialize this per
-/// project (the read API holds the project's materialize lock).
+/// Reads only: the view's graph is derived in memory and nothing is written.
 /// `include_inherited` widens a draft view's change list to the changes it
 /// inherits from its parents.
 pub fn build_model(
@@ -443,8 +505,8 @@ fn build(
     }
 
     let started = std::time::Instant::now();
-    let (files, reviews) =
-        split_reviews(view_vault_files(repo, view).map_err(BuildError::Repository)?);
+    let base = view_vault(repo, view).map_err(BuildError::Repository)?;
+    let (files, reviews) = split_reviews(base.files.clone());
     let rendered = started.elapsed();
     for (path, reason) in &reviews.unreadable {
         tracing::warn!(
@@ -459,17 +521,18 @@ fn build(
     let snapshot = rebuild_snapshot(repo, &vault).map_err(BuildError::Repository)?;
 
     // The first graph says which change wrote which file; with that, take
-    // the files other views wrote more recently and derive the graph again.
-    let base_files = view_vault_files(repo, view).map_err(BuildError::Repository)?;
+    // the files other views hold a newer version of and derive the graph
+    // again.
     let latest = if all_views {
-        latest_vault_files(repo, view, &base_files, &snapshot).map_err(BuildError::Repository)?
+        latest_vault_files(repo, view, &base, &snapshot).map_err(BuildError::Repository)?
     } else {
-        Latest::default()
+        Latest::of_view(base)
     };
+    let notes = file_notes(&latest);
     let (snapshot, reviews, vault) = if latest.sources.is_empty() {
         (snapshot, reviews, vault)
     } else {
-        let (files, reviews) = split_reviews(latest.files);
+        let (files, reviews) = split_reviews(latest.files.clone());
         let vault = vault_of(&files);
         (
             rebuild_snapshot(repo, &vault).map_err(BuildError::Repository)?,
@@ -537,5 +600,6 @@ fn build(
         goals: &goals,
         signers: &signers,
         state_views: &latest.sources,
+        notes: &notes,
     })?)
 }

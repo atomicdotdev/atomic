@@ -11,7 +11,7 @@ use atomic_core::KgNode;
 
 use super::graph::{is_a, meta_str, Graph};
 use super::history::{transitions, StatusPoint};
-use super::intents::{Criterion, Task};
+use super::intents::{Criterion, Task, ViewState};
 use super::model::{ModelError, ModelInputs};
 use super::usage::{ChangeUsage, UsageRecord, UsageState};
 
@@ -84,6 +84,10 @@ pub(super) struct IntentFacts {
     /// The view the intent's shown state was read from, when it is not the
     /// requested one.
     pub(super) state_view: Option<String>,
+    /// What other views say the intent is; see `FileNotes::concurrent`.
+    pub(super) concurrent: Vec<ViewState>,
+    /// Whether the view's changes disagree about the intent's file.
+    pub(super) conflicted: bool,
 }
 
 pub(super) fn change_facts(
@@ -308,6 +312,13 @@ pub(super) fn intent_facts<'a>(
         sessions: sessions.into_values().collect(),
         signed_by,
         state_view: inputs.state_views.get(vault_path).cloned(),
+        concurrent: inputs
+            .notes
+            .concurrent
+            .get(vault_path)
+            .cloned()
+            .unwrap_or_default(),
+        conflicted: inputs.notes.conflicted.contains(vault_path),
         reviewed_by: graph
             .sources(id, Predicate::Reviews)
             .iter()

@@ -1,4 +1,4 @@
-//! One business outcome across a workspace: the projects' shares of it
+//! One business outcome across the repositories: the repositories' shares of it
 //! folded into one, and whose description of it is shown.
 
 use std::collections::BTreeMap;
@@ -10,11 +10,11 @@ use super::outcomes::{Condition, Outcome};
 use super::overview::{add_counts, add_days, add_models};
 use super::usage::{DaySpend, ModelUsage, Spend, UsageError};
 
-/// One project's share of an outcome.
+/// One repository's share of an outcome.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct OutcomeProject {
-    pub slug: String,
+pub struct OutcomeRepository {
+    pub key: String,
     pub intents_by_status: BTreeMap<String, u64>,
     pub unreviewed_intents: u64,
     /// Inside the requested days.
@@ -22,15 +22,15 @@ pub struct OutcomeProject {
     pub usage_all_time: Spend,
 }
 
-/// A business outcome across the workspace. Goals marked as outcomes with
-/// the same id in different projects are one outcome. Its title, owner,
-/// description, conditions, budget and due date come from the project that
-/// describes it most fully (the first by slug when two do equally), named
-/// in `described_in`; projects that describe it otherwise are listed in
+/// A business outcome across the repositories. Goals marked as outcomes with
+/// the same id in different repositories are one outcome. Its title, owner,
+/// description, conditions, budget and due date come from the repository that
+/// describes it most fully (the first by key when two do equally), named
+/// in `described_in`; repositories that describe it otherwise are listed in
 /// `described_differently_in`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct WorkspaceOutcome {
+pub struct OverviewOutcome {
     pub id: String,
     pub title: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -44,20 +44,20 @@ pub struct WorkspaceOutcome {
     pub conditions: Vec<Condition>,
     pub accepted: bool,
     /// Where the work is, largest spend first.
-    pub projects: Vec<OutcomeProject>,
+    pub repositories: Vec<OutcomeRepository>,
     pub intents_by_status: BTreeMap<String, u64>,
     pub unreviewed_intents: u64,
     /// Inside the requested days.
     pub usage: Spend,
     pub usage_all_time: Spend,
-    /// `usage` by the UTC day its changes were recorded, across projects, in
+    /// `usage` by the UTC day its changes were recorded, across repositories, in
     /// date order; days with none are left out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_day: Vec<DaySpend>,
-    /// `usage` by the model that did the work, across projects, highest cost first.
+    /// `usage` by the model that did the work, across repositories, highest cost first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_model: Vec<ModelUsage>,
-    /// `usage_all_time` by day, across projects, in date order.
+    /// `usage_all_time` by day, across repositories, in date order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_day_all_time: Vec<DaySpend>,
     /// What the goal's file says may be spent on it, in millionths of a dollar.
@@ -67,17 +67,17 @@ pub struct WorkspaceOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = Date))]
     pub due: Option<NaiveDate>,
-    /// The project whose goal file the title, owner, status, description,
+    /// The repository whose goal file the title, owner, status, description,
     /// conditions, budget and due date above were read from.
     pub described_in: String,
-    /// The other projects whose goal file says something else, by slug.
-    /// Their words are not shown here; each project's own `outcomes` has
+    /// The other repositories whose goal file says something else, by key.
+    /// Their words are not shown here; each repository's own `outcomes` has
     /// them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub described_differently_in: Vec<String>,
 }
 
-/// How fully a project describes an outcome. Compared field by field, in
+/// How fully a repository describes an outcome. Compared field by field, in
 /// this order: more conditions first, then a title of its own, a
 /// description, a budget, a due date, a status.
 #[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
@@ -90,7 +90,7 @@ struct Detail {
     status: bool,
 }
 
-/// What a project's file says an outcome is, as far as two can differ.
+/// What a repository's file says an outcome is, as far as two can differ.
 #[derive(Debug, Clone, PartialEq)]
 struct Words {
     title: String,
@@ -131,7 +131,7 @@ impl Words {
     }
 
     /// Whether two files say the same thing. When a condition was ticked,
-    /// and by whom, is each project's own history and is not compared.
+    /// and by whom, is each repository's own history and is not compared.
     fn says_the_same_as(&self, other: &Words) -> bool {
         let stated = |words: &Words| -> Vec<(String, bool)> {
             words
@@ -158,14 +158,14 @@ impl Words {
     }
 }
 
-/// One outcome while the projects' shares of it are being added up.
+/// One outcome while the repositories' shares of it are being added up.
 #[derive(Debug)]
 pub(super) struct Folding {
     id: String,
-    /// What each project's file says, in the order the projects were read
-    /// (by slug).
+    /// What each repository's file says, in the order the repositories were read
+    /// (by key).
     described: Vec<(String, Words)>,
-    projects: Vec<OutcomeProject>,
+    repositories: Vec<OutcomeRepository>,
     intents_by_status: BTreeMap<String, u64>,
     unreviewed_intents: u64,
     usage: Spend,
@@ -175,16 +175,16 @@ pub(super) struct Folding {
     by_day_all_time: Vec<DaySpend>,
 }
 
-/// Fold one project's share of an outcome into the workspace's outcome.
+/// Fold one repository's share of an outcome into the overview's outcome.
 pub(super) fn fold_outcome(
     known: Option<Folding>,
-    slug: &str,
+    key: &str,
     outcome: Outcome,
 ) -> Result<Folding, UsageError> {
     let mut folding = known.unwrap_or_else(|| Folding {
         id: outcome.id.clone(),
         described: Vec::new(),
-        projects: Vec::new(),
+        repositories: Vec::new(),
         intents_by_status: BTreeMap::new(),
         unreviewed_intents: 0,
         usage: Spend::default(),
@@ -195,7 +195,7 @@ pub(super) fn fold_outcome(
     });
     folding
         .described
-        .push((slug.to_string(), Words::of(&outcome)));
+        .push((key.to_string(), Words::of(&outcome)));
     add_counts(&mut folding.intents_by_status, &outcome.intents_by_status);
     folding.unreviewed_intents += outcome.unreviewed_intents;
     folding.usage = folding.usage.plus(outcome.usage)?;
@@ -203,8 +203,8 @@ pub(super) fn fold_outcome(
     folding.by_day = add_days(folding.by_day, &outcome.by_day)?;
     folding.by_day_all_time = add_days(folding.by_day_all_time, &outcome.by_day_all_time)?;
     folding.by_model = add_models(folding.by_model, &outcome.by_model)?;
-    folding.projects.push(OutcomeProject {
-        slug: slug.to_string(),
+    folding.repositories.push(OutcomeRepository {
+        key: key.to_string(),
         intents_by_status: outcome.intents_by_status,
         unreviewed_intents: outcome.unreviewed_intents,
         usage: outcome.usage,
@@ -214,10 +214,10 @@ pub(super) fn fold_outcome(
 }
 
 impl Folding {
-    /// The outcome once every project has been read: the fullest
+    /// The outcome once every repository has been read: the fullest
     /// description (the first read, where two are equally full), whose it
-    /// is, and which other projects say something else.
-    pub(super) fn finish(self) -> WorkspaceOutcome {
+    /// is, and which other repositories say something else.
+    pub(super) fn finish(self) -> OverviewOutcome {
         let Folding { id, described, .. } = self;
         let mut fullest = 0;
         for (index, (_, words)) in described.iter().enumerate() {
@@ -229,18 +229,18 @@ impl Folding {
         let mut described_differently_in: Vec<String> = described
             .iter()
             .filter(|(_, words)| !words.says_the_same_as(&shown))
-            .map(|(slug, _)| slug.clone())
+            .map(|(key, _)| key.clone())
             .collect();
         described_differently_in.sort();
 
-        let mut projects = self.projects;
-        projects.sort_by(|a, b| {
+        let mut repositories = self.repositories;
+        repositories.sort_by(|a, b| {
             b.usage
                 .cost_usd_micros
                 .cmp(&a.usage.cost_usd_micros)
-                .then_with(|| a.slug.cmp(&b.slug))
+                .then_with(|| a.key.cmp(&b.key))
         });
-        WorkspaceOutcome {
+        OverviewOutcome {
             id,
             title: shown.title,
             description: shown.description,
@@ -249,7 +249,7 @@ impl Folding {
             started_at: shown.started_at,
             accepted: shown.accepted,
             conditions: shown.conditions,
-            projects,
+            repositories,
             intents_by_status: self.intents_by_status,
             unreviewed_intents: self.unreviewed_intents,
             usage: self.usage,

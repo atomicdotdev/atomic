@@ -22,6 +22,7 @@ fn derive(
         goals: &BTreeMap::new(),
         signers: &BTreeMap::new(),
         state_views: &BTreeMap::new(),
+        notes: super::FileNotes::none(),
     })
 }
 

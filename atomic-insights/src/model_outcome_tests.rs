@@ -197,6 +197,7 @@ pub(super) fn model_with(
         goals: &goals,
         signers: &signers,
         state_views: &BTreeMap::new(),
+        notes: super::FileNotes::none(),
     })
     .unwrap()
 }

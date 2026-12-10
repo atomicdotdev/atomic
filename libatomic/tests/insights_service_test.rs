@@ -124,10 +124,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
 
-    let usage: proto::GetInsightsUsageResponse = call(
+    let usage: proto::GetUsageInsightsResponse = call(
         &service,
-        "/atomic.InsightsService/GetInsightsUsage",
-        &proto::GetInsightsUsageRequest {
+        "/atomic.InsightsService/GetUsageInsights",
+        &proto::GetUsageInsightsRequest {
             repository: repository.clone(),
             ..Default::default()
         },
@@ -141,10 +141,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(total.tokens.unwrap().input, 1000);
 
     // The window is honoured: nothing was spent the day before.
-    let before: proto::GetInsightsUsageResponse = call(
+    let before: proto::GetUsageInsightsResponse = call(
         &service,
-        "/atomic.InsightsService/GetInsightsUsage",
-        &proto::GetInsightsUsageRequest {
+        "/atomic.InsightsService/GetUsageInsights",
+        &proto::GetUsageInsightsRequest {
             repository: repository.clone(),
             window: november(9),
             ..Default::default()
@@ -156,10 +156,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(report.total.unwrap().cost_usd_micros, 0);
     assert_eq!(report.from.as_deref(), Some("2026-11-09"));
 
-    let intents: proto::ListInsightsIntentsResponse = call(
+    let intents: proto::ListIntentInsightsResponse = call(
         &service,
-        "/atomic.InsightsService/ListInsightsIntents",
-        &proto::ListInsightsIntentsRequest {
+        "/atomic.InsightsService/ListIntentInsights",
+        &proto::ListIntentInsightsRequest {
             repository: repository.clone(),
             ..Default::default()
         },
@@ -175,10 +175,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(intent.outcome, None);
     assert_eq!(intent.usage.as_ref().unwrap().cost_usd_micros, 1_250_000);
 
-    let one: proto::GetInsightsIntentResponse = call(
+    let one: proto::GetIntentInsightsResponse = call(
         &service,
-        "/atomic.InsightsService/GetInsightsIntent",
-        &proto::GetInsightsIntentRequest {
+        "/atomic.InsightsService/GetIntentInsights",
+        &proto::GetIntentInsightsRequest {
             repository: repository.clone(),
             intent: key.clone(),
             ..Default::default()
@@ -189,12 +189,21 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     let detail = one.intent.unwrap();
     assert_eq!(detail.intent.as_ref().unwrap().title, "Ship billing export");
     assert_eq!(detail.changes.len(), 1, "the change that recorded it");
+    // An instant is a Timestamp, as everywhere in the contract.
+    let recorded = Utc.with_ymd_and_hms(2026, 11, 10, 9, 0, 0).unwrap();
+    assert_eq!(
+        detail.changes[0].recorded_at,
+        Some(prost_types::Timestamp {
+            seconds: recorded.timestamp(),
+            nanos: 0
+        })
+    );
     assert!(detail.changes[0].usage.is_some());
 
-    let outcomes: proto::ListInsightsOutcomesResponse = call(
+    let outcomes: proto::ListOutcomeInsightsResponse = call(
         &service,
-        "/atomic.InsightsService/ListInsightsOutcomes",
-        &proto::ListInsightsOutcomesRequest {
+        "/atomic.InsightsService/ListOutcomeInsights",
+        &proto::ListOutcomeInsightsRequest {
             repository,
             ..Default::default()
         },
@@ -221,10 +230,10 @@ async fn a_view_is_named_by_name_or_id_and_never_guessed() {
         let service = &service;
         let repository = repository.clone();
         async move {
-            call::<_, proto::GetInsightsUsageResponse>(
+            call::<_, proto::GetUsageInsightsResponse>(
                 service,
-                "/atomic.InsightsService/GetInsightsUsage",
-                &proto::GetInsightsUsageRequest {
+                "/atomic.InsightsService/GetUsageInsights",
+                &proto::GetUsageInsightsRequest {
                     repository,
                     view,
                     ..Default::default()
@@ -293,10 +302,10 @@ async fn what_cannot_be_answered_says_why() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
 
-    let bad_day = call::<_, proto::GetInsightsUsageResponse>(
+    let bad_day = call::<_, proto::GetUsageInsightsResponse>(
         &service,
-        "/atomic.InsightsService/GetInsightsUsage",
-        &proto::GetInsightsUsageRequest {
+        "/atomic.InsightsService/GetUsageInsights",
+        &proto::GetUsageInsightsRequest {
             repository: repository.clone(),
             window: Some(proto::InsightsWindow {
                 from: Some("yesterday".into()),
@@ -309,10 +318,10 @@ async fn what_cannot_be_answered_says_why() {
     .unwrap_err();
     assert_eq!(bad_day.code(), tonic::Code::InvalidArgument);
 
-    let unknown_intent = call::<_, proto::GetInsightsIntentResponse>(
+    let unknown_intent = call::<_, proto::GetIntentInsightsResponse>(
         &service,
-        "/atomic.InsightsService/GetInsightsIntent",
-        &proto::GetInsightsIntentRequest {
+        "/atomic.InsightsService/GetIntentInsights",
+        &proto::GetIntentInsightsRequest {
             repository,
             intent: "NOPE-1".into(),
             ..Default::default()
@@ -346,10 +355,10 @@ async fn an_overview_puts_repositories_side_by_side() {
         workspace_id: None,
     };
 
-    let response: proto::GetInsightsOverviewResponse = call(
+    let response: proto::GetOverviewInsightsResponse = call(
         &service,
-        "/atomic.InsightsService/GetInsightsOverview",
-        &proto::GetInsightsOverviewRequest {
+        "/atomic.InsightsService/GetOverviewInsights",
+        &proto::GetOverviewInsightsRequest {
             repositories: vec![
                 source(one.clone(), "web"),
                 source(two, "api"),
@@ -364,18 +373,18 @@ async fn an_overview_puts_repositories_side_by_side() {
 
     assert_eq!(overview.total.unwrap().cost_usd_micros, 2_500_000);
     let listed: Vec<(&str, bool)> = overview
-        .projects
+        .repositories
         .iter()
-        .map(|project| (project.slug.as_str(), project.available))
+        .map(|repository| (repository.key.as_str(), repository.available))
         .collect();
     assert!(listed.contains(&("web", true)) && listed.contains(&("api", true)));
     assert!(listed.contains(&("gone", false)));
-    assert_eq!(overview.unavailable_projects, 1);
+    assert_eq!(overview.unavailable_repositories, 1);
 
-    let twice = call::<_, proto::GetInsightsOverviewResponse>(
+    let twice = call::<_, proto::GetOverviewInsightsResponse>(
         &service,
-        "/atomic.InsightsService/GetInsightsOverview",
-        &proto::GetInsightsOverviewRequest {
+        "/atomic.InsightsService/GetOverviewInsights",
+        &proto::GetOverviewInsightsRequest {
             repositories: vec![source(one.clone(), "web"), source(one, "web")],
             window: None,
         },
@@ -406,10 +415,10 @@ async fn reading_a_view_s_workflow_leaves_the_repository_as_it_was() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
     for all_views in [false, true] {
-        call::<_, proto::ListInsightsIntentsResponse>(
+        call::<_, proto::ListIntentInsightsResponse>(
             &service,
-            "/atomic.InsightsService/ListInsightsIntents",
-            &proto::ListInsightsIntentsRequest {
+            "/atomic.InsightsService/ListIntentInsights",
+            &proto::ListIntentInsightsRequest {
                 repository: repository.clone(),
                 all_views,
                 ..Default::default()
@@ -420,6 +429,152 @@ async fn reading_a_view_s_workflow_leaves_the_repository_as_it_was() {
     }
 
     assert_eq!(stored(dir.path()), before);
+}
+
+/// A long list comes a page at a time: as many as the caller's budget
+/// allows, with a cursor to continue from, and nothing skipped or repeated.
+#[tokio::test]
+async fn the_intent_list_is_paged() {
+    let dir = tempfile::tempdir().unwrap();
+    seeded(dir.path());
+    {
+        let repo = Repository::open(dir.path()).unwrap();
+        for title in ["Second", "Third"] {
+            repo.vault_intent_create(IntentCreateOptions {
+                title: title.into(),
+                priority: None,
+                assignee: None,
+                labels: Vec::new(),
+                session_id: None,
+                turn_id: None,
+                kind: None,
+            })
+            .unwrap();
+        }
+        record(&repo, "Two more intents", 11, None);
+    }
+    let service = LocalService::new();
+    let repository = Some(resolve(&service, dir.path()).await);
+    let ask_with = |cursor: Option<proto::PageCursor>, budget: Option<proto::PageBudget>| {
+        let service = &service;
+        let repository = repository.clone();
+        async move {
+            call::<_, proto::ListIntentInsightsResponse>(
+                service,
+                "/atomic.InsightsService/ListIntentInsights",
+                &proto::ListIntentInsightsRequest {
+                    repository,
+                    cursor,
+                    budget,
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+    let ask = |cursor: Option<proto::PageCursor>, max_items: Option<u32>| {
+        let service = &service;
+        let repository = repository.clone();
+        async move {
+            call::<_, proto::ListIntentInsightsResponse>(
+                service,
+                "/atomic.InsightsService/ListIntentInsights",
+                &proto::ListIntentInsightsRequest {
+                    repository,
+                    cursor,
+                    budget: max_items.map(|max_items| proto::PageBudget {
+                        max_items: Some(max_items),
+                        max_bytes: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    };
+
+    let whole = ask(None, None).await.unwrap();
+    assert_eq!(whole.intents.len(), 3);
+    assert_eq!(whole.next_cursor, None);
+
+    let first = ask(None, Some(2)).await.unwrap();
+    assert_eq!(first.intents.len(), 2);
+    let next = first.next_cursor.expect("more follow");
+    // `seq` is the position of the next intent; these never span pages.
+    assert_eq!((next.seq, next.offset), (2, 0));
+    let second = ask(Some(next), Some(2)).await.unwrap();
+    assert_eq!(second.intents.len(), 1);
+    assert_eq!(second.next_cursor, None);
+
+    let paged: Vec<&str> = first
+        .intents
+        .iter()
+        .chain(&second.intents)
+        .map(|intent| intent.key.as_str())
+        .collect();
+    let all: Vec<&str> = whole
+        .intents
+        .iter()
+        .map(|intent| intent.key.as_str())
+        .collect();
+    assert_eq!(paged, all);
+    // Every page says which list it was cut from; an unchanged view gives
+    // one list.
+    assert_eq!(first.list_id.len(), 32);
+    assert_eq!(first.list_id, second.list_id);
+    assert_eq!(first.list_id, whole.list_id);
+
+    // A budget in bytes too small for two intents still returns one.
+    let tiny = ask_with(
+        None,
+        Some(proto::PageBudget {
+            max_items: None,
+            max_bytes: Some(1),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tiny.intents.len(), 1);
+    assert_eq!(tiny.next_cursor.map(|cursor| cursor.seq), Some(1));
+
+    let past = ask(Some(proto::PageCursor { seq: 0, offset: 99 }), None)
+        .await
+        .unwrap_err();
+    assert_eq!(past.code(), tonic::Code::InvalidArgument);
+}
+
+/// The reports write an instant as RFC 3339; the messages carry a Timestamp.
+/// Nothing is lost between the two, fractions of a second included.
+#[test]
+fn an_instant_survives_the_way_into_its_message_and_back() {
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Holder {
+        #[serde(with = "libatomic::insights_serde::instant")]
+        at: Option<prost_types::Timestamp>,
+    }
+    for text in [
+        "2026-11-10T09:00:00Z",
+        "2026-11-10T09:00:00.250Z",
+        "2026-11-10T09:00:00.000001Z",
+        "2026-11-10T09:00:00.123456789Z",
+    ] {
+        let holder: Holder = serde_json::from_value(serde_json::json!({ "at": text })).unwrap();
+        assert!(holder.at.is_some());
+        assert_eq!(
+            serde_json::to_value(&holder).unwrap(),
+            serde_json::json!({ "at": text })
+        );
+    }
+    // Another zone names the same instant.
+    let shifted: Holder =
+        serde_json::from_value(serde_json::json!({ "at": "2026-11-10T10:00:00+01:00" })).unwrap();
+    assert_eq!(
+        serde_json::to_value(&shifted).unwrap(),
+        serde_json::json!({ "at": "2026-11-10T09:00:00Z" })
+    );
+    let absent: Holder = serde_json::from_value(serde_json::json!({ "at": null })).unwrap();
+    assert_eq!(absent.at, None);
+    assert!(serde_json::from_value::<Holder>(serde_json::json!({ "at": "yesterday" })).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +636,8 @@ fn every_report_field_has_its_message_field() {
         (intents, "Progress", "InsightsProgress"),
         (intents, "Contributor", "InsightsContributor"),
         (intents, "IntentReview", "InsightsIntentReview"),
+        (intents, "ViewState", "InsightsViewState"),
+        (intents, "UnreadableIntent", "InsightsUnreadableIntent"),
         (intents, "IntentSummary", "InsightsIntentSummary"),
         (intents, "Criterion", "InsightsCriterion"),
         (intents, "Task", "InsightsTask"),
@@ -494,15 +651,19 @@ fn every_report_field_has_its_message_field() {
         (outcomes, "OutcomeReport", "InsightsOutcomeReport"),
         (delivery, "DayCount", "InsightsDayCount"),
         (delivery, "Delivery", "InsightsDelivery"),
-        (overview, "ProjectOverview", "InsightsProjectOverview"),
-        (overview_outcome, "OutcomeProject", "InsightsOutcomeProject"),
+        (overview, "RepositoryOverview", "InsightsRepositoryOverview"),
         (
             overview_outcome,
-            "WorkspaceOutcome",
-            "InsightsWorkspaceOutcome",
+            "OutcomeRepository",
+            "InsightsOutcomeRepository",
+        ),
+        (
+            overview_outcome,
+            "OverviewOutcome",
+            "InsightsOverviewOutcome",
         ),
         (overview, "UnlinkedWork", "InsightsUnlinkedWork"),
-        (overview, "WorkspaceOverview", "InsightsOverview"),
+        (overview, "Overview", "InsightsOverview"),
     ];
     for (source, report, message) in pairs {
         let mut of_report = struct_fields(source, report);

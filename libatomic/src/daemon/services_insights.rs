@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use atomic_insights::model::InsightsModel;
-use atomic_insights::overview::{overview, ProjectNumbers, ProjectPart};
+use atomic_insights::overview::{overview, RepositoryNumbers, RepositoryPart};
 use atomic_insights::read_model::{build_model, build_model_all_views, BuildError};
 use atomic_insights::usage::Window;
 use chrono::NaiveDate;
@@ -25,7 +25,7 @@ use tonic::{Request, Response, Status};
 use crate::atomic::*;
 
 use super::sandbox_grants::view_ref_id;
-use super::state::{repository_error, DaemonState};
+use super::state::{domain_status, repository_error, DaemonState};
 
 /// The date format a window's ends are written in.
 const DAY_FORMAT: &str = "%Y-%m-%d";
@@ -34,20 +34,21 @@ pub const MAX_OVERVIEW_REPOSITORIES: usize = 200;
 
 /// The methods of this service, as an endpoint advertises them.
 pub const METHODS: &[&str] = &[
-    "GetInsightsUsage",
-    "ListInsightsIntents",
-    "GetInsightsIntent",
-    "ListInsightsOutcomes",
-    "GetInsightsOverview",
+    "GetUsageInsights",
+    "ListIntentInsights",
+    "GetIntentInsights",
+    "ListOutcomeInsights",
+    "GetOverviewInsights",
 ];
 
 fn day(name: &str, value: Option<&str>) -> Result<Option<NaiveDate>, Status> {
     value
         .map(|raw| {
             NaiveDate::parse_from_str(raw, DAY_FORMAT).map_err(|_| {
-                Status::invalid_argument(format!(
-                    "invalid `{name}`: expected YYYY-MM-DD, got '{raw}'"
-                ))
+                domain_status(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid `{name}`: expected YYYY-MM-DD, got '{raw}'"),
+                )
             })
         })
         .transpose()
@@ -60,9 +61,10 @@ pub fn window_of(window: Option<&InsightsWindow>) -> Result<Window, Status> {
         to: day("to", window.and_then(|w| w.to.as_deref()))?,
     };
     match (parsed.from, parsed.to) {
-        (Some(from), Some(to)) if from > to => Err(Status::invalid_argument(format!(
-            "invalid range: `from` ({from}) is after `to` ({to})"
-        ))),
+        (Some(from), Some(to)) if from > to => Err(domain_status(
+            ErrorCode::InvalidArgument,
+            format!("invalid range: `from` ({from}) is after `to` ({to})"),
+        )),
         _ => Ok(parsed),
     }
 }
@@ -84,15 +86,19 @@ pub fn requested_view(
         None if !requested.view_id.is_empty() => views()?
             .into_iter()
             .find(|name| view_ref_id(name) == requested.view_id)
-            .ok_or_else(|| Status::not_found("unknown view id"))?,
+            .ok_or_else(|| domain_status(ErrorCode::NotFound, "unknown view id"))?,
         None => {
-            return Err(Status::invalid_argument(
+            return Err(domain_status(
+                ErrorCode::InvalidArgument,
                 "a view must be named or given by id",
             ))
         }
     };
     if !requested.view_id.is_empty() && requested.view_id != view_ref_id(&name) {
-        return Err(Status::invalid_argument("view name and id disagree"));
+        return Err(domain_status(
+            ErrorCode::InvalidArgument,
+            "view name and id disagree",
+        ));
     }
     Ok(Some(name))
 }
@@ -102,28 +108,111 @@ pub fn requested_view(
 fn typed<T: serde::Serialize, M: serde::de::DeserializeOwned>(report: &T) -> Result<M, Status> {
     serde_json::to_value(report)
         .and_then(serde_json::from_value)
-        .map_err(|error| Status::internal(format!("report does not fit its message: {error}")))
+        .map_err(|error| {
+            domain_status(
+                ErrorCode::Internal,
+                format!("report does not fit its message: {error}"),
+            )
+        })
 }
 
 fn derive_error(error: impl std::fmt::Display) -> Status {
-    Status::internal(format!("failed to derive workflow: {error}"))
+    domain_status(
+        ErrorCode::Internal,
+        format!("failed to derive workflow: {error}"),
+    )
 }
 
 pub fn usage_response(
     model: &InsightsModel,
-    request: &GetInsightsUsageRequest,
-) -> Result<GetInsightsUsageResponse, Status> {
+    request: &GetUsageInsightsRequest,
+) -> Result<GetUsageInsightsResponse, Status> {
     let window = window_of(request.window.as_ref())?;
     let usage = model.usage(window).map_err(derive_error)?;
-    Ok(GetInsightsUsageResponse {
+    Ok(GetUsageInsightsResponse {
         report: Some(typed(&usage)?),
+    })
+}
+
+/// The most intents one page holds when the caller names no budget.
+pub const DEFAULT_PAGE_INTENTS: usize = 500;
+/// The most bytes of intents one page holds (unless a single intent is
+/// larger): half of what a message may be, so the page fits whatever else
+/// the response carries.
+pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// One page of a list.
+struct Page<T> {
+    items: Vec<T>,
+    /// Where the next page starts, when there is one.
+    next: Option<PageCursor>,
+    /// A digest of the whole list the page was cut from.
+    list_id: Vec<u8>,
+}
+
+/// One page of `all`, starting where `cursor` says: as many as `budget`
+/// allows, at most [`MAX_PAGE_BYTES`] unless a single item is larger, always
+/// at least one. With it, a digest of the whole list: pages cut from
+/// different lists carry different digests.
+fn page<T: prost::Message>(
+    all: Vec<T>,
+    cursor: Option<&PageCursor>,
+    budget: Option<&PageBudget>,
+) -> Result<Page<T>, Status> {
+    // `seq` selects the item, as the contract's cursor says; these items
+    // never span pages, so `offset` stays zero.
+    let start = cursor.map_or(0, |cursor| cursor.seq);
+    let total = all.len() as u64;
+    if start > total || cursor.is_some_and(|cursor| cursor.offset != 0) {
+        return Err(domain_status(
+            ErrorCode::InvalidArgument,
+            format!("cursor does not point into this list of {total}"),
+        ));
+    }
+    let max_items = budget
+        .and_then(|budget| budget.max_items)
+        .map(|items| items as usize)
+        .filter(|items| *items > 0)
+        .unwrap_or(DEFAULT_PAGE_INTENTS);
+    let max_bytes = budget
+        .and_then(|budget| budget.max_bytes)
+        .map(|bytes| bytes as usize)
+        .filter(|bytes| *bytes > 0)
+        .map_or(MAX_PAGE_BYTES, |bytes| bytes.min(MAX_PAGE_BYTES));
+
+    let mut digest = blake3::Hasher::new();
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    let mut open = true;
+    for (index, item) in all.into_iter().enumerate() {
+        let encoded = item.encode_length_delimited_to_vec();
+        digest.update(&encoded);
+        if (index as u64) < start || !open {
+            continue;
+        }
+        if !items.is_empty() && (items.len() >= max_items || bytes + encoded.len() > max_bytes) {
+            open = false;
+            continue;
+        }
+        bytes += encoded.len();
+        items.push(item);
+    }
+    let end = start + items.len() as u64;
+    let next = (end < total).then_some(PageCursor {
+        seq: end,
+        offset: 0,
+    });
+    Ok(Page {
+        items,
+        next,
+        list_id: digest.finalize().as_bytes().to_vec(),
     })
 }
 
 pub fn intents_response(
     model: &InsightsModel,
-    request: &ListInsightsIntentsRequest,
-) -> Result<ListInsightsIntentsResponse, Status> {
+    request: &ListIntentInsightsRequest,
+) -> Result<ListIntentInsightsResponse, Status> {
     let period = window_of(request.window.as_ref())?;
     let status = request
         .status
@@ -133,22 +222,45 @@ pub fn intents_response(
     let intents = model
         .intents_where(status, outcome, period)
         .map_err(derive_error)?;
-    Ok(ListInsightsIntentsResponse {
+    let first_page = request.cursor.as_ref().is_none_or(|cursor| cursor.seq == 0);
+    let Page {
+        items: intents,
+        next: next_cursor,
+        list_id,
+    } = page(
+        typed::<_, Vec<InsightsIntentSummary>>(&intents)?,
+        request.cursor.as_ref(),
+        request.budget.as_ref(),
+    )?;
+    Ok(ListIntentInsightsResponse {
         view: model.view().to_string(),
-        intents: typed(&intents)?,
+        intents,
+        next_cursor,
+        list_id,
+        // The files that could not be read belong to the list as a whole.
+        unreadable: if first_page {
+            typed(&model.unreadable_intents())?
+        } else {
+            Vec::new()
+        },
     })
 }
 
 pub fn intent_response(
     model: &InsightsModel,
-    request: &GetInsightsIntentRequest,
-) -> Result<GetInsightsIntentResponse, Status> {
+    request: &GetIntentInsightsRequest,
+) -> Result<GetIntentInsightsResponse, Status> {
     let period = window_of(request.window.as_ref())?;
     let intent = model
         .intent_in(&request.intent, period)
         .map_err(derive_error)?
-        .ok_or_else(|| Status::not_found(format!("intent not found: {}", request.intent)))?;
-    Ok(GetInsightsIntentResponse {
+        .ok_or_else(|| {
+            domain_status(
+                ErrorCode::NotFound,
+                format!("intent not found: {}", request.intent),
+            )
+        })?;
+    Ok(GetIntentInsightsResponse {
         view: model.view().to_string(),
         intent: Some(typed(&intent)?),
     })
@@ -156,11 +268,11 @@ pub fn intent_response(
 
 pub fn outcomes_response(
     model: &InsightsModel,
-    request: &ListInsightsOutcomesRequest,
-) -> Result<ListInsightsOutcomesResponse, Status> {
+    request: &ListOutcomeInsightsRequest,
+) -> Result<ListOutcomeInsightsResponse, Status> {
     let window = window_of(request.window.as_ref())?;
     let outcomes = model.outcomes(window).map_err(derive_error)?;
-    Ok(ListInsightsOutcomesResponse {
+    Ok(ListOutcomeInsightsResponse {
         report: Some(typed(&outcomes)?),
     })
 }
@@ -168,12 +280,13 @@ pub fn outcomes_response(
 /// What an overview request names, checked: at most
 /// [`MAX_OVERVIEW_REPOSITORIES`], each under a key of its own.
 pub fn overview_sources(
-    request: &GetInsightsOverviewRequest,
+    request: &GetOverviewInsightsRequest,
 ) -> Result<Vec<(&RepositoryRef, &str, &str)>, Status> {
     if request.repositories.len() > MAX_OVERVIEW_REPOSITORIES {
-        return Err(Status::invalid_argument(format!(
-            "an overview names at most {MAX_OVERVIEW_REPOSITORIES} repositories"
-        )));
+        return Err(domain_status(
+            ErrorCode::InvalidArgument,
+            format!("an overview names at most {MAX_OVERVIEW_REPOSITORIES} repositories"),
+        ));
     }
     let mut keys = BTreeSet::new();
     let mut sources = Vec::with_capacity(request.repositories.len());
@@ -181,9 +294,10 @@ pub fn overview_sources(
         let repository = source
             .repository
             .as_ref()
-            .ok_or_else(|| Status::invalid_argument("repository required"))?;
+            .ok_or_else(|| domain_status(ErrorCode::InvalidArgument, "repository required"))?;
         if source.key.is_empty() || !keys.insert(source.key.as_str()) {
-            return Err(Status::invalid_argument(
+            return Err(domain_status(
+                ErrorCode::InvalidArgument,
                 "each repository of an overview needs a key of its own",
             ));
         }
@@ -203,19 +317,19 @@ pub fn overview_part(
     name: &str,
     model: &InsightsModel,
     window: Window,
-) -> Result<ProjectPart, Status> {
-    Ok(ProjectPart {
-        slug: key.to_string(),
+) -> Result<RepositoryPart, Status> {
+    Ok(RepositoryPart {
+        key: key.to_string(),
         name: name.to_string(),
         view: model.view().to_string(),
-        read: Some(ProjectNumbers::of(model, window).map_err(derive_error)?),
+        read: Some(RepositoryNumbers::of(model, window).map_err(derive_error)?),
     })
 }
 
 /// One repository of an overview that could not be read.
-pub fn unavailable_part(key: &str, name: &str) -> ProjectPart {
-    ProjectPart {
-        slug: key.to_string(),
+pub fn unavailable_part(key: &str, name: &str) -> RepositoryPart {
+    RepositoryPart {
+        key: key.to_string(),
         name: name.to_string(),
         view: String::new(),
         read: None,
@@ -226,12 +340,12 @@ pub fn unavailable_part(key: &str, name: &str) -> ProjectPart {
 /// not be read by the caller.
 pub fn overview_response(
     window: Window,
-    parts: Vec<ProjectPart>,
+    parts: Vec<RepositoryPart>,
     restricted: u64,
-) -> Result<GetInsightsOverviewResponse, Status> {
+) -> Result<GetOverviewInsightsResponse, Status> {
     let mut report = overview(window, parts).map_err(derive_error)?;
-    report.restricted_projects = restricted;
-    Ok(GetInsightsOverviewResponse {
+    report.restricted_repositories = restricted;
+    Ok(GetOverviewInsightsResponse {
         overview: Some(typed(&report)?),
     })
 }
@@ -240,10 +354,13 @@ pub fn overview_response(
 /// paths; a local caller already knows them.
 fn build_status(error: BuildError) -> Status {
     match error {
-        BuildError::ViewNotFound(view) => Status::not_found(format!("view not found: {view}")),
-        BuildError::Repository(reason) => {
-            Status::internal(format!("failed to read the view's workflow: {reason}"))
+        BuildError::ViewNotFound(view) => {
+            domain_status(ErrorCode::NotFound, format!("view not found: {view}"))
         }
+        BuildError::Repository(reason) => domain_status(
+            ErrorCode::Repository,
+            format!("failed to read the view's workflow: {reason}"),
+        ),
         BuildError::Model(error) => derive_error(error),
     }
 }
@@ -265,8 +382,8 @@ impl InsightsImpl {
         include_inherited: bool,
         all_views: bool,
     ) -> Result<InsightsModel, Status> {
-        let reference =
-            repository.ok_or_else(|| Status::invalid_argument("repository required"))?;
+        let reference = repository
+            .ok_or_else(|| domain_status(ErrorCode::InvalidArgument, "repository required"))?;
         let handle = self.state.resolve(reference)?;
         self.state.log_rpc(method, Some(&handle));
         tokio::task::spawn_blocking(move || {
@@ -290,22 +407,22 @@ impl InsightsImpl {
             .map_err(build_status)
         })
         .await
-        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e| domain_status(ErrorCode::Internal, e.to_string()))?
     }
 }
 
 #[tonic::async_trait]
 impl insights_service_server::InsightsService for InsightsImpl {
-    async fn get_insights_usage(
+    async fn get_usage_insights(
         &self,
-        request: Request<GetInsightsUsageRequest>,
-    ) -> Result<Response<GetInsightsUsageResponse>, Status> {
+        request: Request<GetUsageInsightsRequest>,
+    ) -> Result<Response<GetUsageInsightsResponse>, Status> {
         let request = request.into_inner();
         // A bad window is the caller's to fix before any repository is opened.
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "GetInsightsUsage",
+                "GetUsageInsights",
                 request.repository.as_ref(),
                 request.view.clone(),
                 request.include_inherited,
@@ -315,15 +432,15 @@ impl insights_service_server::InsightsService for InsightsImpl {
         Ok(Response::new(usage_response(&model, &request)?))
     }
 
-    async fn list_insights_intents(
+    async fn list_intent_insights(
         &self,
-        request: Request<ListInsightsIntentsRequest>,
-    ) -> Result<Response<ListInsightsIntentsResponse>, Status> {
+        request: Request<ListIntentInsightsRequest>,
+    ) -> Result<Response<ListIntentInsightsResponse>, Status> {
         let request = request.into_inner();
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "ListInsightsIntents",
+                "ListIntentInsights",
                 request.repository.as_ref(),
                 request.view.clone(),
                 false,
@@ -333,15 +450,15 @@ impl insights_service_server::InsightsService for InsightsImpl {
         Ok(Response::new(intents_response(&model, &request)?))
     }
 
-    async fn get_insights_intent(
+    async fn get_intent_insights(
         &self,
-        request: Request<GetInsightsIntentRequest>,
-    ) -> Result<Response<GetInsightsIntentResponse>, Status> {
+        request: Request<GetIntentInsightsRequest>,
+    ) -> Result<Response<GetIntentInsightsResponse>, Status> {
         let request = request.into_inner();
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "GetInsightsIntent",
+                "GetIntentInsights",
                 request.repository.as_ref(),
                 request.view.clone(),
                 false,
@@ -351,15 +468,15 @@ impl insights_service_server::InsightsService for InsightsImpl {
         Ok(Response::new(intent_response(&model, &request)?))
     }
 
-    async fn list_insights_outcomes(
+    async fn list_outcome_insights(
         &self,
-        request: Request<ListInsightsOutcomesRequest>,
-    ) -> Result<Response<ListInsightsOutcomesResponse>, Status> {
+        request: Request<ListOutcomeInsightsRequest>,
+    ) -> Result<Response<ListOutcomeInsightsResponse>, Status> {
         let request = request.into_inner();
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "ListInsightsOutcomes",
+                "ListOutcomeInsights",
                 request.repository.as_ref(),
                 request.view.clone(),
                 false,
@@ -369,18 +486,18 @@ impl insights_service_server::InsightsService for InsightsImpl {
         Ok(Response::new(outcomes_response(&model, &request)?))
     }
 
-    async fn get_insights_overview(
+    async fn get_overview_insights(
         &self,
-        request: Request<GetInsightsOverviewRequest>,
-    ) -> Result<Response<GetInsightsOverviewResponse>, Status> {
+        request: Request<GetOverviewInsightsRequest>,
+    ) -> Result<Response<GetOverviewInsightsResponse>, Status> {
         let request = request.into_inner();
         let window = window_of(request.window.as_ref())?;
         let mut parts = Vec::new();
         for (repository, key, name) in overview_sources(&request)? {
-            // Across views, as the overview of a workspace reads: work not
+            // Across views, as an overview reads: work not
             // yet in the default view shows its real state.
             let part = match self
-                .model("GetInsightsOverview", Some(repository), None, false, true)
+                .model("GetOverviewInsights", Some(repository), None, false, true)
                 .await
             {
                 Ok(model) => overview_part(key, name, &model, window)?,

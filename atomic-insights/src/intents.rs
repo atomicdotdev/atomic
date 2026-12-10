@@ -13,6 +13,40 @@ pub struct Progress {
     pub done: u64,
 }
 
+fn is_false(flag: &bool) -> bool {
+    !flag
+}
+
+/// What one view says an intent's status is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ViewState {
+    pub view: String,
+    /// Absent when that view deleted the intent's file or the file states
+    /// no status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Whether that view has every change the shown state was written with:
+    /// its state continues the one shown (a proposal on top of it). `false`
+    /// when it diverged: it lacks a change behind the state shown.
+    pub ahead: bool,
+}
+
+/// An intent file the view has that does not read as an intent, so it is in
+/// no list and no count. Changes that edited the file concurrently can leave
+/// it so once they are in one view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct UnreadableIntent {
+    /// The intent's uid, from the file's path.
+    pub uid: String,
+    /// Vault-relative path of the file.
+    pub path: String,
+    /// `conflict` when the view's changes disagree about the file and
+    /// nobody has resolved it, else `unreadable`.
+    pub reason: String,
+}
+
 /// One intent of a view, as its vault file states it, with what the pushed
 /// history shows about it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -61,6 +95,16 @@ pub struct IntentSummary {
     /// (work an agent or a person has not merged yet).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_from_view: Option<String>,
+    /// When the request asked for the newest state across views: the states
+    /// other views hold that nobody has decided on. Each either continues
+    /// the state shown (`ahead`) while a rival continuation exists, or
+    /// diverged from it. No state is preferred for being recorded later.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concurrent_states: Vec<ViewState>,
+    /// The view's changes disagree about the intent's file and nobody has
+    /// resolved it. The fields shown were read from the file as it renders.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub conflicted: bool,
     /// The view the intent was created on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,

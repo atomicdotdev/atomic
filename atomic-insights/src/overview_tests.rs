@@ -36,6 +36,8 @@ fn intent(status: &str) -> IntentSummary {
         signed_by: None,
         review: "none".into(),
         state_from_view: None,
+        concurrent_states: Vec::new(),
+        conflicted: false,
         reviews: Vec::new(),
         view: None,
         first_recorded_at: None,
@@ -87,7 +89,7 @@ fn by(model: &str, micros: u64) -> ModelUsage {
     }
 }
 
-/// One project's share of an outcome's spend on a day.
+/// One repository's share of an outcome's spend on a day.
 fn on(d: u32, micros: u64) -> DaySpend {
     DaySpend {
         date: day(d),
@@ -95,19 +97,20 @@ fn on(d: u32, micros: u64) -> DaySpend {
     }
 }
 
-/// A project with spend on the given days (all views), half of it merged.
+/// A repository with spend on the given days (all views), half of it merged.
 pub(crate) fn project(
-    slug: &str,
+    key: &str,
     days: &[(u32, u64)],
     statuses: &[&str],
     outcomes: Vec<Outcome>,
-) -> ProjectPart {
+) -> RepositoryPart {
     let total: u64 = days.iter().map(|(_, micros)| micros).sum();
-    ProjectPart {
-        slug: slug.to_string(),
-        name: slug.to_uppercase(),
+    RepositoryPart {
+        key: key.to_string(),
+        name: key.to_uppercase(),
         view: "dev".into(),
-        read: Some(ProjectNumbers {
+        read: Some(RepositoryNumbers {
+            unreadable: 0,
             usage: UsageReport {
                 view: "dev".into(),
                 from: None,
@@ -170,7 +173,7 @@ pub(crate) fn project(
 }
 
 #[test]
-fn adds_the_projects_up_per_day_and_per_model() {
+fn adds_the_repositories_up_per_day_and_per_model() {
     let report = overview(
         Window::default(),
         vec![
@@ -198,14 +201,14 @@ fn adds_the_projects_up_per_day_and_per_model() {
     assert_eq!(report.by_model[0].usage.cost_usd_micros, 3_500_000);
     assert_eq!(report.by_tool.len(), 1);
     assert_eq!(report.by_tool[0].usage.cost_usd_micros, 3_500_000);
-    // Each project keeps its own split by model beside the workspace's.
+    // Each repository keeps its own split by model beside the overview's.
     let per_project: Vec<(&str, &str, u64)> = report
-        .projects
+        .repositories
         .iter()
         .flat_map(|p| {
             p.by_model
                 .iter()
-                .map(|m| (p.slug.as_str(), m.model.as_str(), m.usage.cost_usd_micros))
+                .map(|m| (p.key.as_str(), m.model.as_str(), m.usage.cost_usd_micros))
         })
         .collect();
     assert_eq!(
@@ -213,30 +216,30 @@ fn adds_the_projects_up_per_day_and_per_model() {
         [("web", "opus", 2_000_000), ("api", "opus", 1_500_000)]
     );
     // Largest spend first.
-    let slugs: Vec<&str> = report.projects.iter().map(|p| p.slug.as_str()).collect();
+    let slugs: Vec<&str> = report.repositories.iter().map(|p| p.key.as_str()).collect();
     assert_eq!(slugs, ["web", "api"]);
-    assert_eq!(report.projects[0].waiting_review, 2);
-    assert_eq!(report.projects[0].intents_by_status["in_progress"], 1);
-    assert_eq!(report.projects[1].changes, 2);
-    assert_eq!(report.projects[1].ai_changes, 2);
-    // `api` finished one intent; each project had one waiting at the start.
-    assert_eq!(report.projects[1].completed, 1);
+    assert_eq!(report.repositories[0].waiting_review, 2);
+    assert_eq!(report.repositories[0].intents_by_status["in_progress"], 1);
+    assert_eq!(report.repositories[1].changes, 2);
+    assert_eq!(report.repositories[1].ai_changes, 2);
+    // `api` finished one intent; each repository had one waiting at the start.
+    assert_eq!(report.repositories[1].completed, 1);
     assert_eq!(report.delivery.completed, 1);
     assert_eq!(report.delivery.waiting_review_at_start, Some(2));
-    // Each project keeps its own days, for a per-project chart.
-    let api_days: Vec<(NaiveDate, u64)> = report.projects[1]
+    // Each repository keeps its own days, for a per-repository chart.
+    let api_days: Vec<(NaiveDate, u64)> = report.repositories[1]
         .by_day
         .iter()
         .map(|d| (d.date, d.usage.cost_usd_micros))
         .collect();
     assert_eq!(api_days, [(day(10), 1_000_000), (day(11), 500_000)]);
-    assert_eq!(report.projects[1].usage_merged.cost_usd_micros, 750_000);
+    assert_eq!(report.repositories[1].usage_merged.cost_usd_micros, 750_000);
     assert_eq!(report.unlinked.intents, 2);
     assert_eq!(report.unlinked.usage_all_time.cost_usd_micros, 40);
 }
 
 #[test]
-fn an_outcome_named_in_two_projects_is_one_outcome() {
+fn an_outcome_named_in_two_repositories_is_one_outcome() {
     let report = overview(
         Window::default(),
         vec![
@@ -263,17 +266,17 @@ fn an_outcome_named_in_two_projects_is_one_outcome() {
     assert_eq!(adopt.intents_by_status["done"], 2);
     // Where the work is, largest first.
     let shares: Vec<(&str, u64)> = adopt
-        .projects
+        .repositories
         .iter()
-        .map(|p| (p.slug.as_str(), p.usage.cost_usd_micros))
+        .map(|p| (p.key.as_str(), p.usage.cost_usd_micros))
         .collect();
     assert_eq!(shares, [("web", 300), ("api", 100)]);
 }
 
-/// An outcome's spend per day is the projects' spend on it that day, added
-/// up, in date order whichever project is read first.
+/// An outcome's spend per day is the repositories' spend on it that day, added
+/// up, in date order whichever repository is read first.
 #[test]
-fn an_outcome_s_days_are_added_up_across_projects() {
+fn an_outcome_s_days_are_added_up_across_repositories() {
     let report = overview(
         Window::default(),
         vec![
@@ -307,9 +310,9 @@ fn an_outcome_s_days_are_added_up_across_projects() {
     assert_eq!(days, [(day(18), 60), (day(19), 240), (day(20), 100)]);
 }
 
-/// A goal named in two projects has one split by model and one history: each
+/// A goal named in two repositories has one split by model and one history: each
 /// model's spend added up, highest first, and every day it ever cost. Its
-/// budget and due date come from the project that has its file.
+/// budget and due date come from the repository that has its file.
 #[test]
 fn an_outcome_s_models_history_budget_and_due_date_come_through() {
     let report = overview(
@@ -360,7 +363,7 @@ fn an_outcome_s_models_history_budget_and_due_date_come_through() {
 
 #[test]
 fn the_fullest_description_of_an_outcome_is_the_one_shown() {
-    // `api` (first by slug) has a bare goal file; `web` wrote the conditions.
+    // `api` (first by key) has a bare goal file; `web` wrote the conditions.
     let bare = Outcome {
         title: "adopt".into(),
         ..outcome("adopt", true, 10)
@@ -386,13 +389,13 @@ fn the_fullest_description_of_an_outcome_is_the_one_shown() {
     assert_eq!(report.outcomes.len(), 1);
     assert_eq!(report.outcomes[0].title, "Title of adopt");
     assert_eq!(report.outcomes[0].conditions.len(), 1);
-    assert_eq!(report.outcomes[0].projects.len(), 2);
+    assert_eq!(report.outcomes[0].repositories.len(), 2);
 }
 
 #[test]
-fn an_unreadable_project_is_listed_and_left_out_of_the_totals() {
-    let broken = ProjectPart {
-        slug: "legacy".into(),
+fn an_unreadable_repository_is_listed_and_left_out_of_the_totals() {
+    let broken = RepositoryPart {
+        key: "legacy".into(),
         name: "Legacy".into(),
         view: "dev".into(),
         read: None,
@@ -404,16 +407,16 @@ fn an_unreadable_project_is_listed_and_left_out_of_the_totals() {
     .unwrap();
 
     assert_eq!(report.total.cost_usd_micros, 1_000_000);
-    assert_eq!(report.unavailable_projects, 1);
-    // Access is the handler's to count; adding projects up never claims any were withheld,
+    assert_eq!(report.unavailable_repositories, 1);
+    // Access is the handler's to count; adding repositories up never claims any were withheld,
     // and a workspace that withholds none does not mention the field at all.
-    assert_eq!(report.restricted_projects, 0);
+    assert_eq!(report.restricted_repositories, 0);
     let json = serde_json::to_value(&report).unwrap();
-    assert!(json.get("restricted_projects").is_none());
+    assert!(json.get("restricted_repositories").is_none());
     let rows: Vec<(&str, bool)> = report
-        .projects
+        .repositories
         .iter()
-        .map(|p| (p.slug.as_str(), p.available))
+        .map(|p| (p.key.as_str(), p.available))
         .collect();
     assert_eq!(rows, [("api", true), ("legacy", false)]);
 }

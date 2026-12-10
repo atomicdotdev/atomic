@@ -7,8 +7,10 @@
 // session turns behind them) and computed by one implementation, so the local
 // daemon and a hosted server answer the same repository identically.
 //
-// Conventions of every message below: a day is "YYYY-MM-DD" (UTC), an
-// instant is RFC 3339 (UTC), money is millionths of a US dollar
+// Conventions of every message below: an instant is a
+// google.protobuf.Timestamp, as everywhere in the contract; a calendar day
+// (which is not an instant, and for which the contract has no type) is
+// "YYYY-MM-DD" in UTC; money is millionths of a US dollar
 // (`cost_usd_micros`; `cost_usd` is the same amount as a decimal for display),
 // and an `optional` field that is absent was not recorded — it is never a
 // zero or an empty string standing in for "unknown".
@@ -16,7 +18,9 @@ syntax = "proto3";
 
 package atomic;
 
+import "google/protobuf/timestamp.proto";
 import "atomic/common/common.proto";
+import "atomic/common/pagination.proto";
 
 // UTC days, both ends inclusive, as YYYY-MM-DD. An omitted end is unbounded.
 message InsightsWindow {
@@ -134,7 +138,7 @@ message InsightsIntentReview {
   // Whether the review and the work were signed by different identities.
   optional bool independent = 7;
   InsightsProgress criteria = 8;
-  optional string status_since = 9;
+  optional google.protobuf.Timestamp status_since = 9;
 }
 
 message InsightsIntentSummary {
@@ -163,9 +167,9 @@ message InsightsIntentSummary {
   // The view this intent's state was read from, when it is not the one asked for.
   optional string state_from_view = 18;
   optional string view = 19;
-  optional string first_recorded_at = 20;
-  optional string last_recorded_at = 21;
-  optional string status_since = 22;
+  optional google.protobuf.Timestamp first_recorded_at = 20;
+  optional google.protobuf.Timestamp last_recorded_at = 21;
+  optional google.protobuf.Timestamp status_since = 22;
   InsightsProgress criteria = 23;
   InsightsProgress tasks = 24;
   uint64 changes = 25;
@@ -173,6 +177,38 @@ message InsightsIntentSummary {
   uint64 sessions = 27;
   InsightsSpend usage = 28;
   InsightsSpend usage_in_period = 29;
+  // Asked across views: the states other views hold that nobody has decided
+  // on. Each either continues the state shown (`ahead`) while a rival
+  // continuation exists, or diverged from it. No state is preferred for
+  // being recorded later.
+  repeated InsightsViewState concurrent_states = 30;
+  // The view's changes disagree about the intent's file and nobody has
+  // resolved it. The fields shown were read from the file as it renders.
+  bool conflicted = 31;
+}
+
+// What one view says an intent's status is.
+message InsightsViewState {
+  string view = 1;
+  // Absent when that view deleted the intent's file or it states no status.
+  optional string status = 2;
+  // That view has every change the shown state was written with: its state
+  // continues the one shown. False when it diverged from the state shown.
+  bool ahead = 3;
+}
+
+// An intent file the view has that does not read as an intent, so it is in
+// no list and no count. Changes that edited the file concurrently can leave
+// it so once they are in one view. It is named so the work is not lost from
+// sight.
+message InsightsUnreadableIntent {
+  // The intent's uid, from the file's path.
+  string uid = 1;
+  // Vault-relative path of the file.
+  string path = 2;
+  // "conflict" when the view's changes disagree about the file and nobody
+  // has resolved it, else "unreadable".
+  string reason = 3;
 }
 
 message InsightsCriterion {
@@ -192,7 +228,7 @@ message InsightsTask {
 message InsightsIntentChange {
   string hash = 1;
   string message = 2;
-  optional string recorded_at = 3;
+  optional google.protobuf.Timestamp recorded_at = 3;
   repeated string authors = 4;
   // Why the change is evidence: `session`, `declared`, `recorded`.
   repeated string links = 5;
@@ -203,7 +239,7 @@ message InsightsIntentChange {
 
 message InsightsStatusChange {
   string status = 1;
-  optional string at = 2;
+  optional google.protobuf.Timestamp at = 2;
   string change = 3;
 }
 
@@ -211,8 +247,8 @@ message InsightsIntentSession {
   string id = 1;
   optional string status = 2;
   uint64 turns = 3;
-  optional string first_turn_at = 4;
-  optional string last_turn_at = 5;
+  optional google.protobuf.Timestamp first_turn_at = 4;
+  optional google.protobuf.Timestamp last_turn_at = 5;
   uint64 changes = 6;
   repeated string tools = 7;
   repeated string models = 8;
@@ -234,12 +270,22 @@ message InsightsIntentDetail {
 // ---------------------------------------------------------------------------
 // Outcomes
 // ---------------------------------------------------------------------------
+//
+// SHAPE-CONFIRM (outcomes): an outcome is a goal whose file says
+// `kind: outcome`; its budget, due date and checklist are read from that
+// file. This is a convention of the files, not something an Atomic command
+// writes or the vault's ontology defines yet. Every message that carries an
+// outcome (InsightsCondition, InsightsOutcome, InsightsUnlinked,
+// InsightsOutcomeReport, InsightsOutcomeRepository, InsightsOverviewOutcome,
+// and the `outcome` / `outcomes` fields elsewhere) is drafted from that
+// convention. The shape is final only once Atomic says how a business goal
+// (or a KPI above it) is represented.
 
 // One thing that must hold for an outcome to count as done.
 message InsightsCondition {
   string text = 1;
   bool met = 2;
-  optional string met_at = 3;
+  optional google.protobuf.Timestamp met_at = 3;
   optional string met_by = 4;
 }
 
@@ -249,7 +295,7 @@ message InsightsOutcome {
   string description = 3;
   optional string owner = 4;
   optional string status = 5;
-  optional string started_at = 6;
+  optional google.protobuf.Timestamp started_at = 6;
   repeated InsightsCondition conditions = 7;
   bool accepted = 8;
   // Uids of the intents that count under this outcome.
@@ -300,8 +346,9 @@ message InsightsDelivery {
 }
 
 // One repository of the overview, under the key the caller gave it.
-message InsightsProjectOverview {
-  string slug = 1;
+message InsightsRepositoryOverview {
+  // The key the request gave this repository.
+  string key = 1;
   string name = 2;
   string view = 3;
   // False when the repository could not be read; its numbers are then empty
@@ -317,11 +364,15 @@ message InsightsProjectOverview {
   map<string, uint64> intents_by_status = 12;
   uint64 waiting_review = 13;
   uint64 completed = 14;
+  // Intent files the repository has that do not read as an intent. They are
+  // in none of the counts above.
+  uint64 unreadable_intents = 15;
 }
 
 // One repository's share of an outcome.
-message InsightsOutcomeProject {
-  string slug = 1;
+message InsightsOutcomeRepository {
+  // The key the request gave this repository.
+  string key = 1;
   map<string, uint64> intents_by_status = 2;
   uint64 unreviewed_intents = 3;
   InsightsSpend usage = 4;
@@ -329,16 +380,16 @@ message InsightsOutcomeProject {
 }
 
 // An outcome across repositories: goals with the same id are one outcome.
-message InsightsWorkspaceOutcome {
+message InsightsOverviewOutcome {
   string id = 1;
   string title = 2;
   string description = 3;
   optional string owner = 4;
   optional string status = 5;
-  optional string started_at = 6;
+  optional google.protobuf.Timestamp started_at = 6;
   repeated InsightsCondition conditions = 7;
   bool accepted = 8;
-  repeated InsightsOutcomeProject projects = 9;
+  repeated InsightsOutcomeRepository repositories = 9;
   map<string, uint64> intents_by_status = 10;
   uint64 unreviewed_intents = 11;
   InsightsSpend usage = 12;
@@ -348,9 +399,10 @@ message InsightsWorkspaceOutcome {
   repeated InsightsDaySpend by_day_all_time = 16;
   optional uint64 budget_usd_micros = 17;
   optional string due = 18;
-  // The repository whose goal file the description above was read from.
+  // The key of the repository whose goal file the description above was read
+  // from.
   string described_in = 19;
-  // The other repositories whose goal file says something else.
+  // The keys of the other repositories whose goal file says something else.
   repeated string described_differently_in = 20;
 }
 
@@ -371,33 +423,33 @@ message InsightsOverview {
   repeated InsightsModelUsage by_model = 6;
   repeated InsightsToolUsage by_tool = 7;
   InsightsDelivery delivery = 8;
-  repeated InsightsProjectOverview projects = 9;
-  repeated InsightsWorkspaceOutcome outcomes = 10;
+  repeated InsightsRepositoryOverview repositories = 9;
+  repeated InsightsOverviewOutcome outcomes = 10;
   InsightsUnlinkedWork unlinked = 11;
-  uint64 unavailable_projects = 12;
+  uint64 unavailable_repositories = 12;
   // Repositories named in the request that the caller may not read. They are
   // in no list and no total above; only their number is told.
-  uint64 restricted_projects = 13;
+  uint64 restricted_repositories = 13;
 }
 
 // ---------------------------------------------------------------------------
 // Requests and responses
 // ---------------------------------------------------------------------------
 
-message GetInsightsUsageRequest {
+message GetUsageInsightsRequest {
   RepositoryRef repository = 1;
-  // Omitted: the working copy's desired view locally, the project's default
-  // view on a hosted server.
+  // Omitted: the working copy's desired view locally, the repository's
+  // default view on a hosted server.
   ViewRef view = 2;
   InsightsWindow window = 3;
   // Also count the changes a draft view inherits from its parents.
   bool include_inherited = 4;
 }
-message GetInsightsUsageResponse {
+message GetUsageInsightsResponse {
   InsightsUsageReport report = 1;
 }
 
-message ListInsightsIntentsRequest {
+message ListIntentInsightsRequest {
   RepositoryRef repository = 1;
   ViewRef view = 2;
   // The days `usage_in_period` of each intent covers.
@@ -407,17 +459,37 @@ message ListInsightsIntentsRequest {
   // Keep the intents that count under one outcome (its id).
   optional string outcome = 5;
   // Read each intent, goal and review from the view that holds its newest
-  // version, so work not yet in `view` shows its real state.
+  // version, so work not yet in `view` shows its real state. Newest is read
+  // from the views' closures (a view that has another's changes supersedes
+  // it), never from when a change was recorded.
   bool all_views = 6;
+  // Where to continue: `next_cursor` of the previous page, echoed back
+  // unchanged. Omitted starts at the first intent.
+  optional PageCursor cursor = 7;
+  // The most to return in one page. Omitted, the endpoint's own bound
+  // applies. A page holds at most 2 MiB of intents (more only when a single
+  // intent is larger than that) and always at least one.
+  optional PageBudget budget = 8;
 }
-message ListInsightsIntentsResponse {
+message ListIntentInsightsResponse {
   // The view answered for.
   string view = 1;
-  // By display key.
+  // By display key. One page of them: see `next_cursor`.
   repeated InsightsIntentSummary intents = 2;
+  // Set when more intents follow; pass it as `cursor` to continue. `seq`
+  // is the position of the next intent in the list.
+  optional PageCursor next_cursor = 3;
+  // Identifies the list this page was cut from (a digest of the whole
+  // list). The list is derived again for each page; pages that carry
+  // different ids come from different lists, and a caller that needs one
+  // consistent list starts over.
+  bytes list_id = 5;
+  // Intent files of the view that do not read as an intent (every one of
+  // them, on the first page only).
+  repeated InsightsUnreadableIntent unreadable = 4;
 }
 
-message GetInsightsIntentRequest {
+message GetIntentInsightsRequest {
   RepositoryRef repository = 1;
   ViewRef view = 2;
   InsightsWindow window = 3;
@@ -425,36 +497,36 @@ message GetInsightsIntentRequest {
   string intent = 4;
   bool all_views = 5;
 }
-message GetInsightsIntentResponse {
+message GetIntentInsightsResponse {
   string view = 1;
   InsightsIntentDetail intent = 2;
 }
 
-message ListInsightsOutcomesRequest {
+message ListOutcomeInsightsRequest {
   RepositoryRef repository = 1;
   ViewRef view = 2;
   InsightsWindow window = 3;
   bool all_views = 4;
 }
-message ListInsightsOutcomesResponse {
+message ListOutcomeInsightsResponse {
   InsightsOutcomeReport report = 1;
 }
 
 // One repository to put in an overview.
 message InsightsOverviewRepository {
   RepositoryRef repository = 1;
-  // The caller's own handle for the repository (for a hosted project, its
-  // slug). The answer names the repository by it and orders by it; it must be
+  // The caller's own handle for the repository (whatever the caller calls
+  // it). The answer names the repository by it and orders by it; it must be
   // unique within the request.
   string key = 2;
   // A display name; the key when omitted.
   optional string name = 3;
 }
-message GetInsightsOverviewRequest {
+message GetOverviewInsightsRequest {
   // At most 200.
   repeated InsightsOverviewRepository repositories = 1;
   InsightsWindow window = 2;
 }
-message GetInsightsOverviewResponse {
+message GetOverviewInsightsResponse {
   InsightsOverview overview = 1;
 }

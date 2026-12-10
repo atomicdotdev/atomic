@@ -370,6 +370,93 @@ ApplyStash does not drop. CLI composition preserves commands without hiding extr
 authority in bool flags. InsertChanges/Unrecord/PullChanges do not refresh host
 files; explicit Restore/SwitchView is separately authorized.
 
+## InsightsService: a view's workflow as reports
+
+Five read methods, all `BOTH`, `knowledge.read`, repository-read effect:
+`GetUsageInsights`, `ListIntentInsights`, `GetIntentInsights`,
+`ListOutcomeInsights` and `GetOverviewInsights`. They return reports (AI usage,
+intents, outcomes, an overview), not the graph; `GetWorkflowSnapshot` remains
+the way to read the graph itself.
+
+- **One implementation.** The reports are computed by `atomic-insights` from a
+  view's own closure: its vault files and the changes and session turns behind
+  them. The functions that turn a model and a request into a response are
+  public in `libatomic`, so every endpoint returns the same answer for the same
+  view. An endpoint differs only in how it reaches the repository and
+  authorizes the caller.
+- **Reads are reads.** The view's knowledge graph is derived in memory over a
+  read transaction. Nothing is written, no stored graph is rebuilt or repaired,
+  and no write transaction is opened and aborted. The stored graph of whichever
+  view was rebuilt last is not consulted, so the answer does not depend on
+  local history.
+- **Views.** A `ViewRef` names the view by name, by id, or both when they agree;
+  a view that is named but unknown is refused, never replaced by a default. An
+  omitted `ViewRef` means the view the working copy is meant to be on (local)
+  or the repository's default view (hosted).
+- **Across views (`all_views`).** Each vault file is read from the view holding
+  its newest version, so work not yet in the requested view shows its state.
+  Newest is decided from the views' validated effective closures only (a view
+  that has every change another view wrote the file with supersedes it);
+  clocks and arrival order are never compared, so the same closures give the
+  same choice. Where versions are concurrent (each has a change the other
+  lacks) nothing is picked for being later:
+  - the requested view's version stands when it is itself concurrent with
+    another, or when several rival versions continue it;
+  - when exactly one version continues the requested view's, that one is shown
+    (the requested view's own line moved on);
+  - a file the requested view never had is shown as the first such view by
+    name has it.
+  The versions not shown are reported on the intent (`concurrent_states`, each
+  marked `ahead` when it continues the state shown). This is reported for
+  intents that are listed. A concurrent version of a goal, or of an intent the
+  shown view deleted, is not reported yet.
+- **What still follows the view's log.** An intent's status history
+  (`status_history`, `status_since`, finished-in-window) and the dates of
+  ticked conditions are read change by change in the order the view applied
+  them. For concurrent changes inside one view that order is the order they
+  landed, so these derived dates can differ between repositories that hold the
+  same closure. The current status and every total do not depend on it.
+- **Nothing listed is dropped silently.** An intent file the view holds that
+  does not read as an intent (concurrent edits of one file can leave it so once
+  both are in the view) is returned in `unreadable` and counted in the
+  overview's `unreadable_intents`. `conflicted` marks an intent whose file the
+  renderer reports as unresolved.
+- **Paging.** `ListIntentInsights` takes `PageCursor`/`PageBudget` and returns
+  `next_cursor`, whose `seq` is the position of the next intent (`offset` is
+  unused: an intent never spans pages). A page holds at most 2 MiB of intents
+  whatever the budget says (more only when one intent alone is larger) and
+  always at least one. The list is derived again per page; every page carries
+  `list_id`, a digest of the whole list, so a caller sees when two pages were
+  cut from different lists and starts over. The other four methods return one
+  report each, bounded by the requested days (and, for the overview, by 200
+  repositories).
+- **Outcomes are drafted, not settled.** An outcome is a goal whose file says
+  `kind: outcome`, with its budget, due date and checklist read from that file.
+  No Atomic command writes those fields and the vault's ontology does not
+  define them yet; the outcome messages are marked `SHAPE-CONFIRM (outcomes)`
+  until Atomic says how a business goal (or a KPI above it) is represented.
+- **Atomic's words.** The reports speak of repositories, views, intents and
+  changes. Where a caller groups repositories (a hosted workspace, a folder of
+  checkouts) that grouping is the caller's: the overview names each repository
+  by a key the caller chose and says nothing of projects or workspaces.
+- **Types.** Instants are `google.protobuf.Timestamp`. A calendar day (a
+  window's end, a due date, a day of usage) is not an instant and is carried as
+  `YYYY-MM-DD` in UTC. Money is millionths of a US dollar. An absent `optional`
+  field was not recorded; it is never a zero standing in for unknown.
+- **Errors** carry an `ErrorCode`: `INVALID_ARGUMENT` (a bad day, a reversed
+  window, a view name and id that disagree, a cursor past the end),
+  `NOT_FOUND` (unknown view or intent), `REPOSITORY` (the view could not be
+  read), `INTERNAL`.
+- **`GetOverviewInsights` names several repositories.** It is the one request
+  that does not open with a single `RepositoryRef`: each entry carries its own,
+  and each is resolved and authorized independently, exactly as a single-
+  repository call would be. A repository the caller may not read is counted as
+  restricted and not listed; one that cannot be read is listed as unavailable
+  and left out of the totals.
+
+Still to be proven per server slice, as for every service: caller and resource
+filtering on a hosted endpoint, and limits under a large repository.
+
 ## Reactor principal boundaries
 
 Inbound authenticated_principal and daemon-assigned sequence/time assertions are
