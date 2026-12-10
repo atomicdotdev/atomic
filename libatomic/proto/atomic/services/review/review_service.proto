@@ -11,6 +11,7 @@ service ReviewService {
     option (atomic.required_capability) = "review.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
   rpc RenderReview(RenderReviewRequest) returns (RenderReviewResponse) {
@@ -18,6 +19,7 @@ service ReviewService {
     option (atomic.required_capability) = "review.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
   rpc PrepareSourceReview(PrepareSourceReviewRequest) returns (PrepareSourceReviewResponse) {
@@ -25,6 +27,7 @@ service ReviewService {
     option (atomic.required_capability) = "review.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
   rpc GetReview(GetReviewRequest) returns (GetReviewResponse) {
@@ -32,6 +35,7 @@ service ReviewService {
     option (atomic.required_capability) = "review.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
   rpc InspectReviews(InspectReviewsRequest) returns (InspectReviewsResponse) {
@@ -41,15 +45,18 @@ service ReviewService {
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
-  // These operations materialize vault files or use host-local credentials.
-  // They are not remote/sandbox signing or filesystem services.
+  // OpenReview materializes the retained subject as vault entries on the
+  // caller's own view: for a sandbox principal that is exactly its granted
+  // view, attributed to the sandbox — no host-local credential is involved.
+  // The human approval (ApproveReview) remains local-only.
   rpc OpenReview(OpenReviewRequest) returns (OpenReviewResponse) {
-    option (atomic.execution_scope) = EXECUTION_SCOPE_LOCAL;
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "review.write";
-    option (atomic.required_capability) = "working-copy.write";
+    option (atomic.required_capability) = "vault.write";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_WRITE;
-    option (atomic.effect) = RPC_EFFECT_WORKSPACE_WRITE;
   }
   rpc ApproveReview(ApproveReviewRequest) returns (ApproveReviewResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_LOCAL;

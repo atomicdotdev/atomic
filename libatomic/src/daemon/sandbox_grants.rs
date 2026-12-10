@@ -59,6 +59,8 @@ pub const DELEGABLE_CAPABILITIES: &[&str] = &[
     "knowledge.read",
     "attestation.read",
     "attestation.write",
+    "review.read",
+    "review.write",
 ];
 
 /// The (service, method) pairs a sandbox principal may call (the contract's
@@ -100,6 +102,11 @@ pub const SANDBOX_METHODS: &[(&str, &str)] = &[
     ("AttestationService", "VerifyAttestation"),
     ("AttestationService", "ListAttestations"),
     ("KnowledgeService", "QueryGraph"),
+    ("ReviewService", "PrepareSourceReview"),
+    ("ReviewService", "OpenReview"),
+    ("ReviewService", "RenderReview"),
+    ("ReviewService", "GenerateReview"),
+    ("ReviewService", "GetReview"),
 ];
 
 /// The subset of [`SANDBOX_METHODS`] whose handlers here enforce a sandbox

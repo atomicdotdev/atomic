@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn content_addressed_but_unordered_duplicate_or_empty_branches_are_rejected() {
         let mut nodes = HashMap::new();
-        let mut hashes = vec![hash(1), hash(2)];
+        let mut hashes = [hash(1), hash(2)];
         hashes.sort();
         let roots: Vec<_> = hashes
             .iter()

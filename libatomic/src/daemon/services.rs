@@ -253,6 +253,37 @@ impl daemon_service_server::DaemonService for DaemonImpl {
         }))
     }
 
+    /// Create an empty repository at `path` — the pinning bootstrap. The
+    /// caller follows with Sync.PullChanges. LOCAL only: it writes the
+    /// host filesystem.
+    async fn init_repository(
+        &self,
+        request: Request<InitRepositoryRequest>,
+    ) -> Result<Response<InitRepositoryResponse>, Status> {
+        let request = request.into_inner();
+        let path = std::path::Path::new(&request.path);
+        if path.exists() {
+            return Err(Status::already_exists(format!(
+                "{} already exists — refusing to initialize over it",
+                path.display()
+            )));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                Status::internal(format!("failed to create {}: {error}", parent.display()))
+            })?;
+        }
+        let root = Repository::init(path)
+            .map_err(|error| domain_status(ErrorCode::Repository, error.to_string()))?
+            .root()
+            .to_path_buf();
+        let handle = self.state.register(root);
+        self.state.log_rpc("InitRepository", Some(&handle));
+        Ok(Response::new(InitRepositoryResponse {
+            repository: Some(handle.repository_ref()),
+        }))
+    }
+
     async fn resolve_repository(
         &self,
         request: Request<ResolveRepositoryRequest>,
@@ -527,28 +558,28 @@ impl repository_query_service_server::RepositoryQueryService for QueryImpl {
             .state
             .resolve(request.repository.as_ref().unwrap_or(&default_ref()))?;
         self.state.log_rpc("Diff", Some(&handle));
-        let refs = match request.scope {
-            Some(diff_request::Scope::Refs(refs)) => refs,
-            _ => {
-                return Err(Status::invalid_argument(
-                    "diff scope required (from/to view pair)",
-                ))
-            }
-        };
         let stat_only = request.stat_only;
-        let from_view = refs.from_view;
-        let to_view = refs.to_view;
-
+        let word_diff = request.word_diff;
+        let root = handle.root.clone();
+        // Compute per scope, off the async runtime either way.
+        let compute = move |root: std::path::PathBuf| match request.scope {
+            Some(diff_request::Scope::Refs(refs)) => {
+                compute_ref_pair_diff(&root, &refs.from_view, &refs.to_view, stat_only)
+            }
+            Some(diff_request::Scope::Change(change)) => {
+                compute_change_diff(&root, &change.hash, stat_only, word_diff)
+            }
+            None => Err(Status::invalid_argument(
+                "diff scope required (from/to view pair, or a change hash)",
+            )),
+        };
         // Streaming read transaction: read-only open, no gate — never
         // queued behind writers (the preview pattern).
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<DiffChunk, Status>>(16);
-        let root = handle.root.clone();
         tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                compute_ref_pair_diff(&root, &from_view, &to_view, stat_only)
-            })
-            .await
-            .unwrap_or_else(|error| Err(Status::internal(error.to_string())));
+            let result = tokio::task::spawn_blocking(move || compute(root))
+                .await
+                .unwrap_or_else(|error| Err(Status::internal(error.to_string())));
             match result {
                 Ok(chunks) => {
                     for chunk in chunks {
@@ -1030,6 +1061,195 @@ fn compute_ref_pair_diff(
             status: Some(status.to_string()),
             old_content: old_payload,
             new_content: new_payload,
+        });
+    }
+    Ok(chunks)
+}
+
+/// Resolve a change reference — full hash or unique prefix — to its full
+/// hash. The same resolution `atomic diff --change` offers.
+fn resolve_change_hash(
+    repo: &Repository,
+    change_ref: &str,
+) -> Result<atomic_core::types::Hash, Status> {
+    use atomic_core::types::{Base32, Hash as DomainHash};
+    if let Some(hash) = DomainHash::from_base32(change_ref.as_bytes()) {
+        if repo.has_change(&hash) {
+            return Ok(hash);
+        }
+    }
+    let prefix_upper = change_ref.to_uppercase();
+    let mut matches: Vec<DomainHash> = Vec::new();
+    for result in repo.iter_changes() {
+        let hash = result.map_err(repository_error)?;
+        if hash.to_base32().starts_with(&prefix_upper) {
+            matches.push(hash);
+        }
+    }
+    match matches.len() {
+        0 => Err(domain_status(
+            ErrorCode::NotFound,
+            format!("change '{change_ref}' not found"),
+        )),
+        1 => Ok(matches[0]),
+        _ => {
+            let list: Vec<String> = matches.iter().map(|h| h.to_base32()).collect();
+            Err(Status::invalid_argument(format!(
+                "ambiguous change hash '{}' (matches: {})",
+                change_ref,
+                list.join(", ")
+            )))
+        }
+    }
+}
+
+/// Render one line pair with word-level markers — wdiff conventions:
+/// deleted words in `[-…-]`, inserted words in `{+…+}`. Plain text, no
+/// ANSI: the caller renders.
+fn word_diff_line(old_line: &str, new_line: &str) -> (String, String) {
+    let old = old_line.as_bytes();
+    let new = new_line.as_bytes();
+    let inline = atomic_core::diff::inline::compute_inline_diff(old, new);
+    let render = |content: &[u8],
+                  hunks: &[atomic_core::diff::inline::ChangeHunk],
+                  open: &str,
+                  close: &str| {
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        for hunk in hunks {
+            if hunk.start > cursor {
+                out.push_str(&String::from_utf8_lossy(&content[cursor..hunk.start]));
+            }
+            if hunk.end > hunk.start {
+                out.push_str(open);
+                out.push_str(&String::from_utf8_lossy(&content[hunk.start..hunk.end]));
+                out.push_str(close);
+            }
+            cursor = hunk.end;
+        }
+        if cursor < content.len() {
+            out.push_str(&String::from_utf8_lossy(&content[cursor..]));
+        }
+        out
+    };
+    (
+        render(old, inline.old_hunks(), "[-", "-]"),
+        render(new, inline.new_hunks(), "{+", "+}"),
+    )
+}
+
+/// `DiffRequest` with the change scope: what one recorded change did — the
+/// file states before it against the states after it. The same computation
+/// `atomic diff --change <HASH> [--word-diff]` runs, as an RPC.
+fn compute_change_diff(
+    root: &std::path::Path,
+    change_ref: &str,
+    stat_only: bool,
+    word_diff: bool,
+) -> Result<Vec<DiffChunk>, Status> {
+    use atomic_repository::get_files_in_change;
+
+    let repo = Repository::open_readonly_wait(root, super::state::database_open_wait()).map_err(
+        |error| {
+            domain_status(
+                ErrorCode::Repository,
+                format!("failed to open repository read-only: {error}"),
+            )
+        },
+    )?;
+    let hash = resolve_change_hash(&repo, change_ref)?;
+    let change = repo.load_change(&hash).map_err(repository_error)?;
+    let mut files = get_files_in_change(&change);
+    files.sort();
+
+    let mut chunks = Vec::new();
+    for path in files {
+        let old = repo
+            .get_file_content_before_change(&path, &hash)
+            .map_err(repository_error)?
+            .unwrap_or_default();
+        let new = repo
+            .get_file_content_after_change(&path, &hash)
+            .map_err(repository_error)?
+            .unwrap_or_default();
+        let old_binary = old.contains(&0);
+        let new_binary = new.contains(&0);
+        if old_binary || new_binary {
+            chunks.push(DiffChunk {
+                path: path.clone(),
+                patch: None,
+                additions: 0,
+                deletions: 0,
+                binary: true,
+                status: Some("modified".to_string()),
+                old_content: None,
+                new_content: None,
+            });
+            continue;
+        }
+        let old_text = String::from_utf8_lossy(&old).into_owned();
+        let new_text = String::from_utf8_lossy(&new).into_owned();
+        let diff = similar::TextDiff::from_lines(&old_text, &new_text);
+        let mut additions = 0u64;
+        let mut deletions = 0u64;
+        let mut patch = String::new();
+        if !stat_only {
+            patch.push_str(&format!("diff --atomic a/{path} b/{path}\n"));
+        }
+        // Walk the changes in order, pairing each run of deletions with the
+        // insert-run that follows it for word-level markers.
+        let mut run: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        fn flush_run(patch: &mut String, run: &mut (Vec<String>, Vec<String>), word_diff: bool) {
+            let (del, ins) = (std::mem::take(&mut run.0), std::mem::take(&mut run.1));
+            let pairs = del.len().max(ins.len());
+            for i in 0..pairs {
+                let old_line = del.get(i);
+                let new_line = ins.get(i);
+                match (old_line, new_line) {
+                    (Some(o), Some(n)) if word_diff => {
+                        let (ow, nw) = word_diff_line(o, n);
+                        patch.push_str(&format!("-{ow}\n"));
+                        patch.push_str(&format!("+{nw}\n"));
+                    }
+                    (Some(o), _) => patch.push_str(&format!("-{o}\n")),
+                    (_, Some(n)) => patch.push_str(&format!("+{n}\n")),
+                    (None, None) => {}
+                }
+            }
+        }
+        for change in diff.iter_all_changes() {
+            let line = change.value();
+            match change.tag() {
+                similar::ChangeTag::Equal => {
+                    flush_run(&mut patch, &mut run, word_diff);
+                    if !stat_only {
+                        patch.push_str(&format!("  {line}"));
+                    }
+                }
+                similar::ChangeTag::Delete => {
+                    deletions += 1;
+                    run.0.push(line.to_string());
+                }
+                similar::ChangeTag::Insert => {
+                    additions += 1;
+                    run.1.push(line.to_string());
+                }
+            }
+        }
+        flush_run(&mut patch, &mut run, word_diff);
+        chunks.push(DiffChunk {
+            path,
+            patch: if stat_only {
+                None
+            } else {
+                Some(patch.into_bytes())
+            },
+            additions,
+            deletions,
+            binary: false,
+            status: Some("modified".to_string()),
+            old_content: if stat_only { None } else { Some(old) },
+            new_content: if stat_only { None } else { Some(new) },
         });
     }
     Ok(chunks)
