@@ -36,6 +36,10 @@ SANDBOX_METHODS = {
         "PrepareAttestation", "RecordAttestation", "VerifyAttestation", "ListAttestations",
     },
     "KnowledgeService": {"QueryGraph"},
+    "ReviewService": {
+        "PrepareSourceReview", "OpenReview", "RenderReview",
+        "GenerateReview", "GetReview",
+    },
 }
 
 RETIRED_FIELDS = {
@@ -165,9 +169,20 @@ def main():
         for name in review_reads:
             opt = methods[("ReviewService", name)].options
             check(set(opt.Extensions[options.effect]) == {options.RPC_EFFECT_REPOSITORY_READ}, f"ReviewService.{name}: review read has effects")
+        # The human approval and legacy-job cleanup stay host-local (they
+        # bind host-local credentials). OpenReview is the workflow's own
+        # gesture: a sandbox opens the review on its own granted view,
+        # attributed to the sandbox — vault writes only, no host
+        # filesystem or credential involvement.
         for name in review_writes:
             opt = methods[("ReviewService", name)].options
-            check(opt.Extensions[options.execution_scope] == options.EXECUTION_SCOPE_LOCAL and set(opt.Extensions[options.allowed_caller]) == {options.CALLER_CLASS_LOCAL}, f"ReviewService.{name}: host credential/filesystem operation is not LOCAL-only")
+            if name == "OpenReview":
+                check(opt.Extensions[options.execution_scope] == options.EXECUTION_SCOPE_BOTH, "ReviewService.OpenReview: the workflow's open must be reachable in a sandbox")
+                check(options.CALLER_CLASS_SANDBOX in set(opt.Extensions[options.allowed_caller]), "ReviewService.OpenReview: sandbox callers excluded")
+                check(set(opt.Extensions[options.effect]) == {options.RPC_EFFECT_REPOSITORY_WRITE}, "ReviewService.OpenReview: effects must stay vault-side")
+                check("vault.write" in set(opt.Extensions[options.required_capability]), "ReviewService.OpenReview: missing vault.write capability")
+            else:
+                check(opt.Extensions[options.execution_scope] == options.EXECUTION_SCOPE_LOCAL and set(opt.Extensions[options.allowed_caller]) == {options.CALLER_CLASS_LOCAL}, f"ReviewService.{name}: host credential/filesystem operation is not LOCAL-only")
         for name in ["confirm", "identity", "expected_subject", "expected_review_source_hash"]:
             check(any(f.name == name for f in messages[".atomic.ApproveReviewRequest"].field), f"ApproveReview: missing explicit approval/lease field {name}")
         field("OpenReviewRequest", "subject", "VersionedBytes")
