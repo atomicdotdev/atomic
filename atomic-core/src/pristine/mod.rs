@@ -225,7 +225,10 @@ pub use traits::{
     WorkingCopyMutTxnT, WorkingCopyRecord, WorkingCopyTxnT, WORKING_COPY_RECORD_V1_SIZE,
     WORKING_COPY_RECORD_VERSION,
 };
-pub use txn::{AdjIterator, CachedGraphTxn, InodePreloadTxn, Pristine, ReadTxn, WriteTxn};
+pub use txn::{
+    AdjIterator, CachedGraphTxn, InodePreloadTxn, KgOverlay, KgProjectionTxn, Pristine, ReadTxn,
+    SessionKgProjection, SessionLineage, SessionRows, WriteTxn,
+};
 pub use vault::{
     EmbeddingRecord, GoalSummary, IndexStats, IntentSummary, KgEdge, KgNode, KgQueryResponse,
     KgSubgraph, MemorySummary, SearchResult, SkillSummary, TokenCounts, VaultEntry, VaultEntryType,

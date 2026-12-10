@@ -1837,7 +1837,7 @@ impl Repository {
             ) && txn.kg_writes_enabled()?
                 && txn.project_identity()?.is_some()
             {
-                self.project_view_kg(&mut txn)?;
+                self.project_view_kg(&mut *txn)?;
             }
             if let Some(view) = metadata_target_view(&transition.target) {
                 affected_views.insert(view.to_string());

@@ -2,7 +2,7 @@
 //! DID-checked key cache through the repository boundary.
 
 use super::*;
-use atomic_core::pristine::{KgMutTxnT, KgTxnT};
+use atomic_core::SessionKgProjection as _;
 use atomic_core::{
     kg::{
         iri,
@@ -53,14 +53,14 @@ impl Repository {
 
     pub(super) fn project_attestations_kg(
         &self,
-        txn: &mut atomic_core::WriteTxn<'_>,
+        txn: &mut impl atomic_core::KgProjectionTxn,
     ) -> Result<(), RepositoryError> {
         let project = txn.kg_project()?;
         let local = atomic_identity::IdentityStore::open_default()
             .ok()
             .and_then(|store| store.list().ok())
             .unwrap_or_default();
-        let sessions = txn.kg_session_rows()?;
+        let sessions = txn.session_rows()?;
         for hash in self.change_store.iter_attestations() {
             let hash = hash.map_err(|e| RepositoryError::Database(e.to_string()))?;
             let attestation = self.load_attestation(&hash)?;
