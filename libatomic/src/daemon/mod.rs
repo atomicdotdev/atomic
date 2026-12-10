@@ -55,4 +55,5 @@ pub mod services_sync;
 pub mod services_sync_remote;
 pub mod services_tag;
 pub mod services_triage;
+pub mod services_workflow;
 pub mod state;

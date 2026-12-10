@@ -39,9 +39,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(out.join("atomic_descriptor.bin"), fds.encode_to_vec())?;
     println!("cargo:rerun-if-changed={}", proto_root.display());
 
-    tonic_build::configure()
+    // WorkflowService's report messages mirror, field for field, the reports
+    // `atomic-workflow` computes. They are filled from those reports through
+    // serde (and checked lossless by tests), so they derive it.
+    let mut config = tonic_build::configure()
         .build_client(true)
-        .build_server(true)
-        .compile_fds(fds)?;
+        .build_server(true);
+    for message in WORKFLOW_REPORTS {
+        config = config.type_attribute(
+            format!(".atomic.{message}"),
+            "#[derive(serde::Serialize, serde::Deserialize)] #[serde(default)]",
+        );
+    }
+    config.compile_fds(fds)?;
     Ok(())
 }
+
+/// The messages of `workflow_messages.proto` that carry a report.
+const WORKFLOW_REPORTS: &[&str] = &[
+    "WorkflowTokens",
+    "WorkflowSpend",
+    "WorkflowCoverage",
+    "WorkflowDayUsage",
+    "WorkflowDaySpend",
+    "WorkflowModelUsage",
+    "WorkflowToolUsage",
+    "WorkflowIntentUsage",
+    "WorkflowUsageReport",
+    "WorkflowProgress",
+    "WorkflowContributor",
+    "WorkflowIntentReview",
+    "WorkflowIntentSummary",
+    "WorkflowCriterion",
+    "WorkflowTask",
+    "WorkflowIntentChange",
+    "WorkflowStatusChange",
+    "WorkflowIntentSession",
+    "WorkflowIntentDetail",
+    "WorkflowCondition",
+    "WorkflowOutcome",
+    "WorkflowUnlinked",
+    "WorkflowOutcomeReport",
+    "WorkflowDayCount",
+    "WorkflowDelivery",
+    "WorkflowProjectOverview",
+    "WorkflowOutcomeProject",
+    "WorkflowWorkspaceOutcome",
+    "WorkflowUnlinkedWork",
+    "WorkflowOverview",
+];

@@ -23,6 +23,11 @@ use crate::atomic::{
     QueryGraphRequest, RecordRequest, ReplayVaultEvidenceRequest, ResolveRepositoryRequest,
     StatusRequest, SwitchViewRequest, VerifyAttestationRequest,
 };
+use crate::atomic::{
+    workflow_service_server::WorkflowService, GetWorkflowIntentRequest, GetWorkflowOverviewRequest,
+    GetWorkflowUsageRequest, ListWorkflowIntentsRequest, ListWorkflowOutcomesRequest,
+};
+use crate::daemon::services_workflow::WorkflowImpl;
 use crate::daemon::{
     services::{DaemonImpl, MutationImpl, QueryImpl},
     services_agent::{AttestationImpl, KnowledgeImpl, VaultImpl},
@@ -405,6 +410,55 @@ impl LocalService {
                     state: self.state.clone(),
                 }
                 .get_workflow_snapshot(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.WorkflowService/GetWorkflowUsage" => {
+                let request = decode::<GetWorkflowUsageRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = WorkflowImpl {
+                    state: self.state.clone(),
+                }
+                .get_workflow_usage(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.WorkflowService/ListWorkflowIntents" => {
+                let request = decode::<ListWorkflowIntentsRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = WorkflowImpl {
+                    state: self.state.clone(),
+                }
+                .list_workflow_intents(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.WorkflowService/GetWorkflowIntent" => {
+                let request = decode::<GetWorkflowIntentRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = WorkflowImpl {
+                    state: self.state.clone(),
+                }
+                .get_workflow_intent(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.WorkflowService/ListWorkflowOutcomes" => {
+                let request = decode::<ListWorkflowOutcomesRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = WorkflowImpl {
+                    state: self.state.clone(),
+                }
+                .list_workflow_outcomes(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.WorkflowService/GetWorkflowOverview" => {
+                let request = decode::<GetWorkflowOverviewRequest>(request)?;
+                let response = WorkflowImpl {
+                    state: self.state.clone(),
+                }
+                .get_workflow_overview(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }

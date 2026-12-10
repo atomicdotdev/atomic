@@ -1,0 +1,460 @@
+// atomic-protocol — WorkflowService messages.
+// DRAFT — add-only. Shared primitives live in atomic/common/.
+//
+// A view's workflow as numbers: what its AI work cost, its intents and where
+// each stands, and the business outcomes they count under. Every report is
+// derived from the view's own closure (its vault files and the changes and
+// session turns behind them) and computed by one implementation, so the local
+// daemon and a hosted server answer the same repository identically.
+//
+// Conventions of every message below: a day is "YYYY-MM-DD" (UTC), an
+// instant is RFC 3339 (UTC), money is millionths of a US dollar
+// (`cost_usd_micros`; `cost_usd` is the same amount as a decimal for display),
+// and an `optional` field that is absent was not recorded — it is never a
+// zero or an empty string standing in for "unknown".
+syntax = "proto3";
+
+package atomic;
+
+import "atomic/common/common.proto";
+
+// UTC days, both ends inclusive, as YYYY-MM-DD. An omitted end is unbounded.
+message WorkflowWindow {
+  optional string from = 1;
+  optional string to = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Usage
+// ---------------------------------------------------------------------------
+
+// Token counts as recorded. Cache and reasoning categories can overlap a
+// provider's `total`; do not add the fields to rebuild it.
+message WorkflowTokens {
+  uint64 input = 1;
+  uint64 output = 2;
+  uint64 reasoning = 3;
+  uint64 cache_read = 4;
+  uint64 cache_write = 5;
+  uint64 total = 6;
+}
+
+// Distinct usage records and what they add up to.
+message WorkflowSpend {
+  uint64 records = 1;
+  uint64 cost_usd_micros = 2;
+  double cost_usd = 3;
+  WorkflowTokens tokens = 4;
+}
+
+// How much of the asked-for changes the figures cover.
+message WorkflowCoverage {
+  uint64 changes = 1;
+  uint64 with_usage = 2;
+  uint64 without_usage = 3;
+  uint64 unavailable = 4;
+  uint64 undated_changes = 5;
+  uint64 duplicate_records = 6;
+  uint64 conflicting_records = 7;
+  uint64 records_without_cost = 8;
+  uint64 records_without_tokens = 9;
+}
+
+message WorkflowDayUsage {
+  string date = 1;
+  uint64 changes = 2;
+  uint64 ai_changes = 3;
+  WorkflowSpend usage = 4;
+}
+
+message WorkflowDaySpend {
+  string date = 1;
+  WorkflowSpend usage = 2;
+}
+
+message WorkflowModelUsage {
+  string vendor = 1;
+  string model = 2;
+  WorkflowSpend usage = 3;
+}
+
+message WorkflowToolUsage {
+  string tool = 1;
+  WorkflowSpend usage = 2;
+}
+
+message WorkflowIntentUsage {
+  string uid = 1;
+  string key = 2;
+  string title = 3;
+  WorkflowSpend usage = 4;
+}
+
+message WorkflowUsageReport {
+  string view = 1;
+  optional string from = 2;
+  optional string to = 3;
+  WorkflowSpend total = 4;
+  WorkflowCoverage coverage = 5;
+  repeated WorkflowDayUsage by_day = 6;
+  // Highest cost first.
+  repeated WorkflowModelUsage by_model = 7;
+  repeated WorkflowToolUsage by_tool = 8;
+  // A record whose changes serve two intents counts for both, so these rows
+  // can add up to more than `total`.
+  repeated WorkflowIntentUsage by_intent = 9;
+  // Usage on changes that are evidence for no intent.
+  WorkflowSpend unattributed = 10;
+}
+
+// ---------------------------------------------------------------------------
+// Intents
+// ---------------------------------------------------------------------------
+
+message WorkflowProgress {
+  uint64 total = 1;
+  uint64 done = 2;
+}
+
+// Someone, or an agent working for someone, who recorded changes for an intent.
+message WorkflowContributor {
+  string name = 1;
+  optional string agent = 2;
+  uint64 changes = 3;
+}
+
+// A review of an intent: itself an intent of kind `review`.
+message WorkflowIntentReview {
+  string uid = 1;
+  string key = 2;
+  string title = 3;
+  string status = 4;
+  optional string reviewer = 5;
+  optional string signed_by = 6;
+  // Whether the review and the work were signed by different identities.
+  optional bool independent = 7;
+  WorkflowProgress criteria = 8;
+  optional string status_since = 9;
+}
+
+message WorkflowIntentSummary {
+  string uid = 1;
+  // Display key, for example `ATOM-12`.
+  string key = 2;
+  string title = 3;
+  // `backlog`, `todo`, `in_progress`, `needs-review`, `done` or `icebox`.
+  string status = 4;
+  // `feature`, `bug`, `chore`, `review` or `remediation`.
+  string kind = 5;
+  optional string priority = 6;
+  optional string assignee = 7;
+  optional string created_by = 8;
+  optional string owner = 9;
+  repeated WorkflowContributor contributors = 10;
+  repeated string labels = 11;
+  repeated string blocked_by = 12;
+  bool blocked = 13;
+  // The business outcome this intent counts under.
+  optional string outcome = 14;
+  optional string signed_by = 15;
+  // `reviewed`, `in_review` or `none`.
+  string review = 16;
+  repeated WorkflowIntentReview reviews = 17;
+  // The view this intent's state was read from, when it is not the one asked for.
+  optional string state_from_view = 18;
+  optional string view = 19;
+  optional string first_recorded_at = 20;
+  optional string last_recorded_at = 21;
+  optional string status_since = 22;
+  WorkflowProgress criteria = 23;
+  WorkflowProgress tasks = 24;
+  uint64 changes = 25;
+  uint64 reviewed_changes = 26;
+  uint64 sessions = 27;
+  WorkflowSpend usage = 28;
+  WorkflowSpend usage_in_period = 29;
+}
+
+message WorkflowCriterion {
+  string id = 1;
+  string text = 2;
+  optional string status = 3;
+  optional string verified_by = 4;
+  optional string evidence = 5;
+}
+
+message WorkflowTask {
+  string id = 1;
+  string text = 2;
+  optional string status = 3;
+}
+
+message WorkflowIntentChange {
+  string hash = 1;
+  string message = 2;
+  optional string recorded_at = 3;
+  repeated string authors = 4;
+  // Why the change is evidence: `session`, `declared`, `recorded`.
+  repeated string links = 5;
+  bool in_view = 6;
+  bool reviewed = 7;
+  WorkflowSpend usage = 8;
+}
+
+message WorkflowStatusChange {
+  string status = 1;
+  optional string at = 2;
+  string change = 3;
+}
+
+message WorkflowIntentSession {
+  string id = 1;
+  optional string status = 2;
+  uint64 turns = 3;
+  optional string first_turn_at = 4;
+  optional string last_turn_at = 5;
+  uint64 changes = 6;
+  repeated string tools = 7;
+  repeated string models = 8;
+  repeated string authors = 9;
+  WorkflowSpend usage = 10;
+}
+
+message WorkflowIntentDetail {
+  WorkflowIntentSummary intent = 1;
+  string body = 2;
+  repeated string goals = 3;
+  repeated WorkflowCriterion criteria = 4;
+  repeated WorkflowTask tasks = 5;
+  repeated WorkflowStatusChange status_history = 6;
+  repeated WorkflowIntentChange changes = 7;
+  repeated WorkflowIntentSession sessions = 8;
+}
+
+// ---------------------------------------------------------------------------
+// Outcomes
+// ---------------------------------------------------------------------------
+
+// One thing that must hold for an outcome to count as done.
+message WorkflowCondition {
+  string text = 1;
+  bool met = 2;
+  optional string met_at = 3;
+  optional string met_by = 4;
+}
+
+message WorkflowOutcome {
+  string id = 1;
+  string title = 2;
+  string description = 3;
+  optional string owner = 4;
+  optional string status = 5;
+  optional string started_at = 6;
+  repeated WorkflowCondition conditions = 7;
+  bool accepted = 8;
+  // Uids of the intents that count under this outcome.
+  repeated string intents = 9;
+  // Uids of intents that name it second.
+  repeated string related_intents = 10;
+  map<string, uint64> intents_by_status = 11;
+  uint64 unreviewed_intents = 12;
+  // Inside the requested days. The outcomes and `unlinked` are parts of one
+  // total: every usage record some intent explains is in exactly one of them.
+  WorkflowSpend usage = 13;
+  WorkflowSpend usage_all_time = 14;
+  repeated WorkflowDaySpend by_day = 15;
+  repeated WorkflowModelUsage by_model = 16;
+  repeated WorkflowDaySpend by_day_all_time = 17;
+  optional uint64 budget_usd_micros = 18;
+  optional string due = 19;
+}
+
+// Work that names no outcome.
+message WorkflowUnlinked {
+  repeated string intents = 1;
+  map<string, uint64> intents_by_status = 2;
+  WorkflowSpend usage = 3;
+  WorkflowSpend usage_all_time = 4;
+}
+
+message WorkflowOutcomeReport {
+  string view = 1;
+  // By spend, largest first.
+  repeated WorkflowOutcome outcomes = 2;
+  WorkflowUnlinked unlinked = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Overview: several repositories side by side, and their sums
+// ---------------------------------------------------------------------------
+
+message WorkflowDayCount {
+  string date = 1;
+  uint64 count = 2;
+}
+
+message WorkflowDelivery {
+  uint64 completed = 1;
+  repeated WorkflowDayCount completed_by_day = 2;
+  optional uint64 waiting_review_at_start = 3;
+}
+
+// One repository of the overview, under the key the caller gave it.
+message WorkflowProjectOverview {
+  string slug = 1;
+  string name = 2;
+  string view = 3;
+  // False when the repository could not be read; its numbers are then empty
+  // and it is not part of the totals.
+  bool available = 4;
+  WorkflowSpend usage = 5;
+  WorkflowSpend usage_merged = 6;
+  WorkflowSpend unattributed = 7;
+  repeated WorkflowDaySpend by_day = 8;
+  repeated WorkflowModelUsage by_model = 9;
+  uint64 changes = 10;
+  uint64 ai_changes = 11;
+  map<string, uint64> intents_by_status = 12;
+  uint64 waiting_review = 13;
+  uint64 completed = 14;
+}
+
+// One repository's share of an outcome.
+message WorkflowOutcomeProject {
+  string slug = 1;
+  map<string, uint64> intents_by_status = 2;
+  uint64 unreviewed_intents = 3;
+  WorkflowSpend usage = 4;
+  WorkflowSpend usage_all_time = 5;
+}
+
+// An outcome across repositories: goals with the same id are one outcome.
+message WorkflowWorkspaceOutcome {
+  string id = 1;
+  string title = 2;
+  string description = 3;
+  optional string owner = 4;
+  optional string status = 5;
+  optional string started_at = 6;
+  repeated WorkflowCondition conditions = 7;
+  bool accepted = 8;
+  repeated WorkflowOutcomeProject projects = 9;
+  map<string, uint64> intents_by_status = 10;
+  uint64 unreviewed_intents = 11;
+  WorkflowSpend usage = 12;
+  WorkflowSpend usage_all_time = 13;
+  repeated WorkflowDaySpend by_day = 14;
+  repeated WorkflowModelUsage by_model = 15;
+  repeated WorkflowDaySpend by_day_all_time = 16;
+  optional uint64 budget_usd_micros = 17;
+  optional string due = 18;
+  // The repository whose goal file the description above was read from.
+  string described_in = 19;
+  // The other repositories whose goal file says something else.
+  repeated string described_differently_in = 20;
+}
+
+message WorkflowUnlinkedWork {
+  uint64 intents = 1;
+  WorkflowSpend usage = 2;
+  WorkflowSpend usage_all_time = 3;
+}
+
+message WorkflowOverview {
+  optional string from = 1;
+  optional string to = 2;
+  // AI usage of the available repositories: all recorded work, merged or not.
+  WorkflowSpend total = 3;
+  // Of that, work already in the repositories' default views.
+  WorkflowSpend merged = 4;
+  repeated WorkflowDaySpend by_day = 5;
+  repeated WorkflowModelUsage by_model = 6;
+  repeated WorkflowToolUsage by_tool = 7;
+  WorkflowDelivery delivery = 8;
+  repeated WorkflowProjectOverview projects = 9;
+  repeated WorkflowWorkspaceOutcome outcomes = 10;
+  WorkflowUnlinkedWork unlinked = 11;
+  uint64 unavailable_projects = 12;
+  // Repositories named in the request that the caller may not read. They are
+  // in no list and no total above; only their number is told.
+  uint64 restricted_projects = 13;
+}
+
+// ---------------------------------------------------------------------------
+// Requests and responses
+// ---------------------------------------------------------------------------
+
+message GetWorkflowUsageRequest {
+  RepositoryRef repository = 1;
+  // Omitted: the working copy's desired view locally, the project's default
+  // view on a hosted server.
+  ViewRef view = 2;
+  WorkflowWindow window = 3;
+  // Also count the changes a draft view inherits from its parents.
+  bool include_inherited = 4;
+}
+message GetWorkflowUsageResponse {
+  WorkflowUsageReport report = 1;
+}
+
+message ListWorkflowIntentsRequest {
+  RepositoryRef repository = 1;
+  ViewRef view = 2;
+  // The days `usage_in_period` of each intent covers.
+  WorkflowWindow window = 3;
+  // Keep one status only ("all" or omitted keeps every status).
+  optional string status = 4;
+  // Keep the intents that count under one outcome (its id).
+  optional string outcome = 5;
+  // Read each intent, goal and review from the view that holds its newest
+  // version, so work not yet in `view` shows its real state.
+  bool all_views = 6;
+}
+message ListWorkflowIntentsResponse {
+  // The view answered for.
+  string view = 1;
+  // By display key.
+  repeated WorkflowIntentSummary intents = 2;
+}
+
+message GetWorkflowIntentRequest {
+  RepositoryRef repository = 1;
+  ViewRef view = 2;
+  WorkflowWindow window = 3;
+  // The intent's uid or its display key.
+  string intent = 4;
+  bool all_views = 5;
+}
+message GetWorkflowIntentResponse {
+  string view = 1;
+  WorkflowIntentDetail intent = 2;
+}
+
+message ListWorkflowOutcomesRequest {
+  RepositoryRef repository = 1;
+  ViewRef view = 2;
+  WorkflowWindow window = 3;
+  bool all_views = 4;
+}
+message ListWorkflowOutcomesResponse {
+  WorkflowOutcomeReport report = 1;
+}
+
+// One repository to put in an overview.
+message WorkflowOverviewRepository {
+  RepositoryRef repository = 1;
+  // The caller's own handle for the repository (for a hosted project, its
+  // slug). The answer names the repository by it and orders by it; it must be
+  // unique within the request.
+  string key = 2;
+  // A display name; the key when omitted.
+  optional string name = 3;
+}
+message GetWorkflowOverviewRequest {
+  // At most 200.
+  repeated WorkflowOverviewRepository repositories = 1;
+  WorkflowWindow window = 2;
+}
+message GetWorkflowOverviewResponse {
+  WorkflowOverview overview = 1;
+}
