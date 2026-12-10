@@ -55,7 +55,7 @@ pub(super) fn doc(uid: &str, frontmatter: serde_json::Value) -> (String, VaultDo
 /// `swift-meadow-a3f2` is a goal as Atomic's tools start one: a work
 /// session, not marked as an outcome. W1 and W3 were worked on in it. W3
 /// also names `gone`, a goal no file describes.
-fn model() -> WorkflowModel {
+fn model() -> InsightsModel {
     model_with(Vec::new(), Vec::new(), Vec::new())
 }
 
@@ -72,7 +72,7 @@ pub(super) fn model_with(
     more_nodes: Vec<KgNode>,
     more_edges: Vec<KgEdge>,
     more_docs: Vec<(String, VaultDoc)>,
-) -> WorkflowModel {
+) -> InsightsModel {
     let mut snapshot = WorkflowSnapshot {
         generation: 0,
         ontology_version: "test",
@@ -187,7 +187,7 @@ pub(super) fn model_with(
         ]
         .map(|(uid, did)| (uid.to_string(), did.to_string())),
     );
-    WorkflowModel::derive(&ModelInputs {
+    InsightsModel::derive(&ModelInputs {
         view: "main",
         view_changes: &[],
         snapshot: &snapshot,

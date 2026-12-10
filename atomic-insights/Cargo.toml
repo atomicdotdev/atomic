@@ -1,5 +1,5 @@
 [package]
-name = "atomic-workflow"
+name = "atomic-insights"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

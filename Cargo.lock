@@ -416,6 +416,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-insights"
+version = "0.23.0"
+dependencies = [
+ "atomic-core",
+ "atomic-repository",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tracing",
+ "utoipa",
+]
+
+[[package]]
 name = "atomic-objects"
 version = "0.23.0"
 dependencies = [
@@ -568,20 +582,6 @@ dependencies = [
  "getrandom 0.2.17",
  "serde_json",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "atomic-workflow"
-version = "0.23.0"
-dependencies = [
- "atomic-core",
- "atomic-repository",
- "chrono",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
- "utoipa",
 ]
 
 [[package]]
@@ -2304,11 +2304,11 @@ dependencies = [
  "atomic-canonical",
  "atomic-core",
  "atomic-identity",
+ "atomic-insights",
  "atomic-objects",
  "atomic-remote",
  "atomic-repository",
  "atomic-semantic",
- "atomic-workflow",
  "axum",
  "blake3",
  "bytes",

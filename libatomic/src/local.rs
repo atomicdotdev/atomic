@@ -24,10 +24,10 @@ use crate::atomic::{
     StatusRequest, SwitchViewRequest, VerifyAttestationRequest,
 };
 use crate::atomic::{
-    workflow_service_server::WorkflowService, GetWorkflowIntentRequest, GetWorkflowOverviewRequest,
-    GetWorkflowUsageRequest, ListWorkflowIntentsRequest, ListWorkflowOutcomesRequest,
+    insights_service_server::InsightsService, GetInsightsIntentRequest, GetInsightsOverviewRequest,
+    GetInsightsUsageRequest, ListInsightsIntentsRequest, ListInsightsOutcomesRequest,
 };
-use crate::daemon::services_workflow::WorkflowImpl;
+use crate::daemon::services_insights::InsightsImpl;
 use crate::daemon::{
     services::{DaemonImpl, MutationImpl, QueryImpl},
     services_agent::{AttestationImpl, KnowledgeImpl, VaultImpl},
@@ -413,52 +413,52 @@ impl LocalService {
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.WorkflowService/GetWorkflowUsage" => {
-                let request = decode::<GetWorkflowUsageRequest>(request)?;
+            "/atomic.InsightsService/GetInsightsUsage" => {
+                let request = decode::<GetInsightsUsageRequest>(request)?;
                 require_repository(&request.repository)?;
-                let response = WorkflowImpl {
+                let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .get_workflow_usage(Request::new(request))
+                .get_insights_usage(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.WorkflowService/ListWorkflowIntents" => {
-                let request = decode::<ListWorkflowIntentsRequest>(request)?;
+            "/atomic.InsightsService/ListInsightsIntents" => {
+                let request = decode::<ListInsightsIntentsRequest>(request)?;
                 require_repository(&request.repository)?;
-                let response = WorkflowImpl {
+                let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .list_workflow_intents(Request::new(request))
+                .list_insights_intents(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.WorkflowService/GetWorkflowIntent" => {
-                let request = decode::<GetWorkflowIntentRequest>(request)?;
+            "/atomic.InsightsService/GetInsightsIntent" => {
+                let request = decode::<GetInsightsIntentRequest>(request)?;
                 require_repository(&request.repository)?;
-                let response = WorkflowImpl {
+                let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .get_workflow_intent(Request::new(request))
+                .get_insights_intent(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.WorkflowService/ListWorkflowOutcomes" => {
-                let request = decode::<ListWorkflowOutcomesRequest>(request)?;
+            "/atomic.InsightsService/ListInsightsOutcomes" => {
+                let request = decode::<ListInsightsOutcomesRequest>(request)?;
                 require_repository(&request.repository)?;
-                let response = WorkflowImpl {
+                let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .list_workflow_outcomes(Request::new(request))
+                .list_insights_outcomes(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
-            "/atomic.WorkflowService/GetWorkflowOverview" => {
-                let request = decode::<GetWorkflowOverviewRequest>(request)?;
-                let response = WorkflowImpl {
+            "/atomic.InsightsService/GetInsightsOverview" => {
+                let request = decode::<GetInsightsOverviewRequest>(request)?;
+                let response = InsightsImpl {
                     state: self.state.clone(),
                 }
-                .get_workflow_overview(Request::new(request))
+                .get_insights_overview(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }

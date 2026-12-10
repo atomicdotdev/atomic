@@ -31,7 +31,7 @@ use atomic_repository::{vault_entry_for_file, Repository, ViewEntryKind, Workflo
 use super::graph::{is_a, meta_str, Graph};
 use super::history::StatusPoint;
 use super::latest::{latest_vault_files, Latest};
-use super::model::{ModelError, ModelInputs, VaultDoc, WorkflowModel};
+use super::model::{InsightsModel, ModelError, ModelInputs, VaultDoc};
 use super::outcomes::{conditions_of, ticked_since, ChecklistPoint, GoalDoc};
 use super::reviews::split_reviews;
 use super::vault_file::{scalar, split_front_matter};
@@ -416,7 +416,7 @@ pub fn build_model(
     repo: &Repository,
     view: &str,
     include_inherited: bool,
-) -> Result<WorkflowModel, BuildError> {
+) -> Result<InsightsModel, BuildError> {
     build(repo, view, include_inherited, false)
 }
 
@@ -425,7 +425,7 @@ pub fn build_model(
 /// that is not merged into `view` yet shows its real state.
 ///
 /// [`latest`]: super::latest
-pub fn build_model_all_views(repo: &Repository, view: &str) -> Result<WorkflowModel, BuildError> {
+pub fn build_model_all_views(repo: &Repository, view: &str) -> Result<InsightsModel, BuildError> {
     build(repo, view, false, true)
 }
 
@@ -434,7 +434,7 @@ fn build(
     view: &str,
     include_inherited: bool,
     all_views: bool,
-) -> Result<WorkflowModel, BuildError> {
+) -> Result<InsightsModel, BuildError> {
     let exists = repo
         .view_exists(view)
         .map_err(|e| BuildError::Repository(format!("look up view {view}: {e}")))?;
@@ -527,7 +527,7 @@ fn build(
         dated_goals(repo, view, &snapshot, goal_docs(&vault)).map_err(BuildError::Repository)?;
     let signers = intent_signers(&vault);
 
-    Ok(WorkflowModel::derive(&ModelInputs {
+    Ok(InsightsModel::derive(&ModelInputs {
         view,
         view_changes: &view_changes,
         snapshot: &snapshot,

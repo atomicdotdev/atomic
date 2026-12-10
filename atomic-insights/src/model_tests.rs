@@ -11,8 +11,8 @@ fn derive(
     docs: &BTreeMap<String, VaultDoc>,
     reviewed: &[&str],
     status_points: &BTreeMap<String, Vec<StatusPoint>>,
-) -> Result<WorkflowModel, ModelError> {
-    WorkflowModel::derive(&ModelInputs {
+) -> Result<InsightsModel, ModelError> {
+    InsightsModel::derive(&ModelInputs {
         view: "main",
         view_changes,
         snapshot,
@@ -126,7 +126,7 @@ fn linked() -> WorkflowSnapshot {
     )
 }
 
-fn model(view_changes: &[&str]) -> WorkflowModel {
+fn model(view_changes: &[&str]) -> InsightsModel {
     let frontmatter = serde_json::json!({
         "title": "Ship billing export", "status": "in_progress", "priority": "high",
         "assignee": "dana", "created_by": "lee", "view": "feature-x",

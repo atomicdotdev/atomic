@@ -73,7 +73,7 @@ pub struct ModelInputs<'a> {
 
 /// A view's workflow, ready to answer the read API.
 #[derive(Debug, Clone)]
-pub struct WorkflowModel {
+pub struct InsightsModel {
     view: String,
     /// Every change the project has pushed, by hash.
     changes: BTreeMap<String, ChangeFacts>,
@@ -94,7 +94,7 @@ pub enum ModelError {
     Usage(#[from] UsageError),
 }
 
-impl WorkflowModel {
+impl InsightsModel {
     /// Derive the model of one view.
     pub fn derive(inputs: &ModelInputs<'_>) -> Result<Self, ModelError> {
         let graph = Graph::new(&inputs.snapshot.nodes, &inputs.snapshot.edges);

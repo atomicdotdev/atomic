@@ -1,4 +1,4 @@
-//! WorkflowService through the local service: the reports a view gives, and
+//! InsightsService through the local service: the reports a view gives, and
 //! that asking for them writes nothing.
 
 // `tonic::Status` is what the service returns; the tests hand it on as is.
@@ -104,9 +104,9 @@ async fn resolve(service: &LocalService, path: &Path) -> proto::RepositoryRef {
     .unwrap()
 }
 
-fn november(day: u32) -> Option<proto::WorkflowWindow> {
+fn november(day: u32) -> Option<proto::InsightsWindow> {
     let day = format!("2026-11-{day:02}");
-    Some(proto::WorkflowWindow {
+    Some(proto::InsightsWindow {
         from: Some(day.clone()),
         to: Some(day),
     })
@@ -124,10 +124,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
 
-    let usage: proto::GetWorkflowUsageResponse = call(
+    let usage: proto::GetInsightsUsageResponse = call(
         &service,
-        "/atomic.WorkflowService/GetWorkflowUsage",
-        &proto::GetWorkflowUsageRequest {
+        "/atomic.InsightsService/GetInsightsUsage",
+        &proto::GetInsightsUsageRequest {
             repository: repository.clone(),
             ..Default::default()
         },
@@ -141,10 +141,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(total.tokens.unwrap().input, 1000);
 
     // The window is honoured: nothing was spent the day before.
-    let before: proto::GetWorkflowUsageResponse = call(
+    let before: proto::GetInsightsUsageResponse = call(
         &service,
-        "/atomic.WorkflowService/GetWorkflowUsage",
-        &proto::GetWorkflowUsageRequest {
+        "/atomic.InsightsService/GetInsightsUsage",
+        &proto::GetInsightsUsageRequest {
             repository: repository.clone(),
             window: november(9),
             ..Default::default()
@@ -156,10 +156,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(report.total.unwrap().cost_usd_micros, 0);
     assert_eq!(report.from.as_deref(), Some("2026-11-09"));
 
-    let intents: proto::ListWorkflowIntentsResponse = call(
+    let intents: proto::ListInsightsIntentsResponse = call(
         &service,
-        "/atomic.WorkflowService/ListWorkflowIntents",
-        &proto::ListWorkflowIntentsRequest {
+        "/atomic.InsightsService/ListInsightsIntents",
+        &proto::ListInsightsIntentsRequest {
             repository: repository.clone(),
             ..Default::default()
         },
@@ -175,10 +175,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(intent.outcome, None);
     assert_eq!(intent.usage.as_ref().unwrap().cost_usd_micros, 1_250_000);
 
-    let one: proto::GetWorkflowIntentResponse = call(
+    let one: proto::GetInsightsIntentResponse = call(
         &service,
-        "/atomic.WorkflowService/GetWorkflowIntent",
-        &proto::GetWorkflowIntentRequest {
+        "/atomic.InsightsService/GetInsightsIntent",
+        &proto::GetInsightsIntentRequest {
             repository: repository.clone(),
             intent: key.clone(),
             ..Default::default()
@@ -191,10 +191,10 @@ async fn a_view_s_usage_intents_and_outcomes_are_read_through_the_service() {
     assert_eq!(detail.changes.len(), 1, "the change that recorded it");
     assert!(detail.changes[0].usage.is_some());
 
-    let outcomes: proto::ListWorkflowOutcomesResponse = call(
+    let outcomes: proto::ListInsightsOutcomesResponse = call(
         &service,
-        "/atomic.WorkflowService/ListWorkflowOutcomes",
-        &proto::ListWorkflowOutcomesRequest {
+        "/atomic.InsightsService/ListInsightsOutcomes",
+        &proto::ListInsightsOutcomesRequest {
             repository,
             ..Default::default()
         },
@@ -221,10 +221,10 @@ async fn a_view_is_named_by_name_or_id_and_never_guessed() {
         let service = &service;
         let repository = repository.clone();
         async move {
-            call::<_, proto::GetWorkflowUsageResponse>(
+            call::<_, proto::GetInsightsUsageResponse>(
                 service,
-                "/atomic.WorkflowService/GetWorkflowUsage",
-                &proto::GetWorkflowUsageRequest {
+                "/atomic.InsightsService/GetInsightsUsage",
+                &proto::GetInsightsUsageRequest {
                     repository,
                     view,
                     ..Default::default()
@@ -293,12 +293,12 @@ async fn what_cannot_be_answered_says_why() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
 
-    let bad_day = call::<_, proto::GetWorkflowUsageResponse>(
+    let bad_day = call::<_, proto::GetInsightsUsageResponse>(
         &service,
-        "/atomic.WorkflowService/GetWorkflowUsage",
-        &proto::GetWorkflowUsageRequest {
+        "/atomic.InsightsService/GetInsightsUsage",
+        &proto::GetInsightsUsageRequest {
             repository: repository.clone(),
-            window: Some(proto::WorkflowWindow {
+            window: Some(proto::InsightsWindow {
                 from: Some("yesterday".into()),
                 to: None,
             }),
@@ -309,10 +309,10 @@ async fn what_cannot_be_answered_says_why() {
     .unwrap_err();
     assert_eq!(bad_day.code(), tonic::Code::InvalidArgument);
 
-    let unknown_intent = call::<_, proto::GetWorkflowIntentResponse>(
+    let unknown_intent = call::<_, proto::GetInsightsIntentResponse>(
         &service,
-        "/atomic.WorkflowService/GetWorkflowIntent",
-        &proto::GetWorkflowIntentRequest {
+        "/atomic.InsightsService/GetInsightsIntent",
+        &proto::GetInsightsIntentRequest {
             repository,
             intent: "NOPE-1".into(),
             ..Default::default()
@@ -333,7 +333,7 @@ async fn an_overview_puts_repositories_side_by_side() {
     seeded(first.path());
     seeded(second.path());
     let service = LocalService::new();
-    let source = |repository: proto::RepositoryRef, key: &str| proto::WorkflowOverviewRepository {
+    let source = |repository: proto::RepositoryRef, key: &str| proto::InsightsOverviewRepository {
         repository: Some(repository),
         key: key.into(),
         name: None,
@@ -346,10 +346,10 @@ async fn an_overview_puts_repositories_side_by_side() {
         workspace_id: None,
     };
 
-    let response: proto::GetWorkflowOverviewResponse = call(
+    let response: proto::GetInsightsOverviewResponse = call(
         &service,
-        "/atomic.WorkflowService/GetWorkflowOverview",
-        &proto::GetWorkflowOverviewRequest {
+        "/atomic.InsightsService/GetInsightsOverview",
+        &proto::GetInsightsOverviewRequest {
             repositories: vec![
                 source(one.clone(), "web"),
                 source(two, "api"),
@@ -372,10 +372,10 @@ async fn an_overview_puts_repositories_side_by_side() {
     assert!(listed.contains(&("gone", false)));
     assert_eq!(overview.unavailable_projects, 1);
 
-    let twice = call::<_, proto::GetWorkflowOverviewResponse>(
+    let twice = call::<_, proto::GetInsightsOverviewResponse>(
         &service,
-        "/atomic.WorkflowService/GetWorkflowOverview",
-        &proto::GetWorkflowOverviewRequest {
+        "/atomic.InsightsService/GetInsightsOverview",
+        &proto::GetInsightsOverviewRequest {
             repositories: vec![source(one.clone(), "web"), source(one, "web")],
             window: None,
         },
@@ -406,10 +406,10 @@ async fn reading_a_view_s_workflow_leaves_the_repository_as_it_was() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
     for all_views in [false, true] {
-        call::<_, proto::ListWorkflowIntentsResponse>(
+        call::<_, proto::ListInsightsIntentsResponse>(
             &service,
-            "/atomic.WorkflowService/ListWorkflowIntents",
-            &proto::ListWorkflowIntentsRequest {
+            "/atomic.InsightsService/ListInsightsIntents",
+            &proto::ListInsightsIntentsRequest {
                 repository: repository.clone(),
                 all_views,
                 ..Default::default()
@@ -462,47 +462,47 @@ fn message_fields(name: &str) -> Vec<String> {
 /// a field one side lacks would be dropped or left empty without a word.
 #[test]
 fn every_report_field_has_its_message_field() {
-    let usage = include_str!("../../atomic-workflow/src/usage.rs");
-    let intents = include_str!("../../atomic-workflow/src/intents.rs");
-    let outcomes = include_str!("../../atomic-workflow/src/outcomes.rs");
-    let delivery = include_str!("../../atomic-workflow/src/delivery.rs");
-    let overview = include_str!("../../atomic-workflow/src/overview.rs");
-    let overview_outcome = include_str!("../../atomic-workflow/src/overview_outcome.rs");
+    let usage = include_str!("../../atomic-insights/src/usage.rs");
+    let intents = include_str!("../../atomic-insights/src/intents.rs");
+    let outcomes = include_str!("../../atomic-insights/src/outcomes.rs");
+    let delivery = include_str!("../../atomic-insights/src/delivery.rs");
+    let overview = include_str!("../../atomic-insights/src/overview.rs");
+    let overview_outcome = include_str!("../../atomic-insights/src/overview_outcome.rs");
     let pairs = [
-        (usage, "Tokens", "WorkflowTokens"),
-        (usage, "Spend", "WorkflowSpend"),
-        (usage, "Coverage", "WorkflowCoverage"),
-        (usage, "DayUsage", "WorkflowDayUsage"),
-        (usage, "DaySpend", "WorkflowDaySpend"),
-        (usage, "ModelUsage", "WorkflowModelUsage"),
-        (usage, "ToolUsage", "WorkflowToolUsage"),
-        (usage, "IntentUsage", "WorkflowIntentUsage"),
-        (usage, "UsageReport", "WorkflowUsageReport"),
-        (intents, "Progress", "WorkflowProgress"),
-        (intents, "Contributor", "WorkflowContributor"),
-        (intents, "IntentReview", "WorkflowIntentReview"),
-        (intents, "IntentSummary", "WorkflowIntentSummary"),
-        (intents, "Criterion", "WorkflowCriterion"),
-        (intents, "Task", "WorkflowTask"),
-        (intents, "IntentChange", "WorkflowIntentChange"),
-        (intents, "StatusChange", "WorkflowStatusChange"),
-        (intents, "IntentSession", "WorkflowIntentSession"),
-        (intents, "IntentDetail", "WorkflowIntentDetail"),
-        (outcomes, "Condition", "WorkflowCondition"),
-        (outcomes, "Outcome", "WorkflowOutcome"),
-        (outcomes, "Unlinked", "WorkflowUnlinked"),
-        (outcomes, "OutcomeReport", "WorkflowOutcomeReport"),
-        (delivery, "DayCount", "WorkflowDayCount"),
-        (delivery, "Delivery", "WorkflowDelivery"),
-        (overview, "ProjectOverview", "WorkflowProjectOverview"),
-        (overview_outcome, "OutcomeProject", "WorkflowOutcomeProject"),
+        (usage, "Tokens", "InsightsTokens"),
+        (usage, "Spend", "InsightsSpend"),
+        (usage, "Coverage", "InsightsCoverage"),
+        (usage, "DayUsage", "InsightsDayUsage"),
+        (usage, "DaySpend", "InsightsDaySpend"),
+        (usage, "ModelUsage", "InsightsModelUsage"),
+        (usage, "ToolUsage", "InsightsToolUsage"),
+        (usage, "IntentUsage", "InsightsIntentUsage"),
+        (usage, "UsageReport", "InsightsUsageReport"),
+        (intents, "Progress", "InsightsProgress"),
+        (intents, "Contributor", "InsightsContributor"),
+        (intents, "IntentReview", "InsightsIntentReview"),
+        (intents, "IntentSummary", "InsightsIntentSummary"),
+        (intents, "Criterion", "InsightsCriterion"),
+        (intents, "Task", "InsightsTask"),
+        (intents, "IntentChange", "InsightsIntentChange"),
+        (intents, "StatusChange", "InsightsStatusChange"),
+        (intents, "IntentSession", "InsightsIntentSession"),
+        (intents, "IntentDetail", "InsightsIntentDetail"),
+        (outcomes, "Condition", "InsightsCondition"),
+        (outcomes, "Outcome", "InsightsOutcome"),
+        (outcomes, "Unlinked", "InsightsUnlinked"),
+        (outcomes, "OutcomeReport", "InsightsOutcomeReport"),
+        (delivery, "DayCount", "InsightsDayCount"),
+        (delivery, "Delivery", "InsightsDelivery"),
+        (overview, "ProjectOverview", "InsightsProjectOverview"),
+        (overview_outcome, "OutcomeProject", "InsightsOutcomeProject"),
         (
             overview_outcome,
             "WorkspaceOutcome",
-            "WorkflowWorkspaceOutcome",
+            "InsightsWorkspaceOutcome",
         ),
-        (overview, "UnlinkedWork", "WorkflowUnlinkedWork"),
-        (overview, "WorkspaceOverview", "WorkflowOverview"),
+        (overview, "UnlinkedWork", "InsightsUnlinkedWork"),
+        (overview, "WorkspaceOverview", "InsightsOverview"),
     ];
     for (source, report, message) in pairs {
         let mut of_report = struct_fields(source, report);

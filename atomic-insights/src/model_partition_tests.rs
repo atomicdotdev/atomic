@@ -7,7 +7,7 @@ use super::outcome_tests::{doc, implements, intent, intent_id, model_with};
 use super::*;
 
 /// What the outcomes and the work that names none add up to inside `window`.
-fn parts_in(model: &WorkflowModel, window: Window) -> u64 {
+fn parts_in(model: &InsightsModel, window: Window) -> u64 {
     let report = model.outcomes(window).unwrap();
     report
         .outcomes
@@ -17,12 +17,12 @@ fn parts_in(model: &WorkflowModel, window: Window) -> u64 {
         + report.unlinked.usage.cost_usd_micros
 }
 
-fn parts(model: &WorkflowModel) -> u64 {
+fn parts(model: &InsightsModel) -> u64 {
     parts_in(model, Window::default())
 }
 
 /// What the project's own total says some intent explains inside `window`.
-fn explained(model: &WorkflowModel, window: Window) -> u64 {
+fn explained(model: &InsightsModel, window: Window) -> u64 {
     let usage = model.usage_all_views(window).unwrap();
     usage.total.cost_usd_micros - usage.unattributed.cost_usd_micros
 }

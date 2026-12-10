@@ -126,7 +126,7 @@ impl ProjectNumbers {
     /// One repository's numbers inside `window`, from the model of its
     /// default view built across views (each intent as the view holding its
     /// newest version has it).
-    pub fn of(model: &super::model::WorkflowModel, window: Window) -> Result<Self, UsageError> {
+    pub fn of(model: &super::model::InsightsModel, window: Window) -> Result<Self, UsageError> {
         Ok(Self {
             usage: model.usage_all_views(window)?,
             merged: model.usage(window)?.total,

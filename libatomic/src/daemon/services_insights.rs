@@ -1,24 +1,24 @@
-//! WorkflowService handlers — a view's workflow as numbers.
+//! InsightsService handlers — a view's workflow as numbers.
 //!
-//! The reports come from `atomic-workflow`, the one implementation of them.
+//! The reports come from `atomic-insights`, the one implementation of them.
 //! This file is the service's two halves: the answers, built from a
-//! [`WorkflowModel`] and a request ([`usage_response`] and its siblings), and
+//! [`InsightsModel`] and a request ([`usage_response`] and its siblings), and
 //! the local daemon's way of getting that model (resolve the repository,
 //! build the view's model in memory). A hosted server reaches its
 //! repositories and authorizes its callers differently, then gives the same
 //! answer functions its model — which is what makes the methods BOTH.
 //!
-//! The report messages mirror `atomic-workflow`'s reports field for field
-//! and are filled from them through serde; `tests/workflow_service_test.rs`
+//! The report messages mirror `atomic-insights`'s reports field for field
+//! and are filled from them through serde; `tests/insights_service_test.rs`
 //! checks that nothing a report says is lost on the way.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use atomic_workflow::model::WorkflowModel;
-use atomic_workflow::overview::{overview, ProjectNumbers, ProjectPart};
-use atomic_workflow::read_model::{build_model, build_model_all_views, BuildError};
-use atomic_workflow::usage::Window;
+use atomic_insights::model::InsightsModel;
+use atomic_insights::overview::{overview, ProjectNumbers, ProjectPart};
+use atomic_insights::read_model::{build_model, build_model_all_views, BuildError};
+use atomic_insights::usage::Window;
 use chrono::NaiveDate;
 use tonic::{Request, Response, Status};
 
@@ -34,11 +34,11 @@ pub const MAX_OVERVIEW_REPOSITORIES: usize = 200;
 
 /// The methods of this service, as an endpoint advertises them.
 pub const METHODS: &[&str] = &[
-    "GetWorkflowUsage",
-    "ListWorkflowIntents",
-    "GetWorkflowIntent",
-    "ListWorkflowOutcomes",
-    "GetWorkflowOverview",
+    "GetInsightsUsage",
+    "ListInsightsIntents",
+    "GetInsightsIntent",
+    "ListInsightsOutcomes",
+    "GetInsightsOverview",
 ];
 
 fn day(name: &str, value: Option<&str>) -> Result<Option<NaiveDate>, Status> {
@@ -54,7 +54,7 @@ fn day(name: &str, value: Option<&str>) -> Result<Option<NaiveDate>, Status> {
 }
 
 /// The days a request asks about; an omitted window is unbounded.
-pub fn window_of(window: Option<&WorkflowWindow>) -> Result<Window, Status> {
+pub fn window_of(window: Option<&InsightsWindow>) -> Result<Window, Status> {
     let parsed = Window {
         from: day("from", window.and_then(|w| w.from.as_deref()))?,
         to: day("to", window.and_then(|w| w.to.as_deref()))?,
@@ -110,20 +110,20 @@ fn derive_error(error: impl std::fmt::Display) -> Status {
 }
 
 pub fn usage_response(
-    model: &WorkflowModel,
-    request: &GetWorkflowUsageRequest,
-) -> Result<GetWorkflowUsageResponse, Status> {
+    model: &InsightsModel,
+    request: &GetInsightsUsageRequest,
+) -> Result<GetInsightsUsageResponse, Status> {
     let window = window_of(request.window.as_ref())?;
     let usage = model.usage(window).map_err(derive_error)?;
-    Ok(GetWorkflowUsageResponse {
+    Ok(GetInsightsUsageResponse {
         report: Some(typed(&usage)?),
     })
 }
 
 pub fn intents_response(
-    model: &WorkflowModel,
-    request: &ListWorkflowIntentsRequest,
-) -> Result<ListWorkflowIntentsResponse, Status> {
+    model: &InsightsModel,
+    request: &ListInsightsIntentsRequest,
+) -> Result<ListInsightsIntentsResponse, Status> {
     let period = window_of(request.window.as_ref())?;
     let status = request
         .status
@@ -133,34 +133,34 @@ pub fn intents_response(
     let intents = model
         .intents_where(status, outcome, period)
         .map_err(derive_error)?;
-    Ok(ListWorkflowIntentsResponse {
+    Ok(ListInsightsIntentsResponse {
         view: model.view().to_string(),
         intents: typed(&intents)?,
     })
 }
 
 pub fn intent_response(
-    model: &WorkflowModel,
-    request: &GetWorkflowIntentRequest,
-) -> Result<GetWorkflowIntentResponse, Status> {
+    model: &InsightsModel,
+    request: &GetInsightsIntentRequest,
+) -> Result<GetInsightsIntentResponse, Status> {
     let period = window_of(request.window.as_ref())?;
     let intent = model
         .intent_in(&request.intent, period)
         .map_err(derive_error)?
         .ok_or_else(|| Status::not_found(format!("intent not found: {}", request.intent)))?;
-    Ok(GetWorkflowIntentResponse {
+    Ok(GetInsightsIntentResponse {
         view: model.view().to_string(),
         intent: Some(typed(&intent)?),
     })
 }
 
 pub fn outcomes_response(
-    model: &WorkflowModel,
-    request: &ListWorkflowOutcomesRequest,
-) -> Result<ListWorkflowOutcomesResponse, Status> {
+    model: &InsightsModel,
+    request: &ListInsightsOutcomesRequest,
+) -> Result<ListInsightsOutcomesResponse, Status> {
     let window = window_of(request.window.as_ref())?;
     let outcomes = model.outcomes(window).map_err(derive_error)?;
-    Ok(ListWorkflowOutcomesResponse {
+    Ok(ListInsightsOutcomesResponse {
         report: Some(typed(&outcomes)?),
     })
 }
@@ -168,7 +168,7 @@ pub fn outcomes_response(
 /// What an overview request names, checked: at most
 /// [`MAX_OVERVIEW_REPOSITORIES`], each under a key of its own.
 pub fn overview_sources(
-    request: &GetWorkflowOverviewRequest,
+    request: &GetInsightsOverviewRequest,
 ) -> Result<Vec<(&RepositoryRef, &str, &str)>, Status> {
     if request.repositories.len() > MAX_OVERVIEW_REPOSITORIES {
         return Err(Status::invalid_argument(format!(
@@ -201,7 +201,7 @@ pub fn overview_sources(
 pub fn overview_part(
     key: &str,
     name: &str,
-    model: &WorkflowModel,
+    model: &InsightsModel,
     window: Window,
 ) -> Result<ProjectPart, Status> {
     Ok(ProjectPart {
@@ -228,10 +228,10 @@ pub fn overview_response(
     window: Window,
     parts: Vec<ProjectPart>,
     restricted: u64,
-) -> Result<GetWorkflowOverviewResponse, Status> {
+) -> Result<GetInsightsOverviewResponse, Status> {
     let mut report = overview(window, parts).map_err(derive_error)?;
     report.restricted_projects = restricted;
-    Ok(GetWorkflowOverviewResponse {
+    Ok(GetInsightsOverviewResponse {
         overview: Some(typed(&report)?),
     })
 }
@@ -248,12 +248,12 @@ fn build_status(error: BuildError) -> Status {
     }
 }
 
-/// The local daemon's WorkflowService.
-pub struct WorkflowImpl {
+/// The local daemon's InsightsService.
+pub struct InsightsImpl {
     pub state: Arc<DaemonState>,
 }
 
-impl WorkflowImpl {
+impl InsightsImpl {
     /// The model of one view of a local repository, built in memory: nothing
     /// is written. A request that names no view gets the view the working
     /// copy is meant to be on.
@@ -264,7 +264,7 @@ impl WorkflowImpl {
         view: Option<ViewRef>,
         include_inherited: bool,
         all_views: bool,
-    ) -> Result<WorkflowModel, Status> {
+    ) -> Result<InsightsModel, Status> {
         let reference =
             repository.ok_or_else(|| Status::invalid_argument("repository required"))?;
         let handle = self.state.resolve(reference)?;
@@ -295,17 +295,17 @@ impl WorkflowImpl {
 }
 
 #[tonic::async_trait]
-impl workflow_service_server::WorkflowService for WorkflowImpl {
-    async fn get_workflow_usage(
+impl insights_service_server::InsightsService for InsightsImpl {
+    async fn get_insights_usage(
         &self,
-        request: Request<GetWorkflowUsageRequest>,
-    ) -> Result<Response<GetWorkflowUsageResponse>, Status> {
+        request: Request<GetInsightsUsageRequest>,
+    ) -> Result<Response<GetInsightsUsageResponse>, Status> {
         let request = request.into_inner();
         // A bad window is the caller's to fix before any repository is opened.
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "GetWorkflowUsage",
+                "GetInsightsUsage",
                 request.repository.as_ref(),
                 request.view.clone(),
                 request.include_inherited,
@@ -315,15 +315,15 @@ impl workflow_service_server::WorkflowService for WorkflowImpl {
         Ok(Response::new(usage_response(&model, &request)?))
     }
 
-    async fn list_workflow_intents(
+    async fn list_insights_intents(
         &self,
-        request: Request<ListWorkflowIntentsRequest>,
-    ) -> Result<Response<ListWorkflowIntentsResponse>, Status> {
+        request: Request<ListInsightsIntentsRequest>,
+    ) -> Result<Response<ListInsightsIntentsResponse>, Status> {
         let request = request.into_inner();
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "ListWorkflowIntents",
+                "ListInsightsIntents",
                 request.repository.as_ref(),
                 request.view.clone(),
                 false,
@@ -333,15 +333,15 @@ impl workflow_service_server::WorkflowService for WorkflowImpl {
         Ok(Response::new(intents_response(&model, &request)?))
     }
 
-    async fn get_workflow_intent(
+    async fn get_insights_intent(
         &self,
-        request: Request<GetWorkflowIntentRequest>,
-    ) -> Result<Response<GetWorkflowIntentResponse>, Status> {
+        request: Request<GetInsightsIntentRequest>,
+    ) -> Result<Response<GetInsightsIntentResponse>, Status> {
         let request = request.into_inner();
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "GetWorkflowIntent",
+                "GetInsightsIntent",
                 request.repository.as_ref(),
                 request.view.clone(),
                 false,
@@ -351,15 +351,15 @@ impl workflow_service_server::WorkflowService for WorkflowImpl {
         Ok(Response::new(intent_response(&model, &request)?))
     }
 
-    async fn list_workflow_outcomes(
+    async fn list_insights_outcomes(
         &self,
-        request: Request<ListWorkflowOutcomesRequest>,
-    ) -> Result<Response<ListWorkflowOutcomesResponse>, Status> {
+        request: Request<ListInsightsOutcomesRequest>,
+    ) -> Result<Response<ListInsightsOutcomesResponse>, Status> {
         let request = request.into_inner();
         window_of(request.window.as_ref())?;
         let model = self
             .model(
-                "ListWorkflowOutcomes",
+                "ListInsightsOutcomes",
                 request.repository.as_ref(),
                 request.view.clone(),
                 false,
@@ -369,10 +369,10 @@ impl workflow_service_server::WorkflowService for WorkflowImpl {
         Ok(Response::new(outcomes_response(&model, &request)?))
     }
 
-    async fn get_workflow_overview(
+    async fn get_insights_overview(
         &self,
-        request: Request<GetWorkflowOverviewRequest>,
-    ) -> Result<Response<GetWorkflowOverviewResponse>, Status> {
+        request: Request<GetInsightsOverviewRequest>,
+    ) -> Result<Response<GetInsightsOverviewResponse>, Status> {
         let request = request.into_inner();
         let window = window_of(request.window.as_ref())?;
         let mut parts = Vec::new();
@@ -380,7 +380,7 @@ impl workflow_service_server::WorkflowService for WorkflowImpl {
             // Across views, as the overview of a workspace reads: work not
             // yet in the default view shows its real state.
             let part = match self
-                .model("GetWorkflowOverview", Some(repository), None, false, true)
+                .model("GetInsightsOverview", Some(repository), None, false, true)
                 .await
             {
                 Ok(model) => overview_part(key, name, &model, window)?,

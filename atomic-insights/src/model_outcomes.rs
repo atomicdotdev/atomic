@@ -1,4 +1,4 @@
-//! Outcomes and reviews of a [`WorkflowModel`].
+//! Outcomes and reviews of a [`InsightsModel`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,10 +12,10 @@ use super::super::usage::{
     usage_report, ChangeUsage, DaySpend, Spend, UsageError, UsageReport, Window,
 };
 use super::{
-    count, WorkflowModel, AWAITS_REVIEW, CRITERION_MET, INTENT_DONE, REVIEWED, REVIEW_KIND,
+    count, InsightsModel, AWAITS_REVIEW, CRITERION_MET, INTENT_DONE, REVIEWED, REVIEW_KIND,
 };
 
-impl WorkflowModel {
+impl InsightsModel {
     /// The view's business outcomes, by spend, and the work that names none.
     pub fn outcomes(&self, window: Window) -> Result<OutcomeReport, UsageError> {
         let owners = self.owners();

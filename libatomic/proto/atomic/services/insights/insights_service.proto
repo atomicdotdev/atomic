@@ -1,39 +1,39 @@
-// atomic-protocol — WorkflowService definition (the RPC contract).
+// atomic-protocol — InsightsService definition (the RPC contract).
 // DRAFT — add-only. Messages for this service live in
-// atomic/services/workflow/workflow_messages.proto · shared primitives in atomic/common/.
+// atomic/services/insights/insights_messages.proto · shared primitives in atomic/common/.
 syntax = "proto3";
 
 package atomic;
 
 import "atomic/common/options.proto";
-import "atomic/services/workflow/workflow_messages.proto";
+import "atomic/services/insights/insights_messages.proto";
 
 // Read-only reports over one view of a repository. The same on the local
 // daemon and on a hosted server: nothing is written, and the graph the
 // repository stores is neither read nor rebuilt.
-service WorkflowService {
-  rpc GetWorkflowUsage(GetWorkflowUsageRequest) returns (GetWorkflowUsageResponse) {
+service InsightsService {
+  rpc GetInsightsUsage(GetInsightsUsageRequest) returns (GetInsightsUsageResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "knowledge.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
-  rpc ListWorkflowIntents(ListWorkflowIntentsRequest) returns (ListWorkflowIntentsResponse) {
+  rpc ListInsightsIntents(ListInsightsIntentsRequest) returns (ListInsightsIntentsResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "knowledge.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
-  rpc GetWorkflowIntent(GetWorkflowIntentRequest) returns (GetWorkflowIntentResponse) {
+  rpc GetInsightsIntent(GetInsightsIntentRequest) returns (GetInsightsIntentResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "knowledge.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
-  rpc ListWorkflowOutcomes(ListWorkflowOutcomesRequest) returns (ListWorkflowOutcomesResponse) {
+  rpc ListInsightsOutcomes(ListInsightsOutcomesRequest) returns (ListInsightsOutcomesResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "knowledge.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
@@ -43,7 +43,7 @@ service WorkflowService {
   // Several repositories side by side, and their sums. A repository the
   // caller may not read is counted, not listed; one that cannot be read is
   // listed as unavailable and left out of every total.
-  rpc GetWorkflowOverview(GetWorkflowOverviewRequest) returns (GetWorkflowOverviewResponse) {
+  rpc GetInsightsOverview(GetInsightsOverviewRequest) returns (GetInsightsOverviewResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "knowledge.read";
     option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;

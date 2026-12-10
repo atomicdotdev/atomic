@@ -31,7 +31,7 @@ atomic-remote = { workspace = true }
 # Full review inspection must not depend on CLI feature unification. Embedded
 # and Node builds need the same historical signature/SHACL policy engine.
 atomic-repository = { workspace = true, features = ["review-shacl"] }
-atomic-workflow = { workspace = true }
+atomic-insights = { workspace = true }
 atomic-semantic = { workspace = true }
 bytes = { workspace = true }
 
