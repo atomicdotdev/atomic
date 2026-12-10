@@ -41,7 +41,7 @@ ONE entity model) · knowledge (11 query verbs → 2 RPCs) · attestation
 · maintenance · reactor (CONTRACT DRAFT — server lands
 Phase 3).
 
-117 RPCs across 17 services. **Contract version 3** replaces the legacy triage
+118 RPCs across 17 services. **Contract version 3** replaces the legacy triage
 review endpoint; see [review migration](REVIEW-MIGRATION.md). Earlier hardening
 and reserved field numbers remain intact. Older draft clients MUST fail
 version negotiation, not send an ignored `dry_run`/`drop_after` field to a writer.
