@@ -1,0 +1,24 @@
+[package]
+name = "atomic-workflow"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "A view's workflow as numbers: intents, business outcomes, reviews and AI spend, derived from a repository's graph. One implementation for the local service and the hosted server."
+
+[features]
+# Derive OpenAPI schemas (utoipa) on the report types, for servers that
+# publish them over HTTP.
+openapi = ["dep:utoipa"]
+
+[dependencies]
+atomic-core = { workspace = true }
+atomic-repository = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+utoipa = { version = "5", features = ["chrono"], optional = true }
