@@ -250,6 +250,7 @@ impl daemon_service_server::DaemonService for DaemonImpl {
         request: Request<InitRepositoryRequest>,
     ) -> Result<Response<InitRepositoryResponse>, Status> {
         let request = request.into_inner();
+        let meta = request.meta.unwrap_or_default();
         let path = std::path::Path::new(&request.path);
         if path.exists() {
             return Err(Status::already_exists(format!(
@@ -270,6 +271,11 @@ impl daemon_service_server::DaemonService for DaemonImpl {
         self.state.log_rpc("InitRepository", Some(&handle));
         Ok(Response::new(InitRepositoryResponse {
             repository: Some(handle.repository_ref()),
+            meta: Some(ResponseMeta {
+                request_id: meta.request_id,
+                replayed: false,
+                snapshot: None,
+            }),
         }))
     }
 

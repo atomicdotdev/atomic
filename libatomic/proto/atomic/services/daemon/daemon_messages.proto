@@ -115,9 +115,13 @@ message ResolveRepositoryResponse {
 // are created too). Fails when the path already holds a repository.
 message InitRepositoryRequest {
   string path = 1;
+  // A mutation, like RegisterRepository: it carries the request metadata and
+  // its response echoes it.
+  RequestMeta meta = 2;
 }
 message InitRepositoryResponse {
   RepositoryRef repository = 1;      // resolved after initialization
+  ResponseMeta meta = 100;
 }
 
 // Returned only to local principals. CLI normalizes cwd-relative arguments to
