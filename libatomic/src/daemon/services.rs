@@ -276,7 +276,8 @@ impl daemon_service_server::DaemonService for DaemonImpl {
     async fn resolve_repository(
         &self,
         request: Request<ResolveRepositoryRequest>,
-    ) -> Result<Response<ResolveRepositoryResponse>, Status> {        let request = request.into_inner();
+    ) -> Result<Response<ResolveRepositoryResponse>, Status> {
+        let request = request.into_inner();
         let root = Repository::find_root(std::path::Path::new(&request.path))
             .map_err(|error| domain_status(ErrorCode::RepositoryNotFound, error.to_string()))?;
         let handle = self.state.register(root.clone());
@@ -1056,7 +1057,10 @@ fn compute_ref_pair_diff(
 
 /// Resolve a change reference — full hash or unique prefix — to its full
 /// hash. The same resolution `atomic diff --change` offers.
-fn resolve_change_hash(repo: &Repository, change_ref: &str) -> Result<atomic_core::types::Hash, Status> {
+fn resolve_change_hash(
+    repo: &Repository,
+    change_ref: &str,
+) -> Result<atomic_core::types::Hash, Status> {
     use atomic_core::types::{Base32, Hash as DomainHash};
     if let Some(hash) = DomainHash::from_base32(change_ref.as_bytes()) {
         if repo.has_change(&hash) {
@@ -1095,7 +1099,10 @@ fn word_diff_line(old_line: &str, new_line: &str) -> (String, String) {
     let old = old_line.as_bytes();
     let new = new_line.as_bytes();
     let inline = atomic_core::diff::inline::compute_inline_diff(old, new);
-    let render = |content: &[u8], hunks: &[atomic_core::diff::inline::ChangeHunk], open: &str, close: &str| {
+    let render = |content: &[u8],
+                  hunks: &[atomic_core::diff::inline::ChangeHunk],
+                  open: &str,
+                  close: &str| {
         let mut out = String::new();
         let mut cursor = 0usize;
         for hunk in hunks {
@@ -1198,7 +1205,7 @@ fn compute_change_diff(
                     (None, None) => {}
                 }
             }
-        };
+        }
         for change in diff.iter_all_changes() {
             let line = change.value();
             match change.tag() {
@@ -1221,7 +1228,11 @@ fn compute_change_diff(
         flush_run(&mut patch, &mut run, word_diff);
         chunks.push(DiffChunk {
             path,
-            patch: if stat_only { None } else { Some(patch.into_bytes()) },
+            patch: if stat_only {
+                None
+            } else {
+                Some(patch.into_bytes())
+            },
             additions,
             deletions,
             binary: false,

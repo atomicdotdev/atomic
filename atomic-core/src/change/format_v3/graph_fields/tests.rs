@@ -233,13 +233,13 @@ fn graph_selection_keeps_smaller_raw_encoding() {
     let raw = select(&graph, GraphEncoding::Raw).unwrap();
     assert!(auto.compressed.len() <= raw.compressed.len());
     let mut graph = fixture();
-    graph.ops.last_mut().map(|op| {
+    if let Some(op) = graph.ops.last_mut() {
         *op = Op::SetAttr {
             inode: p(0, 0),
             path: "a".into(),
             value: InodeAttr::Mode(0o1000),
         }
-    });
+    }
     assert!(encode(&graph).is_err());
 }
 

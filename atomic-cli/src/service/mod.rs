@@ -1085,62 +1085,6 @@ fn require_record_file_options(capabilities: &pb::GetCapabilitiesResponse) -> Re
     Ok(())
 }
 
-#[cfg(test)]
-mod memory_create_option_tests {
-    use super::*;
-
-    #[test]
-    fn explicit_memory_options_require_advertised_capability() {
-        let mut capabilities = pb::GetCapabilitiesResponse {
-            protocol_version: libatomic::CONTRACT_VERSION,
-            ..Default::default()
-        };
-        assert!(require_memory_create_options(&capabilities).is_err());
-        capabilities
-            .features
-            .push(services::VAULT_MEMORY_CREATE_OPTIONS_FEATURE.into());
-        assert!(require_memory_create_options(&capabilities).is_ok());
-        capabilities.protocol_version = 1;
-        assert!(require_memory_create_options(&capabilities).is_err());
-    }
-
-    #[test]
-    fn record_file_options_require_advertised_capability() {
-        let mut capabilities = pb::GetCapabilitiesResponse {
-            protocol_version: libatomic::CONTRACT_VERSION,
-            ..Default::default()
-        };
-        assert!(require_record_file_options(&capabilities).is_err());
-        capabilities
-            .features
-            .push(services::RECORD_FILE_OPTIONS_FEATURE.into());
-        assert!(require_record_file_options(&capabilities).is_ok());
-        capabilities.protocol_version = 1;
-        assert!(require_record_file_options(&capabilities).is_err());
-    }
-
-    #[test]
-    fn structured_oversize_status_preserves_utf8_path_and_sizes() {
-        let mut status = Status::failed_precondition("atomic:CHANGE_REJECTED: file too large");
-        status
-            .metadata_mut()
-            .insert("atomic-record-error", "file-too-large".parse().unwrap());
-        status.metadata_mut().insert_bin(
-            "atomic-file-path-bin",
-            tonic::metadata::MetadataValue::from_bytes("data/é.bin".as_bytes()),
-        );
-        status
-            .metadata_mut()
-            .insert("atomic-file-size", "123".parse().unwrap());
-        status
-            .metadata_mut()
-            .insert("atomic-file-limit", "42".parse().unwrap());
-        assert!(
-            matches!(status_message(status), CliError::FileTooLarge { path, size: 123, limit: 42 } if path == "data/é.bin")
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // AttestationService
 // ---------------------------------------------------------------------------
@@ -2039,5 +1983,61 @@ impl Service {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod memory_create_option_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_memory_options_require_advertised_capability() {
+        let mut capabilities = pb::GetCapabilitiesResponse {
+            protocol_version: libatomic::CONTRACT_VERSION,
+            ..Default::default()
+        };
+        assert!(require_memory_create_options(&capabilities).is_err());
+        capabilities
+            .features
+            .push(services::VAULT_MEMORY_CREATE_OPTIONS_FEATURE.into());
+        assert!(require_memory_create_options(&capabilities).is_ok());
+        capabilities.protocol_version = 1;
+        assert!(require_memory_create_options(&capabilities).is_err());
+    }
+
+    #[test]
+    fn record_file_options_require_advertised_capability() {
+        let mut capabilities = pb::GetCapabilitiesResponse {
+            protocol_version: libatomic::CONTRACT_VERSION,
+            ..Default::default()
+        };
+        assert!(require_record_file_options(&capabilities).is_err());
+        capabilities
+            .features
+            .push(services::RECORD_FILE_OPTIONS_FEATURE.into());
+        assert!(require_record_file_options(&capabilities).is_ok());
+        capabilities.protocol_version = 1;
+        assert!(require_record_file_options(&capabilities).is_err());
+    }
+
+    #[test]
+    fn structured_oversize_status_preserves_utf8_path_and_sizes() {
+        let mut status = Status::failed_precondition("atomic:CHANGE_REJECTED: file too large");
+        status
+            .metadata_mut()
+            .insert("atomic-record-error", "file-too-large".parse().unwrap());
+        status.metadata_mut().insert_bin(
+            "atomic-file-path-bin",
+            tonic::metadata::MetadataValue::from_bytes("data/é.bin".as_bytes()),
+        );
+        status
+            .metadata_mut()
+            .insert("atomic-file-size", "123".parse().unwrap());
+        status
+            .metadata_mut()
+            .insert("atomic-file-limit", "42".parse().unwrap());
+        assert!(
+            matches!(status_message(status), CliError::FileTooLarge { path, size: 123, limit: 42 } if path == "data/é.bin")
+        );
     }
 }

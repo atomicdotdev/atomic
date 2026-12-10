@@ -139,11 +139,27 @@ fn read_only_checkout_serves_vault_reads() {
     assert!(listed.contains("No vault entries found"), "{listed}");
     assert!(!repo.path().join(".vault").exists());
 
-    let mut permissions = std::fs::metadata(repo.path().join(".atomic/atomic.redb"))
-        .unwrap()
-        .permissions();
-    permissions.set_readonly(false);
-    std::fs::set_permissions(repo.path().join(".atomic/atomic.redb"), permissions).unwrap();
+    restore_database_writability(repo.path());
+}
+
+/// Undo the read-only database: `set_readonly(false)` is a no-op on some
+/// platforms and a clippy violation everywhere, so set an explicit mode
+/// (unix) or clear the flag the direct way (windows).
+fn restore_database_writability(repo_path: &Path) {
+    let db = repo_path.join(".atomic/atomic.redb");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&db).unwrap().permissions();
+        permissions.set_mode(permissions.mode() | 0o200);
+        std::fs::set_permissions(&db, permissions).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(&db).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&db, permissions).unwrap();
+    }
 }
 
 #[test]
