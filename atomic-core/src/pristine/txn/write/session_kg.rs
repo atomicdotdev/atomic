@@ -1,6 +1,7 @@
 //! Offline projection of authoritative session-ledger rows. Class assertions
 //! live outside neighborhood edges; view context never asserts membership.
 
+use super::super::kg_projection::KgProjectionTxn;
 use super::WriteTxn;
 use crate::change::session::{SessionRecord, SessionTurn};
 use crate::kg::{
@@ -9,14 +10,14 @@ use crate::kg::{
     project_id::ProjectId,
 };
 use crate::pristine::vault::{KgEdge, KgNode, VaultManifest};
-use crate::pristine::{
-    GraphTxnT, KgMutTxnT, KgTxnT, PristineError, PristineResult, VaultTxnT, ViewTxnT,
-};
+use crate::pristine::{PristineError, PristineResult};
 use crate::types::{Base32, Hash};
-use redb::ReadableTable;
 
-impl WriteTxn<'_> {
-    pub fn kg_project(&self) -> PristineResult<ProjectId> {
+/// The session and finding projections, over anything a graph can be
+/// derived into: the graph tables of a write transaction, or a graph held in
+/// memory.
+pub trait SessionKgProjection: KgProjectionTxn {
+    fn kg_project(&self) -> PristineResult<ProjectId> {
         self.project_identity()?
             .ok_or(PristineError::MissingProjectIdentity)?
             .project_id()
@@ -27,8 +28,8 @@ impl WriteTxn<'_> {
 
     /// Resolve a plan through authoritative manifest identity; a raw label is
     /// insufficient evidence to invent a canonical intent resource.
-    pub fn kg_intent_id(&self, raw: &str) -> PristineResult<Option<String>> {
-        Ok(self.kg_intent_id_in(&self.get_vault_manifest()?, raw))
+    fn kg_intent_id(&self, raw: &str) -> PristineResult<Option<String>> {
+        Ok(self.kg_intent_id_in(&self.vault_manifest()?, raw))
     }
 
     /// [`Self::kg_intent_id`] against a manifest the caller holds.
@@ -42,7 +43,7 @@ impl WriteTxn<'_> {
         })
     }
 
-    pub fn kg_finding(&mut self, code: &str, subject: &str, message: &str) -> PristineResult<()> {
+    fn kg_finding(&mut self, code: &str, subject: &str, message: &str) -> PristineResult<()> {
         let id = iri::mint_finding(&self.kg_project()?, code, subject);
         self.upsert_kg_node(
             &KgNode::new(&id, Class::Finding, code, "findings")
@@ -52,12 +53,12 @@ impl WriteTxn<'_> {
         self.upsert_kg_edge(&KgEdge::new(id, subject, Predicate::AboutResource))
     }
 
-    pub fn kg_clear_finding(&mut self, code: &str, subject: &str) -> PristineResult<()> {
+    fn kg_clear_finding(&mut self, code: &str, subject: &str) -> PristineResult<()> {
         self.del_kg_node(&iri::mint_finding(&self.kg_project()?, code, subject))?;
         Ok(())
     }
 
-    pub(crate) fn clear_session_turn_kg(
+    fn clear_session_turn_kg(
         &mut self,
         old: &[SessionTurn],
         new: &[SessionTurn],
@@ -127,7 +128,7 @@ impl WriteTxn<'_> {
             .collect())
     }
 
-    pub(crate) fn session_turn_kg_is_current(
+    fn session_turn_kg_is_current(
         &self,
         session: &str,
         turns: &[SessionTurn],
@@ -187,7 +188,7 @@ impl WriteTxn<'_> {
         Ok(true)
     }
 
-    pub(crate) fn emit_session_node(&mut self, record: &SessionRecord) -> PristineResult<()> {
+    fn emit_session_node(&mut self, record: &SessionRecord) -> PristineResult<()> {
         if !self.kg_writes_enabled()? {
             return Ok(());
         }
@@ -204,7 +205,7 @@ impl WriteTxn<'_> {
         }
         if let Some(view) = &record.view_name {
             let view_id = iri::mint_view(&project, view);
-            if self.get_view(view)?.is_some() {
+            if self.view_exists(view)? {
                 if self.get_kg_node(&view_id)?.is_none() {
                     self.upsert_kg_node(&KgNode::new(&view_id, Class::View, view, "vcs"))?;
                 }
@@ -214,7 +215,7 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
-    pub(crate) fn emit_turn_kg(
+    fn emit_turn_kg(
         &mut self,
         record: &SessionRecord,
         turn: &SessionTurn,
@@ -280,7 +281,7 @@ impl WriteTxn<'_> {
             Predicate::HasTurn,
         ))?;
         let provenance = iri::mint_provenance(&turn.provenance_hash);
-        let has_provenance = self.get_internal(&turn.provenance_hash)?.is_some();
+        let has_provenance = self.has_internal(&turn.provenance_hash)?;
         if has_provenance {
             self.upsert_kg_node(&KgNode::new(
                 &provenance,
@@ -383,7 +384,7 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
-    pub fn project_session_kg(
+    fn project_session_kg(
         &mut self,
         record: &SessionRecord,
         turns: &[SessionTurn],
@@ -394,7 +395,7 @@ impl WriteTxn<'_> {
     /// [`Self::project_session_kg`], resolving each turn's governing intent
     /// through `manifest` instead of the stored vault manifest when one is
     /// given.
-    pub fn project_session_kg_with(
+    fn project_session_kg_with(
         &mut self,
         record: &SessionRecord,
         turns: &[SessionTurn],
@@ -417,31 +418,7 @@ impl WriteTxn<'_> {
                 manifest,
             )?;
         }
-        let lineage = {
-            use crate::change::session::SessionManifest;
-            use crate::pristine::tables::{SESSION_HEADS, SESSION_MANIFESTS};
-            let heads = self.txn.open_table(SESSION_HEADS)?;
-            let manifests = self.txn.open_table(SESSION_MANIFESTS)?;
-            let decode = |bytes: &[u8]| {
-                SessionManifest::from_bytes(bytes).map_err(|error| PristineError::Serialization {
-                    message: error.to_string(),
-                })
-            };
-            let mut lineage = None;
-            if let Some(head) = heads.get(record.session_id.as_str())? {
-                if let Some(bytes) = manifests.get(head.value())? {
-                    let manifest = decode(bytes.value())?;
-                    if let (Some(parent), Some(turn)) =
-                        (manifest.parent_session, manifest.fork_turn)
-                    {
-                        if let Some(bytes) = manifests.get(parent.as_bytes())? {
-                            lineage = Some((decode(bytes.value())?.session_id, turn, parent));
-                        }
-                    }
-                }
-            }
-            lineage
-        };
+        let lineage = self.session_lineage(&record.session_id)?;
         if let Some((parent, turn, manifest)) = lineage {
             let parent_id = iri::mint_session(&self.kg_project()?, &parent);
             if self.get_kg_node(&parent_id)?.is_none() {
@@ -457,7 +434,7 @@ impl WriteTxn<'_> {
         Ok(())
     }
 
-    pub fn emit_session_fork_kg(
+    fn emit_session_fork_kg(
         &mut self,
         child: &str,
         parent: &str,
@@ -475,5 +452,83 @@ impl WriteTxn<'_> {
                 .with_metadata(serde_json::json!({"fork_turn": fork_turn, "parent_manifest": parent_manifest.to_base32()})))?;
         }
         Ok(())
+    }
+}
+
+impl<T: KgProjectionTxn + ?Sized> SessionKgProjection for T {}
+
+/// The same projections under the names a write transaction has always had.
+impl WriteTxn<'_> {
+    pub fn kg_project(&self) -> PristineResult<ProjectId> {
+        SessionKgProjection::kg_project(self)
+    }
+
+    pub fn kg_intent_id(&self, raw: &str) -> PristineResult<Option<String>> {
+        SessionKgProjection::kg_intent_id(self, raw)
+    }
+
+    pub fn kg_finding(&mut self, code: &str, subject: &str, message: &str) -> PristineResult<()> {
+        SessionKgProjection::kg_finding(self, code, subject, message)
+    }
+
+    pub fn kg_clear_finding(&mut self, code: &str, subject: &str) -> PristineResult<()> {
+        SessionKgProjection::kg_clear_finding(self, code, subject)
+    }
+
+    pub(crate) fn clear_session_turn_kg(
+        &mut self,
+        old: &[SessionTurn],
+        new: &[SessionTurn],
+    ) -> PristineResult<Vec<KgEdge>> {
+        SessionKgProjection::clear_session_turn_kg(self, old, new)
+    }
+
+    pub(crate) fn session_turn_kg_is_current(
+        &self,
+        session: &str,
+        turns: &[SessionTurn],
+    ) -> PristineResult<bool> {
+        SessionKgProjection::session_turn_kg_is_current(self, session, turns)
+    }
+
+    pub(crate) fn emit_session_node(&mut self, record: &SessionRecord) -> PristineResult<()> {
+        SessionKgProjection::emit_session_node(self, record)
+    }
+
+    pub(crate) fn emit_turn_kg(
+        &mut self,
+        record: &SessionRecord,
+        turn: &SessionTurn,
+        previous: Option<u32>,
+        manifest: Option<&VaultManifest>,
+    ) -> PristineResult<()> {
+        SessionKgProjection::emit_turn_kg(self, record, turn, previous, manifest)
+    }
+
+    pub fn project_session_kg(
+        &mut self,
+        record: &SessionRecord,
+        turns: &[SessionTurn],
+    ) -> PristineResult<()> {
+        SessionKgProjection::project_session_kg(self, record, turns)
+    }
+
+    pub fn project_session_kg_with(
+        &mut self,
+        record: &SessionRecord,
+        turns: &[SessionTurn],
+        manifest: Option<&VaultManifest>,
+    ) -> PristineResult<()> {
+        SessionKgProjection::project_session_kg_with(self, record, turns, manifest)
+    }
+
+    pub fn emit_session_fork_kg(
+        &mut self,
+        child: &str,
+        parent: &str,
+        fork_turn: u32,
+        parent_manifest: &Hash,
+    ) -> PristineResult<()> {
+        SessionKgProjection::emit_session_fork_kg(self, child, parent, fork_turn, parent_manifest)
     }
 }

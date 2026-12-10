@@ -2,7 +2,7 @@
 //! Source structure is parsed by atomic-semantic at query time.
 
 use super::*;
-use atomic_core::pristine::{KgMutTxnT, KgTxnT};
+use atomic_core::SessionKgProjection as _;
 use atomic_core::{
     kg::{
         iri,
@@ -111,7 +111,7 @@ impl Repository {
 
     pub(super) fn project_vcs_kg(
         &self,
-        txn: &mut atomic_core::WriteTxn<'_>,
+        txn: &mut impl atomic_core::KgProjectionTxn,
     ) -> Result<KgEnrichStats, RepositoryError> {
         let mut stats = KgEnrichStats::default();
         for hash in self.change_store.iter_changes() {
@@ -130,7 +130,7 @@ impl Repository {
 
     pub(super) fn project_change_kg(
         &self,
-        txn: &mut atomic_core::WriteTxn<'_>,
+        txn: &mut impl atomic_core::KgProjectionTxn,
         hash: &Hash,
         change: &Change,
     ) -> Result<usize, RepositoryError> {
@@ -212,7 +212,7 @@ impl Repository {
     /// malformed/unreadable object as absent or available.
     pub(super) fn refresh_change_availability_kg(
         &self,
-        txn: &mut atomic_core::WriteTxn<'_>,
+        txn: &mut impl atomic_core::KgProjectionTxn,
     ) -> Result<(), RepositoryError> {
         for mut node in txn.all_kg_nodes()? {
             if !node.has_type(C::Change) {
@@ -267,7 +267,7 @@ impl Repository {
 
     pub(super) fn repair_change_dependencies_kg(
         &self,
-        txn: &mut atomic_core::WriteTxn<'_>,
+        txn: &mut impl atomic_core::KgProjectionTxn,
         arrived: &Hash,
     ) -> Result<(), RepositoryError> {
         let mut pending = std::collections::BTreeSet::new();
@@ -304,7 +304,7 @@ impl Repository {
 
     pub(super) fn project_view_kg(
         &self,
-        txn: &mut atomic_core::WriteTxn<'_>,
+        txn: &mut impl atomic_core::KgProjectionTxn,
     ) -> Result<usize, RepositoryError> {
         let project = txn.kg_project()?;
         let record = txn
@@ -331,14 +331,7 @@ impl Repository {
             txn.upsert_kg_node(&KgNode::new(issuer, C::Identity, issuer, "vcs"))?;
             txn.upsert_kg_edge(&KgEdge::new(&identity, issuer, P::Issuer))?;
         }
-        let views = txn
-            .list_views()?
-            .iter()
-            .map(|name| txn.get_view(name))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+        let views = txn.views()?;
         let mut live = std::collections::HashSet::new();
         for view in &views {
             let id = iri::mint_view(&project, &view.name);
@@ -369,20 +362,17 @@ impl Repository {
                     P::ChildViewOf,
                 ))?;
             }
-            let memberships = txn.iter_changes(view, 0)?.collect::<Result<Vec<_>, _>>()?;
-            for (_, change, _) in memberships {
-                if let Some(hash) = txn.get_external(change)? {
-                    let change = iri::mint_change(&hash);
-                    if txn.get_kg_node(&change)?.is_none() {
-                        txn.upsert_kg_node(&KgNode::new(
-                            &change,
-                            C::Change,
-                            &hash.to_base32()[..12],
-                            "vcs",
-                        ))?;
-                    }
-                    txn.upsert_kg_edge(&KgEdge::new(change, &id, P::DirectlyOnView))?;
+            for hash in txn.view_change_hashes(view)? {
+                let change = iri::mint_change(&hash);
+                if txn.get_kg_node(&change)?.is_none() {
+                    txn.upsert_kg_node(&KgNode::new(
+                        &change,
+                        C::Change,
+                        &hash.to_base32()[..12],
+                        "vcs",
+                    ))?;
                 }
+                txn.upsert_kg_edge(&KgEdge::new(change, &id, P::DirectlyOnView))?;
             }
         }
         Ok(views.len())

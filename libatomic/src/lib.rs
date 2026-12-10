@@ -33,8 +33,10 @@ pub mod atomic {
 /// (`atomic_client::proto` re-exports this path).
 pub use crate::atomic as proto;
 
+pub mod contract;
 pub mod daemon;
 pub mod identity_transport;
+pub mod insights_serde;
 pub mod local;
 pub mod review;
 pub mod signer_refresh;

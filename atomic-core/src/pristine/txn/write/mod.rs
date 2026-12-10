@@ -1104,6 +1104,7 @@ mod operation;
 mod path_claim;
 mod ref_mapping;
 mod session_kg;
+pub use session_kg::SessionKgProjection;
 mod set_id_index;
 mod tag;
 mod tree;

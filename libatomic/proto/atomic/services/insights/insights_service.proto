@@ -1,0 +1,54 @@
+// atomic-protocol — InsightsService definition (the RPC contract).
+// DRAFT — add-only. Messages for this service live in
+// atomic/services/insights/insights_messages.proto · shared primitives in atomic/common/.
+syntax = "proto3";
+
+package atomic;
+
+import "atomic/common/options.proto";
+import "atomic/services/insights/insights_messages.proto";
+
+// Read-only reports over one view of a repository. The same on the local
+// daemon and on a hosted server: nothing is written, and the graph the
+// repository stores is neither read nor rebuilt.
+service InsightsService {
+  rpc GetUsageInsights(GetUsageInsightsRequest) returns (GetUsageInsightsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "knowledge.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
+  rpc ListIntentInsights(ListIntentInsightsRequest) returns (ListIntentInsightsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "knowledge.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
+  rpc GetIntentInsights(GetIntentInsightsRequest) returns (GetIntentInsightsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "knowledge.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
+  // SHAPE-CONFIRM (outcomes): see insights_messages.proto.
+  rpc ListOutcomeInsights(ListOutcomeInsightsRequest) returns (ListOutcomeInsightsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "knowledge.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
+  // Several repositories side by side, and their sums. A repository the
+  // caller may not read is counted, not listed; one that cannot be read is
+  // listed as unavailable and left out of every total.
+  rpc GetOverviewInsights(GetOverviewInsightsRequest) returns (GetOverviewInsightsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "knowledge.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
+}

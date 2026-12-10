@@ -94,6 +94,11 @@ const METHOD_MATRIX: &[(&str, &str)] = &[
     ("KnowledgeService", "QueryGraph"),
     ("KnowledgeService", "GetProjectIdentity"),
     ("KnowledgeService", "GetWorkflowSnapshot"),
+    ("InsightsService", "GetUsageInsights"),
+    ("InsightsService", "ListIntentInsights"),
+    ("InsightsService", "GetIntentInsights"),
+    ("InsightsService", "ListOutcomeInsights"),
+    ("InsightsService", "GetOverviewInsights"),
     ("ProvenanceService", "DispatchTurnEvent"),
     ("ProvenanceService", "AppendHookLog"),
     ("ProvenanceService", "LoadHookLog"),
@@ -201,6 +206,12 @@ impl daemon_service_server::DaemonService for DaemonImpl {
                             RpcEffect::RepositoryRead
                         } as i32],
                     }
+                } else if let Some(declared) = (*service == "InsightsService")
+                    .then(|| crate::contract::declared(service, method))
+                    .flatten()
+                {
+                    // What the contract declares, read from its descriptors.
+                    declared
                 } else {
                     MethodDescriptorInfo {
                         service: service.to_string(),

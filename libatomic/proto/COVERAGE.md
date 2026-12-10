@@ -40,6 +40,7 @@ completion engine are load-bearing surfaces.
 | SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject | all LOCAL |
 | GitInteropService | ImportFromGit, PreviewGitImport, PushToGit | LOCAL |
 | TriageService | ListTriageCandidates | BOTH |
+| InsightsService | GetUsageInsights, ListIntentInsights, GetIntentInsights, ListOutcomeInsights, GetOverviewInsights | all BOTH |
 | ReviewService | GenerateReview, RenderReview, PrepareSourceReview, GetReview, InspectReviews | BOTH |
 | ReviewService | OpenReview, ApproveReview, CancelReviewJob | LOCAL |
 | MaintenanceService | Repair, CheckRepository, ReindexWorkspace, CompactDatabase | LOCAL, BOTH, LOCAL, LOCAL |

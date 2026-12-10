@@ -162,8 +162,20 @@ impl Repository {
 
     pub fn workflow_snapshot(&self) -> Result<WorkflowSnapshot, RepositoryError> {
         let txn = self.pristine.read_txn()?;
-        let mut nodes = txn.all_kg_nodes()?;
-        let mut edges = txn.all_kg_edges()?;
+        let nodes = txn.all_kg_nodes()?;
+        let edges = txn.all_kg_edges()?;
+        self.workflow_snapshot_from(txn, nodes, edges)
+    }
+
+    /// A snapshot of `nodes` and `edges`: with the retained reviews' reference
+    /// topology, each change's usage and the views it is in, in a canonical
+    /// order and under the identity of exactly that content.
+    pub(super) fn workflow_snapshot_from(
+        &self,
+        txn: atomic_core::ReadTxn,
+        mut nodes: Vec<KgNode>,
+        mut edges: Vec<KgEdge>,
+    ) -> Result<WorkflowSnapshot, RepositoryError> {
         let project = txn
             .project_identity()?
             .ok_or(atomic_core::PristineError::MissingProjectIdentity)?
