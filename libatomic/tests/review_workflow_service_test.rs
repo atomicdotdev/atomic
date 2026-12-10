@@ -502,6 +502,9 @@ async fn local_only_mutations_and_malformed_inputs_fail_before_using_host_creden
         service.approve_review(request).await.unwrap_err().code(),
         Code::PermissionDenied
     );
+    // A sandbox caller is an authorized principal now: the open is
+    // view-scoped and attributed to the sandbox, so an empty request gets
+    // as far as argument validation — permission is not the refusal.
     let mut request = Request::new(OpenReviewRequest::default());
     request.metadata_mut().insert_bin(
         "x-atomic-sandbox-token-bin",
@@ -509,7 +512,7 @@ async fn local_only_mutations_and_malformed_inputs_fail_before_using_host_creden
     );
     assert_eq!(
         service.open_review(request).await.unwrap_err().code(),
-        Code::PermissionDenied
+        Code::InvalidArgument
     );
     let mut request = Request::new(CancelReviewJobRequest::default());
     request

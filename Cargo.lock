@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-agent"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "atomic-canonical",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-audit"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "atomic-semantic",
  "serde",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-canonical"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "atomic-audit",
  "atomic-identity",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-cli"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "atomic-agent",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-client"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "atomic-repository",
  "hyper-util",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-config"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-core"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-identity"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "atomic-config",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-objects"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-remote"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "atomic-canonical",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-repository"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "atomic-canonical",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-semantic"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-shacl"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "atomic-canonical",
  "atomic-core",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-teams"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "atomic-remote",
  "chrono",
@@ -561,7 +561,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atomic-wasm"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "atomic-canonical",
  "atomic-identity",
@@ -2280,7 +2280,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libatomic"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "anyhow",
  "atomic-agent",

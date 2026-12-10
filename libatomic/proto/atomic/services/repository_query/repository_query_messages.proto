@@ -268,6 +268,7 @@ message DiffRequest {
   reserved 2; // working_copy moved to a LOCAL, workspace-aware method
   oneof scope {
     RefPairScope refs = 3;             // view/tag/change-pair diff
+    ChangePairScope change = 6;        // one recorded change: the state before it → after it
   }
   bool stat_only = 4;
   bool word_diff = 5;                  // word-level highlight inside hunks
@@ -285,6 +286,11 @@ message WorkingCopyScope {
 message RefPairScope {
   string from_view = 1;
   string to_view = 2;
+}
+// One recorded change: the file states before it were recorded, against the
+// states after it. `atomic diff --change <HASH>`.
+message ChangePairScope {
+  string hash = 1;                     // full hash or unique prefix
 }
 message DiffChunk {
   string path = 1;

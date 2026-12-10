@@ -1,6 +1,7 @@
 //! Full review surface, shared by embedded Node calls and transport adapters.
 mod mutation;
 
+use super::sandbox_grants::SandboxGrant;
 use super::state::{repository_error, DaemonState};
 use crate::{
     atomic::*,
@@ -215,7 +216,17 @@ impl review_service_server::ReviewService for ReviewImpl {
         &self,
         request: Request<OpenReviewRequest>,
     ) -> Result<Response<OpenReviewResponse>, Status> {
-        mutation::local(&request)?;
+        // A sandbox principal opens the review on its own granted view —
+        // the materialization is view-scoped and attributed to the sandbox,
+        // never to a host credential. The human approval (ApproveReview)
+        // below remains trusted-local only.
+        let sandbox_scoped = request
+            .metadata()
+            .contains_key("x-atomic-sandbox-token-bin")
+            || request.extensions().get::<SandboxGrant>().is_some();
+        if !sandbox_scoped {
+            mutation::local(&request)?;
+        }
         let request = request.into_inner();
         mutation::metadata(request.meta.as_ref())?;
         let subject = request

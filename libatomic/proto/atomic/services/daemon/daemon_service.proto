@@ -55,6 +55,19 @@ service DaemonService {
     option (atomic.effect) = RPC_EFFECT_WORKSPACE_WRITE;
   }
 
+  // Create an EMPTY repository at `path` — the pinning bootstrap: the
+  // caller follows with Sync.PullChanges to fill it from a remote. The
+  // host filesystem write is why this is LOCAL-only. The initialized
+  // repository is resolved and returned, ready for the pull.
+  rpc InitRepository(InitRepositoryRequest) returns (InitRepositoryResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_LOCAL;
+    option (atomic.required_capability) = "daemon.admin";
+    option (atomic.required_capability) = "working-copy.write";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.effect) = RPC_EFFECT_DAEMON_WRITE;
+    option (atomic.effect) = RPC_EFFECT_WORKSPACE_WRITE;
+  }
+
   // Repositories this daemon can serve (with open/idle state).
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_LOCAL;
