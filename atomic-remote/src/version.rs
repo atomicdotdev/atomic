@@ -30,6 +30,19 @@ pub fn needs_upgrade(current: &str, required: &str) -> bool {
     }
 }
 
+/// Whether `client_version` satisfies the server's reported minimum version.
+///
+/// Performs the same major.minor.patch comparison as [`needs_upgrade`]: any
+/// equal-or-newer release satisfies the minimum, including a newer patch.
+/// A missing minimum (`None`) cannot establish compatibility and returns
+/// `false`.
+pub fn satisfies_min_version(client_version: &str, server_min: Option<&str>) -> bool {
+    match server_min {
+        Some(min) => !needs_upgrade(client_version, min),
+        None => false,
+    }
+}
+
 /// Read the raw `X-Atomic-Min-Version` header value, if present and valid UTF-8.
 ///
 /// Returns `None` when the header is absent or its value cannot be decoded.
@@ -119,6 +132,35 @@ mod tests {
     #[test]
     fn unparseable_required_no_upgrade() {
         assert!(!needs_upgrade("1.0.0", "not-a-version"));
+    }
+
+    // --- satisfies_min_version ---
+
+    #[test]
+    fn older_client_does_not_satisfy_min_version() {
+        assert!(!satisfies_min_version("0.22.9", Some("0.23.0")));
+    }
+
+    #[test]
+    fn newer_patch_client_satisfies_min_version() {
+        // 0.23.1 satisfies a 0.23.0 minimum.
+        assert!(satisfies_min_version("0.23.1", Some("0.23.0")));
+    }
+
+    #[test]
+    fn equal_version_satisfies_min_version() {
+        assert!(satisfies_min_version("0.23.0", Some("0.23.0")));
+    }
+
+    #[test]
+    fn newer_minor_client_satisfies_min_version() {
+        assert!(satisfies_min_version("0.24.0", Some("0.23.0")));
+    }
+
+    #[test]
+    fn missing_server_header_does_not_establish_compatibility() {
+        // No header: compatibility cannot be established.
+        assert!(!satisfies_min_version("0.23.1", None));
     }
 
     // --- check_min_version_header ---

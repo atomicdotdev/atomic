@@ -131,11 +131,13 @@ pub enum RemoteError {
         view: String,
     },
 
-    /// The client and server are running incompatible versions.
+    /// The client is older than the server's reported minimum version.
     ///
-    /// Surfaces when the binary sync-pack wire format cannot be decoded,
-    /// which almost always means the server is on a different release than
-    /// the client. Downgrade or upgrade one side to match the other.
+    /// Surfaces when the binary sync-pack wire format cannot be decoded and
+    /// the client does not satisfy the server's `X-Atomic-Min-Version` (or
+    /// the server did not report one). A decode failure on a client at or
+    /// above the minimum is not a version problem and surfaces as a plain
+    /// [`RemoteError::ProtocolError`] instead.
     #[error("{}", version_mismatch_message(client_version, server_version.as_deref()))]
     VersionMismatch {
         /// The local CLI version.
@@ -144,6 +146,20 @@ pub enum RemoteError {
         server_version: Option<String>,
         /// The underlying decode error, kept for diagnostics.
         cause: String,
+    },
+
+    /// No Atomic repository exists at the address the client was pointed at.
+    ///
+    /// Surfaces when a `/code` sync request gets a 404, or a 200 whose body
+    /// is an HTML page rather than pack bytes. The message is assembled from
+    /// one standard wording (`invalid_repo_address_message`) so every code
+    /// path that reports a missing repository says the same thing.
+    #[error("{}", invalid_repo_address_message(.url, .server_code.as_deref()))]
+    InvalidRepoAddress {
+        /// The URL that was used.
+        url: String,
+        /// The server's API error code, when the response carried the JSON envelope.
+        server_code: Option<String>,
     },
 
     /// The operation was cancelled.
@@ -167,6 +183,29 @@ fn version_mismatch_message(client_version: &str, server_version: Option<&str>) 
          Client version: {client_version}{server_line}\n  \
          Hint: run 'atomic update' to upgrade, or ask the storage owner for their server version."
     )
+}
+
+/// The one message shown whenever no Atomic repository exists at the
+/// address a client was pointed at — the single source of wording for this
+/// diagnosis.
+const NOT_A_REPO_ADDRESS: &str = "Not a valid Atomic repository address";
+
+/// The canonical shape of a repository code endpoint, shown with
+/// [`NOT_A_REPO_ADDRESS`] so the user knows what a valid address looks like.
+const REPO_ADDRESS_SHAPE: &str =
+    "a repository code endpoint looks like …/workspaces/<workspace>/projects/<project>/code";
+
+/// Build the display message for [`RemoteError::InvalidRepoAddress`].
+///
+/// This is the single source of wording for "no Atomic repository at the
+/// address": the sentences above are the only place they are written, so a
+/// wording change here propagates to every code path at once. Callers pass
+/// facts (the server's API error code), never prose.
+fn invalid_repo_address_message(url: &str, server_code: Option<&str>) -> String {
+    let server = server_code
+        .map(|code| format!(" (server: {code})"))
+        .unwrap_or_default();
+    format!("{NOT_A_REPO_ADDRESS}: {url}{server}\n  {REPO_ADDRESS_SHAPE}")
 }
 
 /// Format a list of hashes for display.
@@ -288,6 +327,18 @@ impl RemoteError {
         }
     }
 
+    /// Create a "no Atomic repository at this address" error.
+    ///
+    /// `server_code` is the `code` field of the server's JSON error envelope,
+    /// when the response carried one. The wording is standardized — see
+    /// [`invalid_repo_address_message`].
+    pub fn invalid_repo_address(url: impl Into<String>, server_code: Option<String>) -> Self {
+        Self::InvalidRepoAddress {
+            url: url.into(),
+            server_code,
+        }
+    }
+
     /// Create a generic error.
     pub fn other(message: impl Into<String>) -> Self {
         Self::Other(message.into())
@@ -388,6 +439,10 @@ impl RemoteError {
             Self::VersionMismatch { .. } => {
                 Some("Run 'atomic update' to upgrade your CLI, or contact the server owner.")
             }
+            Self::InvalidRepoAddress { .. } => Some(
+                "A repository code endpoint looks like \
+                 https://<server>/workspaces/<workspace>/projects/<project>/code.",
+            ),
             _ => None,
         }
     }
@@ -506,6 +561,34 @@ mod tests {
     fn test_version_mismatch_is_not_retryable() {
         let err = RemoteError::version_mismatch("0.17.0", None::<String>, "cause");
         assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn test_invalid_repo_address_message() {
+        let err = RemoteError::invalid_repo_address(
+            "https://atomic.atomic.storage/workspaces/crm/",
+            Some("PROJECT_NOT_FOUND".to_string()),
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Not a valid Atomic repository address"),
+            "should lead with the diagnosis:\n{msg}"
+        );
+        assert!(
+            msg.contains("(server: PROJECT_NOT_FOUND)"),
+            "should relay the server's error code:\n{msg}"
+        );
+        assert!(msg.contains("workspaces/crm/"), "should name the URL:\n{msg}");
+        assert!(err.suggestion().is_some());
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn test_invalid_repo_address_message_without_server_code() {
+        let err = RemoteError::invalid_repo_address("https://host/workspaces/crm/", None);
+        let msg = err.to_string();
+        assert!(msg.contains("Not a valid Atomic repository address"));
+        assert!(!msg.contains("(server:"), "no code, no parenthetical:\n{msg}");
     }
 
     #[test]
