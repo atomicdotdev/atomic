@@ -268,6 +268,43 @@ message InsightsIntentDetail {
 }
 
 // ---------------------------------------------------------------------------
+// Session provenance
+// ---------------------------------------------------------------------------
+
+// One node of the provenance graphs a session's turns were recorded as:
+// something the agent did. Only the hashed skeleton of a graph is read; a
+// node's detail (the full tool arguments and output) is never returned.
+//
+// SHAPE-CONFIRM (session provenance): the fields below are the skeleton of
+// atomic-core's ProvenanceNode as it is stored today, drafted from the code.
+message InsightsProvenanceNode {
+  // Hash of the provenance graph the node is in.
+  string graph = 1;
+  // The node's id within that graph.
+  string id = 2;
+  // What kind of thing was done, as the graph names it: `goal`,
+  // `exploration`, `decision`, `commitment`, `verification`, `execution`,
+  // `human_gate`, `patch_proposal`, `error`, `todo`, `todo_status_change`,
+  // `phase_transition`, `lesson`, `llm_response`, `human_gate_resolution`.
+  // A reader must expect kinds it does not know.
+  string kind = 3;
+  // When it happened, as the session recorded it.
+  optional google.protobuf.Timestamp at = 4;
+  // One line saying what was done, as recorded: put on one line and cut
+  // when long, otherwise unchanged. It is free text the agent's tooling
+  // wrote (a command line, the start of the prompt or of the model's answer,
+  // the first line of a tool's error) and can name files of the machine the
+  // session ran on. It is not filtered here.
+  string summary = 5;
+  // The tool that did it, for a tool call.
+  optional string tool = 6;
+  // How long the tool call ran.
+  optional uint64 duration_ms = 7;
+  // The change the node produced, when it produced one.
+  optional string change = 8;
+}
+
+// ---------------------------------------------------------------------------
 // Outcomes
 // ---------------------------------------------------------------------------
 //
@@ -500,6 +537,46 @@ message GetIntentInsightsRequest {
 message GetIntentInsightsResponse {
   string view = 1;
   InsightsIntentDetail intent = 2;
+}
+
+message ListSessionProvenanceInsightsRequest {
+  RepositoryRef repository = 1;
+  ViewRef view = 2;
+  // The intent's uid or its display key.
+  string intent = 3;
+  // The session's id, as `InsightsIntentSession.id` gives it. The nodes
+  // listed are those of the turns that session spent on this intent.
+  string session = 4;
+  bool all_views = 5;
+  // Where to continue: `next_cursor` of the previous page, echoed back
+  // unchanged. Omitted starts at the first node.
+  optional PageCursor cursor = 6;
+  optional PageBudget budget = 7;
+}
+message ListSessionProvenanceInsightsResponse {
+  // The view answered for.
+  string view = 1;
+  string session = 2;
+  // The agent as the session's graphs name it for display.
+  optional string agent = 3;
+  // How many provenance graphs the whole list comes from: one per turn the
+  // session spent on the intent.
+  uint64 graphs = 4;
+  // Turns the session spent on the intent whose graph this repository does
+  // not hold or could not read. Their nodes are not in the list.
+  uint64 graphs_unavailable = 8;
+  // In the order the session produced them: a turn's graph after the one
+  // it continues (turns the chain does not order by the time they state,
+  // then by hash), a graph's nodes as the graph stores them. One page of them:
+  // see `next_cursor`. No node carries a cost; what a session cost is on
+  // `InsightsIntentSession.usage`.
+  repeated InsightsProvenanceNode nodes = 5;
+  // Set when more nodes follow; pass it as `cursor` to continue. `seq` is
+  // the position of the next node in the list.
+  optional PageCursor next_cursor = 6;
+  // Identifies the list this page was cut from (a digest of the whole
+  // list), as for `ListIntentInsights`.
+  bytes list_id = 7;
 }
 
 message ListOutcomeInsightsRequest {

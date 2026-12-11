@@ -99,6 +99,7 @@ const METHOD_MATRIX: &[(&str, &str)] = &[
     ("InsightsService", "GetIntentInsights"),
     ("InsightsService", "ListOutcomeInsights"),
     ("InsightsService", "GetOverviewInsights"),
+    ("InsightsService", "ListSessionProvenanceInsights"),
     ("ProvenanceService", "DispatchTurnEvent"),
     ("ProvenanceService", "AppendHookLog"),
     ("ProvenanceService", "LoadHookLog"),

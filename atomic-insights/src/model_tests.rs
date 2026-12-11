@@ -243,6 +243,23 @@ fn a_session_reports_its_turns_and_the_changes_they_produced() {
 }
 
 #[test]
+fn a_session_s_work_is_found_by_the_intent_s_uid_or_key() {
+    let model = model(&[]);
+    let by_uid = model.session_work("U1", "s1").unwrap();
+    assert_eq!(model.session_work("ATOM-1", "s1").unwrap(), by_uid);
+    // One entry per turn the intent's own session row counts: a graph the
+    // repository holds, or a turn counted as having none here.
+    let detail = model.intent("U1").unwrap().unwrap();
+    assert_eq!(
+        by_uid.graphs.len() as u64 + by_uid.unavailable,
+        detail.sessions[0].turns
+    );
+    // Neither an unknown intent nor a session the intent does not have.
+    assert_eq!(model.session_work("NOPE", "s1"), None);
+    assert_eq!(model.session_work("U1", "other"), None);
+}
+
+#[test]
 fn view_usage_covers_only_the_changes_the_view_lists() {
     let report = model(&["TURN", "OTHER", "GONE"])
         .usage(Window::default())

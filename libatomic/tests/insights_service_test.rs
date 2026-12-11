@@ -6,7 +6,11 @@
 
 use std::path::Path;
 
-use atomic_core::change::{AITool, AIVendor, Author, ChangeHeader, Provenance};
+use atomic_core::change::{
+    AITool, AIVendor, Author, ChangeHeader, Provenance, ProvenanceGraph, ProvenanceNode,
+    ProvenanceNodeKind,
+};
+use atomic_core::types::{Base32, Hash};
 use atomic_repository::{
     IntentCreateOptions, IntentUpdateOptions, RecordOptions, Repository, TrackingOptions,
 };
@@ -399,7 +403,7 @@ async fn an_overview_puts_repositories_side_by_side() {
 #[tokio::test]
 async fn reading_a_view_s_workflow_leaves_the_repository_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
-    seeded(dir.path());
+    let (intent, _, _) = with_sessions(dir.path());
     let stored = |path: &Path| {
         let repo = Repository::open_readonly(path).unwrap();
         (
@@ -415,6 +419,19 @@ async fn reading_a_view_s_workflow_leaves_the_repository_as_it_was() {
     let service = LocalService::new();
     let repository = Some(resolve(&service, dir.path()).await);
     for all_views in [false, true] {
+        let listed = session_nodes(
+            &service,
+            proto::ListSessionProvenanceInsightsRequest {
+                repository: repository.clone(),
+                intent: intent.clone(),
+                session: "sess-1".into(),
+                all_views,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.nodes.len(), 4);
         call::<_, proto::ListIntentInsightsResponse>(
             &service,
             "/atomic.InsightsService/ListIntentInsights",
@@ -429,6 +446,296 @@ async fn reading_a_view_s_workflow_leaves_the_repository_as_it_was() {
     }
 
     assert_eq!(stored(dir.path()), before);
+}
+
+/// One node of a turn's provenance graph, with the raw detail a report must
+/// never return.
+fn did(id: &str, kind: ProvenanceNodeKind, at: i64, summary: &str) -> ProvenanceNode {
+    ProvenanceNode {
+        id: id.into(),
+        kind,
+        timestamp: at,
+        summary: summary.into(),
+        detail: Some("{\"output_summary\":\"RAW-OUTPUT\"}".into()),
+        change_hash: None,
+        tool_name: (kind != ProvenanceNodeKind::Goal).then(|| "bash".to_string()),
+        tool_call_id: None,
+        duration_ms: (kind != ProvenanceNodeKind::Goal).then_some(150),
+        classified: false,
+        confidence: None,
+        consolidated_from: Vec::new(),
+    }
+}
+
+/// A seeded repository whose intent two sessions worked on: `sess-1` in two
+/// turns (the second continues the first, though it states an earlier time)
+/// plus one turn for no intent, and `sess-2` in one turn. Returns the
+/// intent's id and the hashes of `sess-1`'s two graphs on the intent.
+fn with_sessions(dir: &Path) -> (String, Hash, Hash) {
+    let intent = seeded(dir);
+    let repo = Repository::open(dir).unwrap();
+    let here = dir.display().to_string();
+    let turn = |session: &str, at: i64| {
+        ProvenanceGraph::builder(session, "opencode")
+            .agent_display_name("OpenCode")
+            .timestamp_millis(at)
+    };
+    let first = turn("sess-1", 5_000)
+        .plan_id(intent.clone())
+        .nodes(vec![
+            did(
+                "a-1",
+                ProvenanceNodeKind::Goal,
+                5_000,
+                "\"Ship the export\"",
+            ),
+            did(
+                "a-2",
+                ProvenanceNodeKind::Execution,
+                5_100,
+                &format!("cd {here} && pwd"),
+            ),
+            did(
+                "a-3",
+                ProvenanceNodeKind::Commitment,
+                5_200,
+                &format!("Edit {here}/export.py"),
+            ),
+        ])
+        .build();
+    let first_hash = repo.save_provenance_graph(&first).unwrap();
+    let second = turn("sess-1", 1_000)
+        .plan_id(intent.clone())
+        .previous(first_hash)
+        .nodes(vec![did(
+            "b-1",
+            ProvenanceNodeKind::Verification,
+            1_000,
+            &format!("cd {here} && cargo test (passed)"),
+        )])
+        .build();
+    let second_hash = repo.save_provenance_graph(&second).unwrap();
+    let elsewhere = turn("sess-1", 9_000)
+        .nodes(vec![did(
+            "c-1",
+            ProvenanceNodeKind::Goal,
+            9_000,
+            "Something for no intent",
+        )])
+        .build();
+    repo.save_provenance_graph(&elsewhere).unwrap();
+    let other = turn("sess-2", 7_000)
+        .plan_id(intent.clone())
+        .nodes(vec![did(
+            "d-1",
+            ProvenanceNodeKind::Goal,
+            7_000,
+            "Another session",
+        )])
+        .build();
+    repo.save_provenance_graph(&other).unwrap();
+    (intent, first_hash, second_hash)
+}
+
+async fn session_nodes(
+    service: &LocalService,
+    request: proto::ListSessionProvenanceInsightsRequest,
+) -> Result<proto::ListSessionProvenanceInsightsResponse, tonic::Status> {
+    call(
+        service,
+        "/atomic.InsightsService/ListSessionProvenanceInsights",
+        &request,
+    )
+    .await
+}
+
+/// What a session did for an intent comes node by node, in the order the
+/// session produced it, from the graphs its turns were recorded as.
+#[tokio::test]
+async fn a_session_s_provenance_is_listed_node_by_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let (intent, first_hash, second_hash) = with_sessions(dir.path());
+    let service = LocalService::new();
+    let repository = Some(resolve(&service, dir.path()).await);
+
+    // The intent's own session rows name the sessions to ask about.
+    let detail = call::<_, proto::GetIntentInsightsResponse>(
+        &service,
+        "/atomic.InsightsService/GetIntentInsights",
+        &proto::GetIntentInsightsRequest {
+            repository: repository.clone(),
+            intent: intent.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .intent
+    .unwrap();
+    let rows: Vec<(&str, u64)> = detail
+        .sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session.turns))
+        .collect();
+    assert_eq!(rows, [("sess-1", 2), ("sess-2", 1)]);
+
+    let listed = session_nodes(
+        &service,
+        proto::ListSessionProvenanceInsightsRequest {
+            repository: repository.clone(),
+            intent: intent.clone(),
+            session: "sess-1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.session, "sess-1");
+    assert_eq!(listed.agent.as_deref(), Some("OpenCode"));
+    assert_eq!((listed.graphs, listed.graphs_unavailable), (2, 0));
+    assert!(listed.next_cursor.is_none());
+    // The turn that continues another comes after it, whatever time it
+    // states; the turn for no intent and the other session are not here.
+    let ids: Vec<&str> = listed.nodes.iter().map(|node| node.id.as_str()).collect();
+    assert_eq!(ids, ["a-1", "a-2", "a-3", "b-1"]);
+    let kinds: Vec<&str> = listed.nodes.iter().map(|node| node.kind.as_str()).collect();
+    assert_eq!(kinds, ["goal", "execution", "commitment", "verification"]);
+    // A summary is the recorded one; nothing of the raw detail is told.
+    let here = dir.path().display().to_string();
+    let summaries: Vec<&str> = listed
+        .nodes
+        .iter()
+        .map(|node| node.summary.as_str())
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            "\"Ship the export\"".to_string(),
+            format!("cd {here} && pwd"),
+            format!("Edit {here}/export.py"),
+            format!("cd {here} && cargo test (passed)"),
+        ]
+    );
+    for node in &listed.nodes {
+        assert!(!format!("{node:?}").contains("RAW-OUTPUT"));
+    }
+    assert_eq!(listed.nodes[0].graph, first_hash.to_base32());
+    assert_eq!(listed.nodes[3].graph, second_hash.to_base32());
+    assert_eq!(listed.nodes[0].tool, None);
+    assert_eq!(listed.nodes[1].tool.as_deref(), Some("bash"));
+    assert_eq!(listed.nodes[1].duration_ms, Some(150));
+    assert_eq!(listed.nodes[1].at.as_ref().map(|at| at.seconds), Some(5));
+
+    // The other session has its own list.
+    let other = session_nodes(
+        &service,
+        proto::ListSessionProvenanceInsightsRequest {
+            repository: repository.clone(),
+            intent: intent.clone(),
+            session: "sess-2".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = other.nodes.iter().map(|node| node.id.as_str()).collect();
+    assert_eq!(ids, ["d-1"]);
+
+    // A page at a time: nothing skipped or repeated, one list id throughout.
+    let mut cursor = None;
+    let mut paged = Vec::new();
+    let mut list_ids = Vec::new();
+    loop {
+        let page = session_nodes(
+            &service,
+            proto::ListSessionProvenanceInsightsRequest {
+                repository: repository.clone(),
+                intent: intent.clone(),
+                session: "sess-1".into(),
+                cursor,
+                budget: Some(proto::PageBudget {
+                    max_items: Some(3),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(page.nodes.len() <= 3);
+        paged.extend(page.nodes.into_iter().map(|node| node.id));
+        list_ids.push(page.list_id);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, ["a-1", "a-2", "a-3", "b-1"]);
+    assert_eq!(list_ids.len(), 2);
+    assert_eq!(list_ids[0], list_ids[1]);
+    assert_eq!(list_ids[0], listed.list_id);
+}
+
+/// A turn whose graph the repository does not hold is counted, and a
+/// session or intent that is not there is refused, not answered with an
+/// empty list.
+#[tokio::test]
+async fn a_session_s_provenance_says_what_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (intent, _, second_hash) = with_sessions(dir.path());
+    // Take the second turn's graph away, as a repository that was never
+    // sent it would be.
+    let name = format!("{}.provenance", second_hash.to_base32());
+    fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|file| file == name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    std::fs::remove_file(find(dir.path(), &name).expect("the graph is stored as a file")).unwrap();
+
+    let service = LocalService::new();
+    let repository = Some(resolve(&service, dir.path()).await);
+    let ask = |intent: &str, session: &str| {
+        session_nodes(
+            &service,
+            proto::ListSessionProvenanceInsightsRequest {
+                repository: repository.clone(),
+                intent: intent.into(),
+                session: session.into(),
+                ..Default::default()
+            },
+        )
+    };
+
+    let listed = ask(&intent, "sess-1").await.unwrap();
+    assert_eq!((listed.graphs, listed.graphs_unavailable), (1, 1));
+    let ids: Vec<&str> = listed.nodes.iter().map(|node| node.id.as_str()).collect();
+    assert_eq!(ids, ["a-1", "a-2", "a-3"]);
+
+    assert_eq!(
+        ask(&intent, "no-such-session").await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        ask("NOPE-1", "sess-1").await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        ask(&intent, "").await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        ask("", "sess-1").await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
 }
 
 /// A long list comes a page at a time: as many as the caller's budget
@@ -623,6 +930,7 @@ fn every_report_field_has_its_message_field() {
     let delivery = include_str!("../../atomic-insights/src/delivery.rs");
     let overview = include_str!("../../atomic-insights/src/overview.rs");
     let overview_outcome = include_str!("../../atomic-insights/src/overview_outcome.rs");
+    let session = include_str!("../../atomic-insights/src/session.rs");
     let pairs = [
         (usage, "Tokens", "InsightsTokens"),
         (usage, "Spend", "InsightsSpend"),
@@ -645,6 +953,7 @@ fn every_report_field_has_its_message_field() {
         (intents, "StatusChange", "InsightsStatusChange"),
         (intents, "IntentSession", "InsightsIntentSession"),
         (intents, "IntentDetail", "InsightsIntentDetail"),
+        (session, "SessionNode", "InsightsProvenanceNode"),
         (outcomes, "Condition", "InsightsCondition"),
         (outcomes, "Outcome", "InsightsOutcome"),
         (outcomes, "Unlinked", "InsightsUnlinked"),

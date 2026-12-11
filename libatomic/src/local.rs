@@ -26,6 +26,7 @@ use crate::atomic::{
 use crate::atomic::{
     insights_service_server::InsightsService, GetIntentInsightsRequest, GetOverviewInsightsRequest,
     GetUsageInsightsRequest, ListIntentInsightsRequest, ListOutcomeInsightsRequest,
+    ListSessionProvenanceInsightsRequest,
 };
 use crate::daemon::services_insights::InsightsImpl;
 use crate::daemon::{
@@ -487,6 +488,16 @@ impl LocalService {
                     state: self.state.clone(),
                 }
                 .list_outcome_insights(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.InsightsService/ListSessionProvenanceInsights" => {
+                let request = decode::<ListSessionProvenanceInsightsRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = InsightsImpl {
+                    state: self.state.clone(),
+                }
+                .list_session_provenance_insights(Request::new(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }

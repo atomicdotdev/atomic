@@ -23,7 +23,7 @@ completion engine are load-bearing surfaces.
 
 ---
 
-## 1. Method inventory (119 RPCs / 17 services, contract revision 3)
+## 1. Method inventory (120 RPCs / 17 services, contract revision 3)
 
 | Service | RPCs | Scopes |
 |---|---|---|
@@ -40,7 +40,7 @@ completion engine are load-bearing surfaces.
 | SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject, PreviewSyncIdentity | all LOCAL |
 | GitInteropService | ImportFromGit, PreviewGitImport, PushToGit | LOCAL |
 | TriageService | ListTriageCandidates | BOTH |
-| InsightsService | GetUsageInsights, ListIntentInsights, GetIntentInsights, ListOutcomeInsights, GetOverviewInsights | all BOTH |
+| InsightsService | GetUsageInsights, ListIntentInsights, GetIntentInsights, ListOutcomeInsights, GetOverviewInsights, ListSessionProvenanceInsights | all BOTH |
 | ReviewService | GenerateReview, RenderReview, PrepareSourceReview, GetReview, InspectReviews | BOTH |
 | ReviewService | OpenReview, ApproveReview, CancelReviewJob | LOCAL |
 | MaintenanceService | Repair, CheckRepository, ReindexWorkspace, CompactDatabase | LOCAL, BOTH, LOCAL, LOCAL |

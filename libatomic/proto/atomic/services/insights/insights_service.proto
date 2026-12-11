@@ -51,4 +51,14 @@ service InsightsService {
     option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
+  // What one agent session did for an intent, node by node, read from the
+  // provenance graphs its turns were recorded as. SHAPE-CONFIRM (session
+  // provenance): see insights_messages.proto.
+  rpc ListSessionProvenanceInsights(ListSessionProvenanceInsightsRequest) returns (ListSessionProvenanceInsightsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "knowledge.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
 }
