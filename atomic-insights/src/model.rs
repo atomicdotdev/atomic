@@ -125,6 +125,16 @@ pub enum ModelError {
     Usage(#[from] UsageError),
 }
 
+/// The turns one session spent on one intent, as the view's graph has them:
+/// the provenance graph of each, in the session's own turn order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionWork {
+    /// Hashes of the graphs the repository holds.
+    pub graphs: Vec<String>,
+    /// Turns whose graph the repository does not hold.
+    pub unavailable: u64,
+}
+
 impl InsightsModel {
     /// Derive the model of one view.
     pub fn derive(inputs: &ModelInputs<'_>) -> Result<Self, ModelError> {
@@ -303,6 +313,29 @@ impl InsightsModel {
             .collect::<Result<Vec<_>, _>>()?;
         rows.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.uid.cmp(&b.uid)));
         Ok(rows)
+    }
+
+    /// One session's work on an intent (named by uid or display key): the
+    /// provenance graphs of the turns [`IntentSession::turns`] counts, in the
+    /// session's own turn order. `None` when the view has no such intent, or
+    /// the intent no such session.
+    pub fn session_work(&self, intent: &str, session: &str) -> Option<SessionWork> {
+        let intent = self
+            .intents
+            .get(intent)
+            .or_else(|| self.intents.values().find(|known| known.key == intent))?;
+        intent
+            .sessions
+            .iter()
+            .find(|known| known.id == session)
+            .map(|known| SessionWork {
+                graphs: known.turn_graphs.values().flatten().cloned().collect(),
+                unavailable: known
+                    .turn_graphs
+                    .values()
+                    .filter(|graph| graph.is_none())
+                    .count() as u64,
+            })
     }
 
     /// One intent, by uid or display key.

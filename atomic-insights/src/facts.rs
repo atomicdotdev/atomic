@@ -47,12 +47,20 @@ pub(super) struct ChangeFacts {
     pub(super) reviewed: bool,
 }
 
+/// What a provenance graph's name in the knowledge graph opens with; its
+/// hash follows.
+const PROVENANCE_IRI_PREFIX: &str = "urn:atomic:provenance:blake3-256:";
+
 #[derive(Debug, Clone)]
 pub(super) struct SessionFacts {
     pub(super) id: String,
     pub(super) status: Option<String>,
     pub(super) turns: Vec<Option<DateTime<Utc>>>,
     pub(super) changes: BTreeSet<String>,
+    /// The provenance graph each of those turns was recorded as, in the
+    /// session's own turn order (a turn's number, then its id): the graph's
+    /// hash, or `None` for a turn whose graph the repository does not hold.
+    pub(super) turn_graphs: BTreeMap<(u64, String), Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +234,20 @@ pub(super) fn intent_facts<'a>(
                 status: meta_str(session, "status").map(str::to_string),
                 turns: Vec::new(),
                 changes: BTreeSet::new(),
+                turn_graphs: BTreeMap::new(),
             });
+        // The ledger numbers a session's turns in its canonical order (a turn
+        // after the one it continues); a turn is explained by its graph only
+        // when the repository holds that graph.
+        let number = iri::parse_turn(turn).map_or(u64::MAX, |(_, _, number)| u64::from(number));
+        let explained_by = graph
+            .targets(turn, Predicate::TurnExplainedBy)
+            .first()
+            .and_then(|id| id.strip_prefix(PROVENANCE_IRI_PREFIX))
+            .map(str::to_string);
+        facts
+            .turn_graphs
+            .insert((number, (*turn).to_string()), explained_by);
         facts.turns.push(
             graph
                 .node(turn)

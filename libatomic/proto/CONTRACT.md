@@ -451,9 +451,30 @@ the way to read the graph itself.
   whatever the budget says (more only when one intent alone is larger) and
   always at least one. The list is derived again per page; every page carries
   `list_id`, a digest of the whole list, so a caller sees when two pages were
-  cut from different lists and starts over. The other four methods return one
-  report each, bounded by the requested days (and, for the overview, by 200
-  repositories).
+  cut from different lists and starts over. `ListSessionProvenanceInsights`
+  pages a session's nodes the same way (1000 to a page unless the budget says
+  otherwise). The other four methods return one report each, bounded by the
+  requested days (and, for the overview, by 200 repositories).
+- **What a session did (`ListSessionProvenanceInsights`).** The turns a
+  session spent on an intent are the ones the intent's own session row
+  counts: the view's graph names them and the provenance graph each was
+  recorded as. The nodes of those graphs are listed turn after turn in the
+  session's own turn order (a turn after the one it continues), each graph's
+  nodes in the order the graph stores them, so the same repository content
+  gives the same list. Only a graph's hashed skeleton is read: a node's kind,
+  time, one-line summary, tool and duration. A node's detail (the full tool
+  arguments and output) is never returned. A summary is returned as recorded,
+  put on one line and cut when long. It is free text the agent's tooling wrote
+  (a command line, the start of the prompt or of the model's answer, the first
+  line of a tool's error), so it can name files of the machine the session ran
+  on; it is not filtered, because the skeleton is what a reader of the
+  repository can already read and a partial filter would promise more than it
+  keeps. A turn whose graph the repository does not hold or could not read is
+  counted in `graphs_unavailable`, not passed over.
+  No node carries a cost: what a session cost is recorded per turn and is on
+  the intent's session row. The node messages are marked `SHAPE-CONFIRM
+  (session provenance)`: they mirror atomic-core's `ProvenanceNode` as stored
+  today.
 - **Outcomes are drafted, not settled.** An outcome is a goal whose file says
   `kind: outcome`, with its budget, due date and checklist read from that file.
   No Atomic command writes those fields and the vault's ontology does not
@@ -469,8 +490,8 @@ the way to read the graph itself.
   field was not recorded; it is never a zero standing in for unknown.
 - **Errors** carry an `ErrorCode`: `INVALID_ARGUMENT` (a bad day, a reversed
   window, a view name and id that disagree, a cursor past the end),
-  `NOT_FOUND` (unknown view or intent), `REPOSITORY` (the view could not be
-  read), `INTERNAL`.
+  `NOT_FOUND` (unknown view or intent, or a session the intent does not
+  have), `REPOSITORY` (the view could not be read), `INTERNAL`.
 - **`GetOverviewInsights` names several repositories.** It is the one request
   that does not open with a single `RepositoryRef`: each entry carries its own,
   and each is resolved and authorized independently, exactly as a single-

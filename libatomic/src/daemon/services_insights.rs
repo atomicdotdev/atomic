@@ -18,6 +18,7 @@ use std::sync::Arc;
 use atomic_insights::model::InsightsModel;
 use atomic_insights::overview::{overview, RepositoryNumbers, RepositoryPart};
 use atomic_insights::read_model::{build_model, build_model_all_views, BuildError};
+use atomic_insights::session::{session_graphs, session_provenance, SessionError};
 use atomic_insights::usage::Window;
 use chrono::NaiveDate;
 use tonic::{Request, Response, Status};
@@ -39,6 +40,7 @@ pub const METHODS: &[&str] = &[
     "GetIntentInsights",
     "ListOutcomeInsights",
     "GetOverviewInsights",
+    "ListSessionProvenanceInsights",
 ];
 
 fn day(name: &str, value: Option<&str>) -> Result<Option<NaiveDate>, Status> {
@@ -136,6 +138,8 @@ pub fn usage_response(
 
 /// The most intents one page holds when the caller names no budget.
 pub const DEFAULT_PAGE_INTENTS: usize = 500;
+/// The most provenance nodes one page holds when the caller names no budget.
+pub const DEFAULT_PAGE_NODES: usize = 1000;
 /// The most bytes of intents one page holds (unless a single intent is
 /// larger): half of what a message may be, so the page fits whatever else
 /// the response carries.
@@ -158,6 +162,7 @@ fn page<T: prost::Message>(
     all: Vec<T>,
     cursor: Option<&PageCursor>,
     budget: Option<&PageBudget>,
+    default_items: usize,
 ) -> Result<Page<T>, Status> {
     // `seq` selects the item, as the contract's cursor says; these items
     // never span pages, so `offset` stays zero.
@@ -173,7 +178,7 @@ fn page<T: prost::Message>(
         .and_then(|budget| budget.max_items)
         .map(|items| items as usize)
         .filter(|items| *items > 0)
-        .unwrap_or(DEFAULT_PAGE_INTENTS);
+        .unwrap_or(default_items);
     let max_bytes = budget
         .and_then(|budget| budget.max_bytes)
         .map(|bytes| bytes as usize)
@@ -231,6 +236,7 @@ pub fn intents_response(
         typed::<_, Vec<InsightsIntentSummary>>(&intents)?,
         request.cursor.as_ref(),
         request.budget.as_ref(),
+        DEFAULT_PAGE_INTENTS,
     )?;
     Ok(ListIntentInsightsResponse {
         view: model.view().to_string(),
@@ -263,6 +269,58 @@ pub fn intent_response(
     Ok(GetIntentInsightsResponse {
         view: model.view().to_string(),
         intent: Some(typed(&intent)?),
+    })
+}
+
+/// What one session did for an intent, node by node. `repo` is read for the
+/// provenance graphs of the changes the session's turns produced; the model
+/// says which changes those are, so the list covers the same turns the
+/// intent's own session row counts.
+pub fn session_provenance_response(
+    repo: &atomic_repository::Repository,
+    model: &InsightsModel,
+    request: &ListSessionProvenanceInsightsRequest,
+) -> Result<ListSessionProvenanceInsightsResponse, Status> {
+    if request.intent.is_empty() || request.session.is_empty() {
+        return Err(domain_status(
+            ErrorCode::InvalidArgument,
+            "intent and session required",
+        ));
+    }
+    let work = model
+        .session_work(&request.intent, &request.session)
+        .ok_or_else(|| {
+            domain_status(
+                ErrorCode::NotFound,
+                format!(
+                    "session {} not found on intent {}",
+                    request.session, request.intent
+                ),
+            )
+        })?;
+    let read = session_graphs(repo, &work).map_err(|error| match error {
+        SessionError::BadHash(_) => derive_error(error),
+    })?;
+    let report = session_provenance(&request.session, read);
+    let Page {
+        items: nodes,
+        next: next_cursor,
+        list_id,
+    } = page(
+        typed::<_, Vec<InsightsProvenanceNode>>(&report.nodes)?,
+        request.cursor.as_ref(),
+        request.budget.as_ref(),
+        DEFAULT_PAGE_NODES,
+    )?;
+    Ok(ListSessionProvenanceInsightsResponse {
+        view: model.view().to_string(),
+        session: report.session,
+        agent: report.agent,
+        graphs: report.graphs,
+        graphs_unavailable: report.graphs_unavailable,
+        nodes,
+        next_cursor,
+        list_id,
     })
 }
 
@@ -382,6 +440,30 @@ impl InsightsImpl {
         include_inherited: bool,
         all_views: bool,
     ) -> Result<InsightsModel, Status> {
+        self.answer(
+            method,
+            repository,
+            view,
+            include_inherited,
+            all_views,
+            |_, model| Ok(model),
+        )
+        .await
+    }
+
+    /// An answer that needs the repository beside the view's model: both are
+    /// read in one place, and `answer` gets them together.
+    async fn answer<T: Send + 'static>(
+        &self,
+        method: &'static str,
+        repository: Option<&RepositoryRef>,
+        view: Option<ViewRef>,
+        include_inherited: bool,
+        all_views: bool,
+        answer: impl FnOnce(&atomic_repository::Repository, InsightsModel) -> Result<T, Status>
+            + Send
+            + 'static,
+    ) -> Result<T, Status> {
         let reference = repository
             .ok_or_else(|| domain_status(ErrorCode::InvalidArgument, "repository required"))?;
         let handle = self.state.resolve(reference)?;
@@ -399,12 +481,13 @@ impl InsightsImpl {
                         .map_err(repository_error)?
                 }
             };
-            if all_views {
+            let model = if all_views {
                 build_model_all_views(&repo, &view)
             } else {
                 build_model(&repo, &view, include_inherited)
             }
-            .map_err(build_status)
+            .map_err(build_status)?;
+            answer(&repo, model)
         })
         .await
         .map_err(|e| domain_status(ErrorCode::Internal, e.to_string()))?
@@ -466,6 +549,29 @@ impl insights_service_server::InsightsService for InsightsImpl {
             )
             .await?;
         Ok(Response::new(intent_response(&model, &request)?))
+    }
+
+    async fn list_session_provenance_insights(
+        &self,
+        request: Request<ListSessionProvenanceInsightsRequest>,
+    ) -> Result<Response<ListSessionProvenanceInsightsResponse>, Status> {
+        let request = request.into_inner();
+        let (repository, view, all_views) = (
+            request.repository.clone(),
+            request.view.clone(),
+            request.all_views,
+        );
+        let response = self
+            .answer(
+                "ListSessionProvenanceInsights",
+                repository.as_ref(),
+                view,
+                false,
+                all_views,
+                move |repo, model| session_provenance_response(repo, &model, &request),
+            )
+            .await?;
+        Ok(Response::new(response))
     }
 
     async fn list_outcome_insights(

@@ -9,6 +9,8 @@
 //! [`model`] turns that snapshot into the reports in [`usage`], [`intents`],
 //! [`outcomes`] and [`delivery`]; [`overview`] puts several repositories'
 //! reports side by side and adds them up.
+//! [`session`] lists what one agent session did for an intent, read from the
+//! provenance graphs its turns were recorded as.
 //!
 //! This is the one implementation of those numbers. The local service and
 //! the hosted server both call it, so the same repository gives the same
@@ -26,5 +28,6 @@ pub mod overview;
 pub mod overview_outcome;
 pub mod read_model;
 pub mod reviews;
+pub mod session;
 pub mod usage;
 pub mod vault_file;
