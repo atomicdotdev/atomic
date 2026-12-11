@@ -264,6 +264,16 @@ async fn record(service: &LocalService, repository: &proto::RepositoryRef, messa
 async fn native_sync_authenticates_transfers_graph_and_does_not_materialize_host_files() {
     let config = tempfile::tempdir().unwrap();
     let _environment = Environment::isolated(config.path());
+    let absent_store = config.path().join("identities");
+    assert!(!absent_store.exists());
+    assert!(
+        atomic_remote::auth::preview_sync_identity("https://tenant.atomic.storage/code", None)
+            .is_err()
+    );
+    assert!(
+        !absent_store.exists(),
+        "preview must not initialize an identity store"
+    );
     let keypair = KeyPair::generate();
     let identity = Identity::new("registered", &keypair);
     let wrong_key = KeyPair::generate();
@@ -313,6 +323,81 @@ async fn native_sync_authenticates_transfers_graph_and_does_not_materialize_host
 
     let service = LocalService::new();
     let source_ref = resolve(&service, source.path()).await;
+    // Preview shares the actual selector but makes no network requests and
+    // does not expose tokens. Explicit misses never fall back to the default.
+    for (selected, expected_name, expected_status) in [
+        (Some("registered"), "registered", "available"),
+        (
+            Some("missing-preview-user"),
+            "missing-preview-user",
+            "missing",
+        ),
+    ] {
+        let preview: proto::PreviewSyncIdentityResponse = invoke(
+            &service,
+            "/atomic.SyncService/PreviewSyncIdentity",
+            &proto::PreviewSyncIdentityRequest {
+                repository: Some(source_ref.clone()),
+                remote: "origin".into(),
+                identity: selected.map(str::to_owned),
+                interactive_user: false,
+            },
+        )
+        .await;
+        assert_eq!(preview.identity_name, expected_name);
+        assert_eq!(preview.source, "explicit");
+        assert_eq!(preview.status, expected_status);
+        assert!(preview.expires_at.is_none());
+        assert_eq!(preview.remote_name, "origin");
+    }
+    let url_preview: proto::PreviewSyncIdentityResponse = invoke(
+        &service,
+        "/atomic.SyncService/PreviewSyncIdentity",
+        &proto::PreviewSyncIdentityRequest {
+            repository: Some(source_ref.clone()),
+            remote: "https://registered:should-not-leak@tenant.atomic.storage/code".into(),
+            identity: None,
+            interactive_user: false,
+        },
+    )
+    .await;
+    assert_eq!(url_preview.source, "url_userinfo");
+    assert_eq!(url_preview.identity_name, "registered");
+    assert_eq!(url_preview.remote_name, "(URL)");
+    assert!(!url_preview.interactive_user);
+    let user_preview: proto::PreviewSyncIdentityResponse = invoke(
+        &service,
+        "/atomic.SyncService/PreviewSyncIdentity",
+        &proto::PreviewSyncIdentityRequest {
+            repository: Some(source_ref.clone()),
+            remote: "origin".into(),
+            identity: None,
+            interactive_user: true,
+        },
+    )
+    .await;
+    assert!(user_preview.interactive_user);
+    assert_eq!(user_preview.identity_name, wrong_identity.name);
+    assert_eq!(user_preview.source, "default");
+    assert!(!format!("{url_preview:?}").contains("should-not-leak"));
+    assert_eq!(
+        state.lock().unwrap().requests,
+        0,
+        "preview must not contact the remote"
+    );
+    {
+        use libatomic::proto::sync_service_server::SyncService;
+        let transport = libatomic::daemon::services_sync::SyncImpl {
+            state: Arc::new(libatomic::daemon::state::DaemonState::new()),
+        };
+        let error = transport
+            .preview_sync_identity(tonic::Request::new(
+                proto::PreviewSyncIdentityRequest::default(),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    }
     let target_ref = resolve(&service, target.path()).await;
     let empty = tempfile::tempdir().unwrap();
     drop(Repository::init(empty.path()).unwrap());

@@ -15,6 +15,26 @@ type ExistingSemanticState = (
     Vec<atomic_core::crdt::BranchId>,
 );
 
+fn lifecycle_span_state<T: atomic_core::pristine::span_patch_storage::SpanPatchReadTxn>(
+    context: Option<&atomic_core::pristine::span_patch_storage::SpanRenderContext<'_, T>>,
+    inode: Inode,
+    span_recording: bool,
+) -> Result<Option<atomic_core::pristine::span_patch_storage::SpanRecordState>, RecordError> {
+    let Some(context) = context else {
+        return Ok(None);
+    };
+    let state = context
+        .record_state(inode)
+        .map_err(|error| RecordError::Database(error.to_string()))?;
+    if state.is_none() && span_recording {
+        context
+            .legacy_record_state(inode)
+            .map_err(|error| RecordError::Database(error.to_string()))
+    } else {
+        Ok(state)
+    }
+}
+
 fn span_namespace_dependencies<T: GraphTxnT>(
     txn: &T,
     visibility: &GraphVisibilityClosure,
@@ -2514,7 +2534,37 @@ impl Repository {
                     .map_err(|error| RecordError::Database(error.to_string()))?
                     .flatten(),
             };
-            let trunk = if position.is_some() {
+            // A fresh receiver can legitimately have no historical CRDT rows:
+            // legacy-backed and projected span files use the validated authored
+            // ranges instead. Match the content pass's representation choice
+            // before resolving an optional semantic attribute target. Native
+            // CRDT-backed files still require their canonical trunk mapping.
+            let projected_span_attributes = match (position, inode) {
+                (Some(_), Some(inode)) => {
+                    // A restored name's current closure still contains its deletion.
+                    // Validate the pre-delete content, not a dead graph's ranges.
+                    let state = if let Some(absent) = projected_absent
+                        .get(&path)
+                        .filter(|absent| absent.inode == inode && !absent.directory)
+                    {
+                        let baseline =
+                            visibility_before_deletions(&shared_txn, &absent.deleted_by)?;
+                        let context =
+                            atomic_core::pristine::span_patch_storage::SpanRenderContext::new(
+                                &shared_cached_txn,
+                                &self.change_store,
+                                &baseline,
+                            )
+                            .map_err(|error| RecordError::Database(error.to_string()))?;
+                        lifecycle_span_state(Some(&context), inode, span_recording)?
+                    } else {
+                        lifecycle_span_state(span_context.as_ref(), inode, span_recording)?
+                    };
+                    state.is_some_and(|state| state.legacy_graph || state.projected_semantics)
+                }
+                _ => false,
+            };
+            let trunk = if position.is_some() && !projected_span_attributes {
                 inode
                     .map(|inode| self.canonical_semantic_trunk(&shared_txn, &path, inode))
                     .transpose()
@@ -2613,13 +2663,31 @@ impl Repository {
                     || crate::content_filter::looks_binary(&filtered.bytes));
             let moved_working_copy = Memory::new();
             moved_working_copy.add_file(&planned.new_path, &filtered.bytes);
-            let (trunk, branches) = existing_crdt_identity(
-                self,
-                &shared_txn,
-                planned.inode,
-                &effective_view,
-                &shared_graph_visibility,
-            )?;
+            let span_state =
+                lifecycle_span_state(span_context.as_ref(), planned.inode, span_recording)?;
+            let projected = span_state
+                .as_ref()
+                .is_some_and(|state| state.legacy_graph || state.projected_semantics);
+            let (trunk, branches) = if projected {
+                (None, Vec::new())
+            } else {
+                existing_crdt_identity(
+                    self,
+                    &shared_txn,
+                    planned.inode,
+                    &effective_view,
+                    &shared_graph_visibility,
+                )?
+            };
+            if span_state
+                .as_ref()
+                .is_some_and(|state| state.content != filtered.bytes)
+            {
+                return Err(RecordError::Database(format!(
+                    "cannot yet record a span-backed move with content changes: '{}'",
+                    planned.new_path
+                )));
+            }
             let detected = DetectedFile::moved(&planned.old_path, &planned.new_path)
                 .with_inode(planned.inode)
                 .with_position(planned.claimant);
@@ -2640,27 +2708,16 @@ impl Repository {
                 (!branches.is_empty()).then_some(branches.as_slice()),
             )
             .map_err(RecordError::Database)?;
-            if let Some(context) = &span_context {
-                if let Some(state) = context
-                    .record_state(planned.inode)
-                    .map_err(|error| RecordError::Database(error.to_string()))?
-                {
-                    if state.content != filtered.bytes {
-                        return Err(RecordError::Database(format!(
-                            "cannot yet record a span-backed move with content changes: '{}'",
-                            planned.new_path
-                        )));
-                    }
-                    let mut dependencies = state.dependencies;
-                    dependencies.extend(span_namespace_dependencies(
-                        &shared_txn,
-                        &shared_graph_visibility,
-                        &projected_present,
-                        &planned.old_path,
-                        planned.inode,
-                    )?);
-                    recorded.set_span_dependencies(dependencies);
-                }
+            if let Some(state) = span_state {
+                let mut dependencies = state.dependencies;
+                dependencies.extend(span_namespace_dependencies(
+                    &shared_txn,
+                    &shared_graph_visibility,
+                    &projected_present,
+                    &planned.old_path,
+                    planned.inode,
+                )?);
+                recorded.set_span_dependencies(dependencies);
             }
             if opaque {
                 recorded.set_opaque_generated(true);
@@ -2890,29 +2947,57 @@ impl Repository {
                                         &shared_txn,
                                         &absent.deleted_by,
                                     )?;
-                                    let old_content =
-                                        retrieve_content_with_filter_fast_with_fork_info(
+                                    let baseline_context =
+                                        atomic_core::pristine::span_patch_storage::SpanRenderContext::new(
                                             &shared_cached_txn,
                                             &self.change_store,
-                                            absent.inode,
-                                            absent.position,
-                                            atomic_core::output::alive::RetrieveOptions::new()
-                                                .with_graph_visibility(baseline.clone()),
+                                            &baseline,
                                         )
-                                        .map_err(|error| {
-                                            RecordError::Database(format!(
+                                        .map_err(|error| RecordError::Database(error.to_string()))?;
+                                    let span_state = lifecycle_span_state(
+                                        Some(&baseline_context),
+                                        absent.inode,
+                                        span_recording,
+                                    )?;
+                                    let projected = span_state.as_ref().is_some_and(|state| {
+                                        state.legacy_graph || state.projected_semantics
+                                    });
+                                    let old_content = match &span_state {
+                                        Some(state) => state.content.clone(),
+                                        None => {
+                                            retrieve_content_with_filter_fast_with_fork_info(
+                                                &shared_cached_txn,
+                                                &self.change_store,
+                                                absent.inode,
+                                                absent.position,
+                                                atomic_core::output::alive::RetrieveOptions::new()
+                                                    .with_graph_visibility(baseline.clone()),
+                                            )
+                                            .map_err(|error| {
+                                                RecordError::Database(format!(
                                             "failed to retrieve pre-delete content for '{}': {}",
                                             path, error
                                         ))
-                                        })?
-                                        .0;
-                                    let (trunk, branches) = existing_crdt_identity(
-                                        self,
-                                        &shared_txn,
-                                        absent.inode,
-                                        &effective_view,
-                                        &baseline,
-                                    )?;
+                                            })?
+                                            .0
+                                        }
+                                    };
+                                    if projected && old_content != content {
+                                        return Err(RecordError::Database(format!(
+                                            "cannot yet record a projected-span undelete with content changes: '{path}'"
+                                        )));
+                                    }
+                                    let (trunk, branches) = if projected {
+                                        (None, Vec::new())
+                                    } else {
+                                        existing_crdt_identity(
+                                            self,
+                                            &shared_txn,
+                                            absent.inode,
+                                            &effective_view,
+                                            &baseline,
+                                        )?
+                                    };
                                     record_undeleted_file(
                                         &memory_wc,
                                         &detected,
@@ -2927,6 +3012,12 @@ impl Repository {
                                         trunk,
                                         (!branches.is_empty()).then_some(branches.as_slice()),
                                     )
+                                    .map(|mut recorded| {
+                                        if let Some(state) = span_state {
+                                            recorded.set_span_dependencies(state.dependencies);
+                                        }
+                                        recorded
+                                    })
                                 }
                             } else {
                                 record_added_file(
@@ -3122,42 +3213,46 @@ impl Repository {
                     // Record deletion (no content needed)
                     match record_deleted_file(&detected, &core_options) {
                         Ok(mut recorded) => {
-                            let mut span_backed = false;
-                            if let Some(context) = &span_context {
-                                match context.record_state(file_inode) {
-                                    Ok(Some(state)) => {
-                                        span_backed = true;
-                                        let mut dependencies = state.dependencies;
-                                        dependencies.extend(span_namespace_dependencies(
-                                            &shared_txn,
-                                            &shared_graph_visibility,
-                                            &projected_present,
-                                            &path,
-                                            file_inode,
-                                        )?);
-                                        recorded.set_span_dependencies(dependencies);
-                                    }
-                                    Ok(None) => {
-                                        super::content::retrieve_span_if_present(
-                                            &shared_cached_txn,
-                                            &self.change_store,
-                                            file_inode,
-                                            &shared_graph_visibility,
-                                        )
-                                        .map_err(RecordError::Repository)?;
-                                    }
-                                    Err(error) => {
-                                        return Err(RecordError::Database(error.to_string()))
-                                    }
-                                }
-                            }
-                            let (trunk, _) = existing_crdt_identity(
-                                self,
-                                &shared_txn,
+                            let span_state = lifecycle_span_state(
+                                span_context.as_ref(),
                                 file_inode,
-                                &effective_view,
-                                &shared_graph_visibility,
+                                span_recording,
                             )?;
+                            let span_backed = span_state.is_some();
+                            let projected = span_state.as_ref().is_some_and(|state| {
+                                state.legacy_graph || state.projected_semantics
+                            });
+                            if let Some(state) = span_state {
+                                let mut dependencies = state.dependencies;
+                                dependencies.extend(span_namespace_dependencies(
+                                    &shared_txn,
+                                    &shared_graph_visibility,
+                                    &projected_present,
+                                    &path,
+                                    file_inode,
+                                )?);
+                                recorded.set_span_dependencies(dependencies);
+                            } else if span_recording {
+                                super::content::retrieve_span_if_present(
+                                    &shared_cached_txn,
+                                    &self.change_store,
+                                    file_inode,
+                                    &shared_graph_visibility,
+                                )
+                                .map_err(RecordError::Repository)?;
+                            }
+                            let trunk = if projected {
+                                None
+                            } else {
+                                existing_crdt_identity(
+                                    self,
+                                    &shared_txn,
+                                    file_inode,
+                                    &effective_view,
+                                    &shared_graph_visibility,
+                                )?
+                                .0
+                            };
                             match trunk {
                                 Some(trunk) if span_backed => recorded.set_crdt_ops(
                                     atomic_core::change::FileOps::delete(trunk, path.clone()),
@@ -3835,9 +3930,9 @@ impl Repository {
             });
 
             // A projected span edit is the only semantic operation its path may
-            // carry. A legacy file still has a CRDT trunk, but the edit does
-            // not update it, so the attribute is recorded on the graph inode
-            // alone, exactly as for a file that never had a trunk.
+            // carry. Historical CRDT rows may be absent on a fresh receiver,
+            // and projected edits do not update them, so attributes target the
+            // authoritative graph inode alone.
             let trunk = if projected_paths.contains(pending.path.as_str()) {
                 None
             } else {
@@ -5457,8 +5552,8 @@ fn prepare_name_resolution(
     })
 }
 
-fn visibility_before_deletions(
-    txn: &atomic_core::pristine::ReadTxn,
+pub(super) fn visibility_before_deletions<T: GraphTxnT>(
+    txn: &T,
     deletions: &[Hash],
 ) -> Result<GraphVisibilityClosure, RecordError> {
     if deletions.is_empty() {

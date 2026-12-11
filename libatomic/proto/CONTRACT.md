@@ -123,6 +123,25 @@ in locally authorized operations; content search paths are logical index filters
 
 ### Embedded trusted-local client boundary
 
+`SyncService/PreviewSyncIdentity` is implemented only by trusted in-process
+`LocalService`; the network handler always refuses it. It reads public local
+identity/configuration/delegation files and the configured remote using exactly
+the shared transport selection/fallback policy. It does not open signing keys,
+mint JWTs, contact a remote, initialize an identity store, or change configuration.
+Its source/status/expiry are advisory local facts, never server authorization or
+proof of private-key availability. Push rechecks credentials; a UI confirming a
+displayed identity should pass that explicit name on push to avoid selection drift.
+An unusable explicit identity never silently falls back to another principal.
+
+Human-facing UIs request `interactive_user=true`: selection uses URL userinfo or
+the matching server profile's user `identity`, then the global user default, not
+`agent_identity`, `ATOMIC_AGENT_IDENTITY`, or subdomain name inference. An implicit
+agent is not used when no user default exists. Explicit identity overrides remain
+authoritative. The response echoes the applied policy; old SDKs must not be
+mistaken for supporting it. This is a pre-operation choice shown to the human,
+not an auth-failure fallback. Push/CLI/agent behavior is unchanged, and the UI
+must explicitly pass the confirmed identity to sync.
+
 `LocalService::call` is an in-process API for trusted applications, not another
 network transport or an authentication-middleware bypass for RPC callers. Its
 sync dispatch resolves a configured remote and caller-selected local identity,
