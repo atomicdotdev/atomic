@@ -871,6 +871,8 @@ pub fn intent_new(args: &super::intent::new::IntentNew) -> CliResult<bool> {
         memory_status: None,
         view: None,
         expected_snapshot: None,
+        // Service-side assignment: the CLI never chooses the sequence.
+        explicit_id: None,
     };
     let response = session.create_vault_entity(request)?;
     let entry = response.entry.expect("created entry");
@@ -1539,6 +1541,7 @@ pub fn memory_new(args: &super::memory::new::MemoryNew) -> CliResult<bool> {
         memory_status: (args.status != "active").then_some(args.status.clone()),
         view: None,
         expected_snapshot: None,
+        explicit_id: None,
     };
     let response = session.create_vault_entity(request)?;
     let entry = response.entry.expect("created entry");
@@ -6474,6 +6477,7 @@ pub fn vault_goal_start(args: &super::vault::goal::GoalStart) -> CliResult<bool>
         memory_status: None,
         view: None,
         expected_snapshot: None,
+        explicit_id: None,
     };
     let response = session.create_vault_entity(request)?;
     let entry = response.entry.expect("created goal entry");

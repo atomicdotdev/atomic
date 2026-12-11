@@ -148,6 +148,23 @@ pub enum RepositoryError {
     #[error("Invalid operation: {message}")]
     InvalidOperation { message: String },
 
+    /// An explicitly supplied intent human key collides with an intent the
+    /// repository already holds — on ANY view, or in its full history.
+    ///
+    /// Loud by design: a duplicated key would register only on the creating
+    /// view and be invisible to every other one (a silent orphan), so the
+    /// create is refused instead.
+    #[error(
+        "intent key '{key}' is already in use in this repository; intent keys must be \
+         unique across every view"
+    )]
+    IntentKeyExists { key: String },
+
+    /// A caller-supplied intent human key is not a well-formed
+    /// `PROJECT::author::seq` key.
+    #[error("malformed intent key '{key}': {reason}")]
+    MalformedIntentKey { key: String, reason: String },
+
     /// The legacy Git shadow pipeline refused to write (CB-13B).
     ///
     /// The repository durably requires the `git-bridge-cutover` capability,

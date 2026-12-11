@@ -1113,11 +1113,9 @@ fn an_intent_written_in_a_remote_sandbox_lands_with_its_record() {
         env.run(&vm, &["intent", "new", "Greet readers"]),
         "intent new",
     );
-    let key = created
-        .split_whitespace()
-        .find(|w| w.starts_with("WORK::"))
-        .unwrap_or_else(|| panic!("no key in: {created}"))
-        .to_string();
+    // The key's project code is the repository's (the serving host assigns
+    // it), not the sandbox directory's.
+    let key = intent_key(&created, "intent new");
     let listed = ok(env.run(&vm, &["intent", "list"]), "intent list");
     assert!(listed.contains(&key), "new: {created}\nlist: {listed}");
     let shown = ok(env.run(&vm, &["intent", "show", &key]), "intent show");
@@ -1130,5 +1128,85 @@ fn an_intent_written_in_a_remote_sandbox_lands_with_its_record() {
     assert!(log.contains("the intent"), "{log}");
     let intents = ok(env.run(host, &["intent", "list"]), "host intent list");
     assert!(intents.contains(&key), "{intents}");
+    assert_only_the_cache(&vm);
+}
+
+/// The intent human key a command printed (`PROJECT::author::seq`).
+fn intent_key(output: &str, what: &str) -> String {
+    output
+        .split_whitespace()
+        .find(|word| {
+            let parts: Vec<&str> = word.split("::").collect();
+            parts.len() == 3
+                && !parts[0].is_empty()
+                && parts[0]
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && !parts[1].is_empty()
+                && parts[2].chars().all(|c| c.is_ascii_digit())
+        })
+        .unwrap_or_else(|| panic!("no intent key in {what}: {output}"))
+        .to_string()
+}
+
+/// The sandbox-orphan fix, end to end: an intent the host already minted is
+/// invisible to a remote sandbox's cache — and the sandbox must not re-issue
+/// its key. `intent new` in the sandbox rides AllocateIntentKeys to the
+/// serving repository, so it continues the host's sequence, and the intent
+/// lands on the host under that key with its record.
+#[test]
+fn an_intent_new_in_a_remote_sandbox_continues_the_hosts_sequence() {
+    let (_server, env, host) = setup();
+    let host = host.path();
+    let vms = TempDir::new().unwrap();
+    let vm = vms.path().join("work");
+    open(&env, host, "exp-1", &vm);
+    ok(env.run(&vm, &["sandbox", "materialize"]), "materialize");
+
+    // The host mints first, on its own view.
+    let host_out = ok(
+        env.run(host, &["intent", "new", "Host side"]),
+        "host intent new",
+    );
+    let host_key = intent_key(&host_out, "host intent new");
+    let (project, author, host_seq) = {
+        let parts: Vec<&str> = host_key.split("::").collect();
+        (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].parse::<u32>().unwrap(),
+        )
+    };
+    assert_eq!(host_seq, 1);
+
+    // The sandbox's cache cannot see that intent at all: this is exactly
+    // the blindness that used to make the sandbox mint `::1` again.
+    let listed = ok(env.run(&vm, &["intent", "list"]), "sandbox intent list");
+    assert!(
+        !listed.contains(&host_key),
+        "the host's intent leaked into the sandbox: {listed}"
+    );
+
+    // Yet the sandbox's new intent continues the host's sequence.
+    let created = ok(
+        env.run(&vm, &["intent", "new", "Sandbox side"]),
+        "intent new",
+    );
+    let sandbox_key = intent_key(&created, "intent new");
+    let expected = format!("{project}::{author}::{}", host_seq + 1);
+    assert_eq!(
+        sandbox_key, expected,
+        "the sandbox must get the next repository-wide sequence, got {created}"
+    );
+    let listed = ok(env.run(&vm, &["intent", "list"]), "sandbox intent list");
+    assert!(listed.contains(&sandbox_key), "{listed}");
+
+    // And it lands on the host under that key with its record.
+    ok(
+        env.run(&vm, &["record", "-a", "-m", "the sandbox intent"]),
+        "record the intent",
+    );
+    let intents = ok(env.run(host, &["intent", "list"]), "host intent list");
+    assert!(intents.contains(&sandbox_key), "{intents}");
     assert_only_the_cache(&vm);
 }

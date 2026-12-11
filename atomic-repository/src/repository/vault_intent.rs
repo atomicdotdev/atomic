@@ -16,7 +16,9 @@
 const INTENT_TEMPLATE: &str = include_str!("../../vault/templates/intent.md");
 
 use super::*;
-use atomic_core::pristine::vault::{IntentSummary, VaultEntry, VaultEntryType, VaultManifest};
+use atomic_core::pristine::vault::{
+    IntentSummary, VaultEntry, VaultEntryType, VaultManifest, HUMAN_KEY_SEP,
+};
 use atomic_core::pristine::{VaultMutTxnT, VaultTxnT};
 use std::fs;
 
@@ -117,6 +119,29 @@ impl Repository {
         &self,
         options: IntentCreateOptions,
     ) -> Result<IntentCreateResult, RepositoryError> {
+        self.vault_intent_create_with_key(options, None)
+    }
+
+    /// Create a new vault intent, with an optional caller-supplied human key.
+    ///
+    /// The human key is decided against the WHOLE repository state, never
+    /// just the current view's slice: the manifest summaries of every view,
+    /// every intent entry in the database (covering rows the manifest has
+    /// not reconciled yet), and the per-author counters — which survive
+    /// deletes, so a sequence number is never reused after `intent delete`.
+    ///
+    /// `explicit_key` is a full `PROJECT::author::seq` key. When it is
+    /// `None` (the common path — including the service-side RPC), the next
+    /// free sequence is assigned here. When a key IS supplied it is
+    /// verified against that same full state, and a collision is a loud
+    /// error ([`RepositoryError::IntentKeyExists`]), never a silent
+    /// duplicate: a duplicated key would register only on the creating
+    /// view and be invisible to every other one.
+    pub fn vault_intent_create_with_key(
+        &self,
+        options: IntentCreateOptions,
+        explicit_key: Option<&str>,
+    ) -> Result<IntentCreateResult, RepositoryError> {
         if !self.has_vault()? {
             return Err(RepositoryError::InvalidOperation {
                 message: "Vault not initialized. Run `atomic vault init` first.".to_string(),
@@ -132,8 +157,6 @@ impl Repository {
             .clone()
             .unwrap_or_else(|| "feature".to_string());
         let view_name = self.current_view().to_string();
-        let identity = self.resolve_vault_identity();
-        let author = slug_author(&identity.name);
 
         // Stable primary identity: a ULID. The path, URN, and KG node all key
         // off this, so it never collides regardless of team size or offline
@@ -146,6 +169,22 @@ impl Repository {
         let human_key;
         let project;
         let seq;
+        let author;
+
+        // A remote sandbox's cache sees only its own view's slice of the
+        // vault, so a locally scanned sequence cannot be unique
+        // repository-wide. The serving repository assigns the key instead —
+        // service-side allocation, the same number a host checkout would get
+        // next. This runs BEFORE the local write transaction: the round trip
+        // to the owner must not hold this cache's database lock.
+        let remote_key = if explicit_key.is_none() && self.is_remote_sandbox() {
+            Some(
+                self.allocate_remote_intent_key(&slug_author(&self.resolve_vault_identity().name))?,
+            )
+        } else {
+            None
+        };
+
         {
             let mut txn = self
                 .pristine
@@ -154,6 +193,10 @@ impl Repository {
             let mut manifest = txn
                 .get_vault_manifest()
                 .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+            // The full key history this database remembers — the state a new
+            // key must be unique against (see `IntentKeyHistory`).
+            let history = IntentKeyHistory::scan(&txn, &manifest)?;
 
             // Set the project code on first use.
             //
@@ -184,9 +227,56 @@ impl Repository {
                 }
             }
 
-            project = manifest.project_code().to_string();
-            seq = manifest.allocate_author_seq(&author);
-            human_key = VaultManifest::compose_human_key(&project, &author, seq);
+            match (explicit_key, remote_key) {
+                (Some(key), _) => {
+                    // The caller chose the key. Verify it against the FULL
+                    // repository state and fail loudly on a collision — a
+                    // duplicated key would silently orphan the intent from
+                    // every other view.
+                    let parsed = parse_human_key(key)?;
+                    if history.used.contains(&parsed.key) {
+                        return Err(RepositoryError::IntentKeyExists { key: parsed.key });
+                    }
+                    if manifest.intent_prefix.is_empty() {
+                        manifest.intent_prefix = parsed.project.clone();
+                    }
+                    project = parsed.project;
+                    author = parsed.author;
+                    seq = parsed.seq;
+                    human_key = parsed.key;
+                }
+                (None, Some(allocated)) => {
+                    let parsed = parse_human_key(&allocated)?;
+                    // Defense in depth: a key the owner reserved must
+                    // still be free here. If it is not, the reservation
+                    // and this cache disagree — refuse rather than
+                    // mint a duplicate.
+                    if history.used.contains(&parsed.key) {
+                        return Err(RepositoryError::IntentKeyExists { key: parsed.key });
+                    }
+                    if manifest.intent_prefix.is_empty() {
+                        manifest.intent_prefix = parsed.project.clone();
+                    }
+                    project = parsed.project;
+                    author = parsed.author;
+                    seq = parsed.seq;
+                    human_key = parsed.key;
+                }
+                (None, None) => {
+                    author = slug_author(&self.resolve_vault_identity().name);
+                    project = manifest.project_code().to_string();
+                    seq = history.next_free_seq(&project, &author);
+                    human_key = VaultManifest::compose_human_key(&project, &author, seq);
+                }
+            }
+
+            // The counter stays ahead of every key ever handed out — for an
+            // explicit or owner-reserved key too — so a number is never
+            // reused, including after the intent is deleted.
+            let next = manifest.intent_seq.entry(author.clone()).or_insert(1);
+            if *next <= seq {
+                *next = seq.saturating_add(1);
+            }
 
             // The manifest is keyed by the human key; the ULID is stored on the
             // summary as the stable identity. Per-author keys never collide
@@ -224,6 +314,7 @@ impl Repository {
         }
 
         let now = chrono::Utc::now().to_rfc3339();
+        let identity = self.resolve_vault_identity();
 
         // Build frontmatter. `uid` is the primary identity (lifted to the
         // canonical URN); `id` is the human display key. `project`/`author`/
@@ -334,6 +425,88 @@ impl Repository {
             intent_file,
             view_name,
         })
+    }
+
+    /// Reserve the next `count` human intent keys for `author`, advancing the
+    /// per-author counter so nothing else can be handed the same numbers
+    /// while the caller mints its intents.
+    ///
+    /// This is the service side of intent-key allocation: the repository
+    /// database this runs against holds EVERY view's intents (and the
+    /// monotonic counters that survive deletes), so the sequence numbers it
+    /// returns are unique repository-wide — unlike a sandbox cache's, which
+    /// sees only its own view's slice. Returns the composed keys,
+    /// `PROJECT::author::seq`, in order.
+    pub fn vault_reserve_intent_keys(
+        &self,
+        author: &str,
+        count: u32,
+    ) -> Result<Vec<String>, RepositoryError> {
+        let author = author.trim();
+        if author.is_empty() {
+            return Err(RepositoryError::InvalidOperation {
+                message: "intent-key reservation needs an author".to_string(),
+            });
+        }
+        if count == 0 || count > 64 {
+            return Err(RepositoryError::InvalidOperation {
+                message: format!("intent-key reservation count must be 1..=64, got {count}"),
+            });
+        }
+
+        let mut txn = self
+            .pristine
+            .write_txn()
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        use atomic_core::pristine::VaultMutTxnT;
+        let mut manifest = txn
+            .get_vault_manifest()
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+
+        // Same first-use project-code rule as `vault_intent_create`: the
+        // environment's code wins over the directory name (a sandbox roots
+        // the repository at its own directory).
+        if manifest.intent_prefix.is_empty() {
+            let from_env = std::env::var("ATOMIC_PROJECT_CODE")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let project_name = match from_env {
+                Some(code) => code,
+                None => self
+                    .root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vault")
+                    .to_string(),
+            };
+            manifest.intent_prefix = VaultManifest::derive_intent_prefix(&project_name);
+            if manifest.intent_prefix.is_empty() {
+                manifest.intent_prefix = "VAULT".to_string();
+            }
+        }
+
+        let project = manifest.project_code().to_string();
+        let history = IntentKeyHistory::scan(&txn, &manifest)?;
+        let mut keys = Vec::with_capacity(count as usize);
+        let mut seq = history.next_free_seq(&project, author);
+        for _ in 0..count {
+            let key = VaultManifest::compose_human_key(&project, author, seq);
+            keys.push(key);
+            seq = seq.saturating_add(1);
+        }
+        // The reservation IS the counter advance: a number handed out here is
+        // burned even if the caller never mints its intent.
+        let next = manifest.intent_seq.entry(author.to_string()).or_insert(1);
+        if *next < seq {
+            *next = seq;
+        }
+
+        txn.put_vault_manifest(&manifest)
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        txn.commit()
+            .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        Ok(keys)
     }
 
     /// Rebuild missing summaries and reconcile explicit intent classifications.
@@ -1291,6 +1464,146 @@ impl Repository {
                 })
             }
         }
+    }
+}
+
+/// A well-formed human intent key, split into its parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedHumanKey {
+    /// The project code (uppercased).
+    pub project: String,
+    /// The author handle.
+    pub author: String,
+    /// The per-author sequence number (> 0).
+    pub seq: u32,
+    /// The normalized key (`PROJECT::author::seq`).
+    pub key: String,
+}
+
+/// Parse a caller-supplied human key. The key must be a full
+/// `PROJECT::author::seq` triple with a positive sequence number; the
+/// project part is uppercased so `pimo::lee::3` and `PIMO::lee::3` are the
+/// same key.
+pub(crate) fn parse_human_key(key: &str) -> Result<ParsedHumanKey, RepositoryError> {
+    let malformed = |reason: String| RepositoryError::MalformedIntentKey {
+        key: key.to_string(),
+        reason,
+    };
+    let trimmed = key.trim();
+    let parts: Vec<&str> = trimmed.split(HUMAN_KEY_SEP).collect();
+    if parts.len() != 3 {
+        return Err(malformed(format!(
+            "expected {project}{sep}{author}{sep}{seq}, e.g. `PIMO::lee::3`",
+            project = "PROJECT",
+            author = "author",
+            seq = "seq",
+            sep = HUMAN_KEY_SEP
+        )));
+    }
+    let (project, author, seq) = (parts[0].trim(), parts[1].trim(), parts[2].trim());
+    if project.is_empty() {
+        return Err(malformed("the project part is empty".to_string()));
+    }
+    if author.is_empty() {
+        return Err(malformed("the author part is empty".to_string()));
+    }
+    let seq: u32 = seq
+        .parse()
+        .map_err(|_| malformed("the sequence part is not a number".to_string()))?;
+    if seq == 0 {
+        return Err(malformed(
+            "the sequence number must be at least 1".to_string(),
+        ));
+    }
+    let key = VaultManifest::compose_human_key(project, author, seq);
+    Ok(ParsedHumanKey {
+        project: project.to_uppercase(),
+        author: author.to_string(),
+        seq,
+        key,
+    })
+}
+
+/// Every human intent key a repository's database remembers, and the next
+/// free sequence per author.
+///
+/// This is the state a new key must be unique against — deliberately the
+/// WHOLE repository, never just the current view's slice:
+///
+/// - the manifest's summaries, which cover every view's intents;
+/// - every intent entry still in the database, covering rows the manifest
+///   has not reconciled yet (clone bootstrap deflates files straight into
+///   the entries table);
+/// - the per-author counters, which advance monotonically and survive
+///   deletes — so a sequence number is never reused after `intent delete`
+///   (or after a sandbox reserves one and dies before its intent lands).
+#[derive(Debug, Default)]
+pub(crate) struct IntentKeyHistory {
+    used: std::collections::HashSet<String>,
+    next_by_author: std::collections::HashMap<String, u32>,
+}
+
+impl IntentKeyHistory {
+    /// Scan the write transaction's vault state and the manifest.
+    pub(crate) fn scan(
+        txn: &impl VaultTxnT,
+        manifest: &VaultManifest,
+    ) -> Result<Self, RepositoryError> {
+        let mut history = Self::default();
+        // Summaries: every view's intents, keyed by human key.
+        for (key, summary) in &manifest.intents {
+            history.used.insert(key.clone());
+            history.bump(&summary.author, summary.seq.saturating_add(1));
+        }
+        // Counters: the next sequence each author would get. They survive
+        // deletes and reservations, so they lower-bound the next free number.
+        for (author, next) in &manifest.intent_seq {
+            history.bump(author, *next);
+        }
+        // Entries: rows the manifest may not have reconciled yet.
+        for meta in txn
+            .list_vault_entries("intents/", Some(VaultEntryType::Intent))
+            .map_err(|e| RepositoryError::Database(e.to_string()))?
+        {
+            let Some(entry) = txn
+                .get_vault_entry(&meta.path)
+                .map_err(|e| RepositoryError::Database(e.to_string()))?
+            else {
+                continue;
+            };
+            let Ok(fm) = serde_json::from_str::<serde_json::Value>(&entry.frontmatter_json) else {
+                continue;
+            };
+            if let Some(id) = fm.get("id").and_then(|v| v.as_str()) {
+                history.used.insert(id.to_string());
+            }
+            let author = fm.get("author").and_then(|v| v.as_str());
+            let seq = fm.get("seq").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if let Some(author) = author.filter(|a| !a.is_empty() && seq > 0) {
+                history.bump(author, seq.saturating_add(1));
+            }
+        }
+        Ok(history)
+    }
+
+    fn bump(&mut self, author: &str, next: u32) {
+        let entry = self.next_by_author.entry(author.to_string()).or_insert(1);
+        if *entry < next {
+            *entry = next;
+        }
+    }
+
+    /// The next sequence number for `author` under `project` that no key in
+    /// the history uses.
+    pub(crate) fn next_free_seq(&self, project: &str, author: &str) -> u32 {
+        let mut seq = self.next_by_author.get(author).copied().unwrap_or(1).max(1);
+        while self
+            .used
+            .contains(&VaultManifest::compose_human_key(project, author, seq))
+        {
+            seq = seq.saturating_add(1);
+        }
+        seq
     }
 }
 
@@ -2794,5 +3107,167 @@ Login attempts are rate-limited to five per minute, precisely.\n:::\n\n\
         // List should show the updated title
         let all = repo.vault_intent_list(None).unwrap();
         assert_eq!(all[0].title, "Updated title");
+    }
+
+    /// Split a created key into `(project, author, seq)`.
+    fn key_parts(key: &str) -> (String, String, u32) {
+        let parts: Vec<&str> = key.split(HUMAN_KEY_SEP).collect();
+        assert_eq!(parts.len(), 3, "not a human key: {key}");
+        (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].parse().unwrap(),
+        )
+    }
+
+    /// The client sends no key: the next free sequence is assigned against
+    /// the repository's FULL intent history — entries in the database count
+    /// even when no manifest row knows them (a sandbox cache's bootstrap
+    /// shape), and the per-author counter advances past everything.
+    #[test]
+    fn assignment_scans_full_intent_history() {
+        let (repo, _dir) = {
+            let dir = tempdir().unwrap();
+            (init_repo_with_vault(dir.path()), dir)
+        };
+        let first = repo.vault_intent_create(create_opts("First")).unwrap();
+        let (project, author, seq) = key_parts(&first.id);
+        assert_eq!(seq, 1);
+
+        // An intent entry the manifest has no row for — a higher sequence
+        // that only the entry's frontmatter remembers (the shape a clone or
+        // sandbox cache bootstraps from files).
+        let ghost_key = VaultManifest::compose_human_key(&project, &author, 7);
+        let ghost_fm = serde_json::json!({
+            "uid": ulid::Ulid::new().to_string(),
+            "id": ghost_key,
+            "project": project,
+            "author": author,
+            "seq": 7,
+            "title": "Ghost",
+            "status": "backlog",
+        });
+        repo.vault_store(
+            "intents/_manual/_ghost/intent.md",
+            VaultEntryType::Intent,
+            b"# Ghost".to_vec(),
+            ghost_fm.to_string(),
+        )
+        .unwrap();
+
+        // The next assigned sequence skips the ghost: 8, not 2.
+        let second = repo.vault_intent_create(create_opts("Second")).unwrap();
+        let (_, _, seq) = key_parts(&second.id);
+        assert_eq!(
+            seq, 8,
+            "the full history, not just the manifest, bounds the sequence"
+        );
+    }
+
+    /// An explicit key is verified against the full repository state, and a
+    /// collision is refused loudly — including a key only an entry (not the
+    /// manifest) knows, and including from a sibling view.
+    #[test]
+    fn explicit_colliding_key_is_rejected() {
+        let (mut repo, _dir) = {
+            let dir = tempdir().unwrap();
+            (init_repo_with_vault(dir.path()), dir)
+        };
+        let first = repo.vault_intent_create(create_opts("First")).unwrap();
+
+        // Same view: refused.
+        let err = repo
+            .vault_intent_create_with_key(create_opts("Dup"), Some(&first.id))
+            .unwrap_err();
+        assert!(
+            matches!(err, RepositoryError::IntentKeyExists { ref key } if *key == first.id),
+            "expected a loud collision, got {err:?}"
+        );
+
+        // A sibling view the manifest has no row for: still refused.
+        let base = repo.current_view().to_string();
+        repo.create_view_from("sibling", &base).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        repo.switch_view(working_copy, "sibling").unwrap();
+        let err = repo
+            .vault_intent_create_with_key(create_opts("Dup"), Some(&first.id))
+            .unwrap_err();
+        assert!(
+            matches!(err, RepositoryError::IntentKeyExists { .. }),
+            "a sibling view must not reuse the key either, got {err:?}"
+        );
+
+        // Malformed explicit keys are refused before anything is written.
+        for bad in ["no-separator", "PROJ::alice::0", "PROJ::alice::x"] {
+            let err = repo
+                .vault_intent_create_with_key(create_opts("Bad"), Some(bad))
+                .unwrap_err();
+            assert!(
+                matches!(err, RepositoryError::MalformedIntentKey { .. }),
+                "expected {bad} to be refused as malformed, got {err:?}"
+            );
+        }
+        assert_eq!(repo.vault_intent_list(None).unwrap().len(), 1);
+    }
+
+    /// A number is never reused after the intent is deleted: the counter
+    /// survives the delete, and a fresh clone that bootstraps from files
+    /// (no counter memory at all) still scans the history of live entries.
+    #[test]
+    fn numbers_are_not_reused_after_delete() {
+        let (repo, _dir) = {
+            let dir = tempdir().unwrap();
+            (init_repo_with_vault(dir.path()), dir)
+        };
+        let first = repo.vault_intent_create(create_opts("Doomed")).unwrap();
+        let second = repo.vault_intent_create(create_opts("Keeper")).unwrap();
+
+        repo.vault_intent_delete(&first.id).unwrap();
+
+        let third = repo.vault_intent_create(create_opts("After")).unwrap();
+        let (_, _, seq) = key_parts(&third.id);
+        let (_, _, second_seq) = key_parts(&second.id);
+        assert_eq!(
+            seq,
+            second_seq + 1,
+            "the deleted key's number must stay burned"
+        );
+
+        // And a fresh database bootstrapped from the surviving files (the
+        // clone/pull shape: no counter memory, only entries) continues past
+        // the live keys rather than re-issuing one.
+        let (fresh, _fresh_dir) = {
+            let fresh_dir = tempdir().unwrap();
+            (init_repo_with_vault(fresh_dir.path()), fresh_dir)
+        };
+        let entries = repo
+            .vault_list("intents/", Some(VaultEntryType::Intent))
+            .unwrap();
+        assert!(!entries.is_empty());
+        for meta in &entries {
+            let entry = repo.vault_retrieve(&meta.path).unwrap().unwrap();
+            fresh
+                .vault_store(
+                    &meta.path,
+                    VaultEntryType::Intent,
+                    entry.content_bytes,
+                    entry.frontmatter_json,
+                )
+                .unwrap();
+        }
+        let created = fresh.vault_intent_create(create_opts("Fresh")).unwrap();
+        let (_, author, seq) = key_parts(&created.id);
+        let max_live = entries
+            .iter()
+            .filter_map(|meta| {
+                let entry = repo.vault_retrieve(&meta.path).unwrap().unwrap();
+                let fm: serde_json::Value = serde_json::from_str(&entry.frontmatter_json).ok()?;
+                let a = fm.get("author")?.as_str()?;
+                let s = fm.get("seq")?.as_u64()? as u32;
+                (a == author).then_some(s)
+            })
+            .max()
+            .unwrap();
+        assert_eq!(seq, max_live + 1);
     }
 }

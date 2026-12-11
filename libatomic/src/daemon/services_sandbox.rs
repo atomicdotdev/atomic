@@ -958,4 +958,55 @@ impl sandbox_service_server::SandboxService for SandboxImpl {
             meta: response_meta(&meta),
         }))
     }
+
+    async fn allocate_intent_keys(
+        &self,
+        request: Request<AllocateIntentKeysRequest>,
+    ) -> Result<Response<AllocateIntentKeysResponse>, Status> {
+        let caller = self.state.sandbox_caller(&request)?;
+        let request = request.into_inner();
+        let repository = repository_ref(&request.repository)?;
+        let handle = self.state.resolve(&repository)?;
+        self.state.log_rpc("AllocateIntentKeys", Some(&handle));
+        let view = data_view(
+            caller.as_ref(),
+            &handle,
+            &repository,
+            request.target.as_ref(),
+            "vault.write",
+        )?;
+        let author = request.author.trim().to_string();
+        if author.is_empty() {
+            return Err(invalid("author is required"));
+        }
+        let count = if request.count == 0 { 1 } else { request.count };
+        let meta = request.meta.clone();
+        let gate_handle = handle.clone();
+        let _gate = gate_handle.exclusive().await;
+        if let Some(caller) = &caller {
+            caller.revalidate(&self.state)?;
+        }
+        let keys = {
+            let author = author.clone();
+            let view = view.clone();
+            tokio::task::spawn_blocking(move || {
+                let repo = handle.repository()?;
+                check_view(&repo, caller.as_ref(), &view)?;
+                repo.vault_reserve_intent_keys(&author, count)
+                    .map_err(repository_error)
+            })
+            .await
+            .map_err(joined)??
+        };
+        tracing::info!(
+            "Reserved {} intent key(s) for author {} on view {}",
+            keys.len(),
+            author,
+            view
+        );
+        Ok(Response::new(AllocateIntentKeysResponse {
+            keys,
+            meta: response_meta(&meta),
+        }))
+    }
 }
