@@ -67,8 +67,42 @@ impl Repository {
         use atomic_core::change::span_patch::{ExternalFile, SpanOp};
         use atomic_core::pristine::span_patch_storage::{SpanPatchReadTxn, SpanRenderContext};
         use atomic_core::pristine::{CapabilityTxnT, PathClaimMutTxnT, SPAN_RANGE_CAPABILITY};
-        let mut txn = self
-            .pristine
+
+        // Observe-mode callers hold a shared read-only database lock, which
+        // excludes writers for the lifetime of this simulation. Preserve the
+        // complete preflight (including unapplied dependencies) on a private
+        // snapshot instead of making Observe writable or skipping validation.
+        // A reflink is cheap where supported; the portable fallback copies the
+        // database. The tuple order closes redb before deleting its directory,
+        // including on errors and on Windows.
+        let scratch = if self.pristine.is_read_only() {
+            let directory = tempfile::Builder::new()
+                .prefix("atomic-span-preview-")
+                .tempdir()?;
+            let path = directory.path().join(super::DATABASE_FILE);
+            reflink_copy::reflink_or_copy(self.database_path(), &path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            #[cfg(windows)]
+            {
+                let mut permissions = std::fs::metadata(&path)?.permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(&path, permissions)?;
+            }
+            let pristine = atomic_core::pristine::Pristine::open_existing(&path)
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+            Some((pristine, directory))
+        } else {
+            None
+        };
+        let pristine = scratch
+            .as_ref()
+            .map(|(pristine, _directory)| pristine)
+            .unwrap_or(&self.pristine);
+        let mut txn = pristine
             .write_txn()
             .map_err(|e| RepositoryError::Database(e.to_string()))?;
         txn.enable_abort_only_allocations()
@@ -273,10 +307,51 @@ impl Repository {
             }
             let context = SpanRenderContext::new(&txn, &self.change_store, &visibility)
                 .map_err(|e| RepositoryError::Apply(e.to_string()))?;
+            let live: HashSet<_> = projection
+                .present_metadata
+                .values()
+                .map(|claim| claim.inode)
+                .collect();
+            let mut deleted: HashMap<Inode, Vec<Hash>> = HashMap::new();
+            for absent in projection.absent_metadata.values() {
+                if !absent.directory && !absent.deleted_by.is_empty() {
+                    deleted
+                        .entry(absent.inode)
+                        .or_default()
+                        .extend(&absent.deleted_by);
+                }
+            }
+            let mut historical_groups: std::collections::BTreeMap<Vec<Hash>, Vec<Inode>> =
+                std::collections::BTreeMap::new();
             for inode in inodes {
+                // Earlier span edits need not remain renderable after a later
+                // whole-file deletion. Only a graph-proven final tombstone can
+                // move validation to the deletion's prerequisite state. Missing
+                // names and live files still undergo final-state validation.
+                if !live.contains(&inode) {
+                    if let Some(mut deletions) = deleted.remove(&inode) {
+                        deletions.sort();
+                        deletions.dedup();
+                        historical_groups.entry(deletions).or_default().push(inode);
+                        continue;
+                    }
+                }
                 context
                     .render(inode)
                     .map_err(|e| RepositoryError::Apply(e.to_string()))?;
+            }
+            // Files deleted by the same patch share one validated historical
+            // context; do not rebuild the whole closure separately per file.
+            for (deletions, inodes) in historical_groups {
+                let baseline = super::record::visibility_before_deletions(&txn, &deletions)
+                    .map_err(|e| RepositoryError::Apply(e.to_string()))?;
+                let historical = SpanRenderContext::new(&txn, &self.change_store, &baseline)
+                    .map_err(|e| RepositoryError::Apply(e.to_string()))?;
+                for inode in inodes {
+                    historical
+                        .render(inode)
+                        .map_err(|e| RepositoryError::Apply(e.to_string()))?;
+                }
             }
         }
         txn.abort()
@@ -3480,13 +3555,20 @@ impl Repository {
                 .collect()
         };
         let _span_lock = if self.span_in_closure(&source_changes)? {
-            let lock = self.try_lock_workspace_operation(self.require_working_copy_id()?)?;
+            // A read-only preview already excludes database writers and only
+            // simulates on a disposable snapshot. Do not create operation-lock
+            // artifacts in the observed repository for that read-only work.
+            let lock = if options.dry_run && self.pristine.is_read_only() {
+                None
+            } else {
+                Some(self.try_lock_workspace_operation(self.require_working_copy_id()?)?)
+            };
             self.preflight_span_references(
                 &options.to_view,
                 &source_changes,
                 !options.apply_dependencies,
             )?;
-            Some(lock)
+            lock
         } else {
             None
         };

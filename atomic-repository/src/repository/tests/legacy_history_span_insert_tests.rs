@@ -153,6 +153,134 @@ fn span_change_on_pre_0_20_history_inserts_from_another_view() {
     assert_eq!(content(&repo, "dev"), EDITED_CONTENT);
 }
 
+fn preview_disk_state(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let path = entry.path().strip_prefix(root).unwrap().to_path_buf();
+            let bytes = entry
+                .file_type()
+                .is_file()
+                .then(|| std::fs::read(entry.path()).unwrap());
+            (path, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn readonly_span_view_preview_and_noop_preserve_repository_bytes() {
+    let (temp, mut repo, legacy) = repo_with_legacy_history();
+    repo.create_view_from("feature", "dev").unwrap();
+    repo.switch_view("feature").unwrap();
+    let span_edit = record_span_edit(&temp, &repo, &legacy);
+    drop(repo);
+
+    let repo = TestRepository::new(Repository::open_readonly(temp.path()).unwrap());
+    assert!(repo.pristine().is_read_only());
+    let before = preview_disk_state(temp.path());
+    let membership = repo.get_view_changes(Some("dev")).unwrap();
+    let preview = repo
+        .insert_from_view(CrossViewInsertOptions::new("feature", "dev").dry_run(true))
+        .expect("a span preview must not require a writable repository");
+    assert!(preview.was_dry_run);
+    assert_eq!(preview.applied_hashes, vec![span_edit]);
+    assert_eq!(repo.get_view_changes(Some("dev")).unwrap(), membership);
+    assert_eq!(content(&repo, "dev"), LEGACY_CONTENT);
+    assert_eq!(preview_disk_state(temp.path()), before);
+    drop(repo);
+
+    // Real insertion still uses its existing writable simulation and publishes
+    // only in this disposable fixture. A subsequent preview must be a no-op.
+    let repo = TestRepository::new(Repository::open(temp.path()).unwrap());
+    repo.insert_from_view(CrossViewInsertOptions::new("feature", "dev"))
+        .unwrap();
+    assert_eq!(content(&repo, "dev"), EDITED_CONTENT);
+    drop(repo);
+
+    let repo = TestRepository::new(Repository::open_readonly(temp.path()).unwrap());
+    let before = preview_disk_state(temp.path());
+    let preview = repo
+        .insert_from_view(CrossViewInsertOptions::new("feature", "dev").dry_run(true))
+        .unwrap();
+    assert_eq!(preview.changes_applied, 0);
+    assert_eq!(preview_disk_state(temp.path()), before);
+}
+
+#[test]
+fn readonly_span_preview_simulates_unapplied_changes_and_dependencies() {
+    let (sender_dir, sender, legacy) = repo_with_legacy_history();
+    let span_edit = record_span_edit(&sender_dir, &sender, &legacy);
+    let (receiver_dir, receiver) = create_temp_repo();
+    let (_, legacy_bytes) = legacy_file_add();
+    receiver
+        .import_change_bytes(&legacy, &legacy_bytes)
+        .unwrap();
+    receiver
+        .import_change_bytes(&span_edit, &span_edit_bytes(&sender, &span_edit))
+        .unwrap();
+    drop(receiver);
+
+    let receiver = TestRepository::new(Repository::open_readonly(receiver_dir.path()).unwrap());
+    let before = preview_disk_state(receiver_dir.path());
+    let preview = receiver
+        .insert_from_view(
+            CrossViewInsertOptions::new("", "dev")
+                .only_changes(vec![span_edit])
+                .dry_run(true),
+        )
+        .expect("preview must simulate an unapplied span and its legacy dependency");
+    assert!(preview.applied_hashes.contains(&span_edit));
+    assert!(receiver.get_view_changes(Some("dev")).unwrap().is_empty());
+    assert_eq!(preview_disk_state(receiver_dir.path()), before);
+
+    let error = receiver
+        .insert_from_view(
+            CrossViewInsertOptions::new("", "dev")
+                .only_changes(vec![span_edit])
+                .with_dependencies(false)
+                .dry_run(true),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("missing applied dependency"),
+        "{error}"
+    );
+    assert_eq!(preview_disk_state(receiver_dir.path()), before);
+}
+
+#[test]
+fn readonly_span_preview_still_rejects_corrupt_dependencies_without_writes() {
+    let (sender_dir, sender, legacy) = repo_with_legacy_history();
+    let span_edit = record_span_edit(&sender_dir, &sender, &legacy);
+    let (receiver_dir, receiver, _) = repo_with_legacy_history();
+    receiver
+        .import_change_bytes(&span_edit, &span_edit_bytes(&sender, &span_edit))
+        .unwrap();
+    let other = create_test_change("not the dependency");
+    let mut bytes = Vec::new();
+    other.serialize(&mut bytes).unwrap();
+    std::fs::write(receiver.change_store().change_path(&legacy), bytes).unwrap();
+    drop(receiver);
+
+    let receiver = TestRepository::new(Repository::open_readonly(receiver_dir.path()).unwrap());
+    let before = preview_disk_state(receiver_dir.path());
+    let error = receiver
+        .insert_from_view(
+            CrossViewInsertOptions::new("", "dev")
+                .only_changes(vec![span_edit])
+                .dry_run(true),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("hash mismatch"),
+        "{error}"
+    );
+    assert_eq!(preview_disk_state(receiver_dir.path()), before);
+}
+
 /// The identity check still holds for the stored bytes: a dependency whose
 /// file no longer decodes to its own hash must stop the insert.
 #[test]
