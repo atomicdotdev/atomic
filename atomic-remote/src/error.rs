@@ -330,8 +330,8 @@ impl RemoteError {
     /// Create a "no Atomic repository at this address" error.
     ///
     /// `server_code` is the `code` field of the server's JSON error envelope,
-    /// when the response carried one. The wording is standardized — see
-    /// [`invalid_repo_address_message`].
+    /// when the response carried one. The wording is standardized in a single
+    /// message builder, so every code path reports this diagnosis identically.
     pub fn invalid_repo_address(url: impl Into<String>, server_code: Option<String>) -> Self {
         Self::InvalidRepoAddress {
             url: url.into(),
