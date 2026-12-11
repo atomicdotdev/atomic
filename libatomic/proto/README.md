@@ -6,7 +6,8 @@ server, UDS / named pipe / TLS / iroh. **There is no second protocol.**
 This tree is the contract's single source of truth: it lives in the atomic
 repo inside `libatomic` (the crate that owns the codegen AND the handlers),
 compiled by `libatomic/build.rs` (protox — no system protoc) and gated by
-`check_contract.py`. There is no vendored copy synced into any other repo.
+the Rust integration test `libatomic/tests/contract_test.rs`. There is no
+vendored copy synced into any other repo.
 
 ## Layout
 
@@ -15,7 +16,6 @@ proto/
   README.md                     <- this file
   COVERAGE.md                   <- CLI command → RPC matrix (the alignment artifact)
   CONTRACT.md                   <- middleware/domain enforcement obligations
-  check_contract.py             <- protobuf compilation + descriptor contract gate
   atomic/
     common/                     <- shared primitives
       options.proto             scope (51001), capabilities (51002), callers (51003), effects (51004)
@@ -36,30 +36,35 @@ trees + remote data ops) · repository_query (Status, Log, GetChange, Diff
 stream, conflicts) · repository_mutation (record/insert/revise/unrecord/
 add/remove/move/restore/stash) · view · tag · vault (intents/memories/goals as
 ONE entity model) · knowledge (11 query verbs → 2 RPCs) · attestation
-(prepare/signed external signing) · sync (push/pull/remotes/project binding)
+(prepare/signed external signing) · sync (push/pull/remotes/project binding/identity preview)
 · git_interop · triage (candidate discovery) · review (current recorded-source AST)
 · maintenance · reactor (CONTRACT DRAFT — server lands
 Phase 3).
 
-112 RPCs across 16 services. **Contract version 3** replaces the legacy triage
+119 RPCs across 17 services. **Contract version 3** replaces the legacy triage
 review endpoint; see [review migration](REVIEW-MIGRATION.md). Earlier hardening
 and reserved field numbers remain intact. Older draft clients MUST fail
 version negotiation, not send an ignored `dry_run`/`drop_after` field to a writer.
 See [CONTRACT.md](CONTRACT.md) for normative middleware/domain requirements.
 
-Compile and descriptor-contract check (temporary output only):
+Run the descriptor-contract gate from the repository root:
 
 ```bash
-# TEMP_DIR is an existing temporary directory outside the repository
-python3 -m venv "$TEMP_DIR/proto-venv"
-"$TEMP_DIR/proto-venv/bin/pip" install grpcio-tools
-"$TEMP_DIR/proto-venv/bin/python" proto/check_contract.py --temp-dir "$TEMP_DIR"
-# From libatomic/: positive and intentionally invalid descriptor fixtures.
-TMPDIR="$TEMP_DIR" "$TEMP_DIR/proto-venv/bin/python" -B -m unittest discover -s proto -p 'test_check_contract.py'
+cargo test --locked -p libatomic --test contract_test
+# The same gate through the Bash harness (no CLI binary or daemon needed):
+bash tests/harness/50_rpc_contract.sh
 ```
 
+The test checks the extension-preserving descriptors embedded by `build.rs`.
+It also compiles the canonical sources and deliberately invalid copies with
+`protox` in temporary directories. No Python, grpcio-tools, or system protoc
+is needed. Fixtures exercise missing mutation metadata (including the
+InitRepository regression), authorization annotations, retired fields, review
+operations, routing, and fencing. The normal workspace `cargo test`/nextest CI
+run includes this integration target; the harness propagates Cargo failures.
+
 The import root is `proto/`; imports read `atomic/common/common.proto`.
-The checker verifies all four annotations, read/write permissions, sandbox
+The gate verifies all four annotations, read/write permissions, sandbox
 allowlisting, metadata echo, retired fields, routing and snapshot/generation
 fencing. It does not claim to test an RPC server that has not been implemented.
 

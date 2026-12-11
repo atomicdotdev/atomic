@@ -64,7 +64,7 @@ pub const DELEGABLE_CAPABILITIES: &[&str] = &[
 ];
 
 /// The (service, method) pairs a sandbox principal may call (the contract's
-/// sandbox allowlist, `check_contract.py`'s `SANDBOX_METHODS`). A host routes
+/// sandbox allowlist, pinned independently in `tests/contract/annotations.rs`). A host routes
 /// every other method away from a sandbox principal before dispatch; the
 /// SandboxService data ops and the provenance turn/checkpoint RPCs here
 /// additionally enforce the grant's scope themselves.

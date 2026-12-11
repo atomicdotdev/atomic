@@ -4,7 +4,7 @@
 //!
 //!  * the **contract** — the canonical protobuf sources under `proto/`,
 //!    the tonic/prost codegen (`build.rs`, protox — no system protoc),
-//!    and the descriptor contract gate (`proto/check_contract.py`,
+//!    and the Rust descriptor contract gate (`tests/contract_test.rs`,
 //!    including the revision-3 review-service migration). The atomic repo is the contract's single
 //!    source of truth; there is no vendored copy synced anywhere.
 //!    The generated module is [`atomic`] (also re-exported as [`proto`]),
@@ -33,8 +33,10 @@ pub mod atomic {
 /// (`atomic_client::proto` re-exports this path).
 pub use crate::atomic as proto;
 
+pub mod contract;
 pub mod daemon;
 pub mod identity_transport;
+pub mod insights_serde;
 pub mod local;
 pub mod review;
 pub mod signer_refresh;

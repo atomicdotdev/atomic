@@ -80,6 +80,7 @@ pub use pristine::{
     VaultEntryMeta, VaultEntryType, VaultManifest, VaultMutTxnT, VaultTxnT, VertexExt, ViewState,
     ViewTxnT, WriteTxn,
 };
+pub use pristine::{KgOverlay, KgProjectionTxn, SessionKgProjection};
 
 // Re-export diff types
 pub use diff::{

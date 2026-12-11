@@ -124,9 +124,30 @@ fn agent_push_pack(change_bytes: Vec<u8>, change_hash: &Hash) -> SyncPack {
 /// the canned `SyncPack`; everything else is a 404. One request per
 /// connection (`Connection: close`), which is all reqwest needs.
 fn spawn_sync_server(pack: SyncPack) -> String {
+    spawn_sync_server_raw(
+        "200 OK",
+        "application/octet-stream",
+        pack.encode().expect("encode sync pack"),
+        "0.16.2",
+        false,
+    )
+}
+
+/// Serve the `/code` sync protocol with an arbitrary status, content-type,
+/// body, and `X-Atomic-Min-Version` header — for asserting how the client
+/// reports wrong-URL and decode failures. With `match_any_path` the canned
+/// response is served for every request (mirroring a wrong-URL hit on the
+/// SPA catch-all); otherwise only `/code` paths get it, like the real
+/// server's routing.
+fn spawn_sync_server_raw(
+    status: &'static str,
+    content_type: &'static str,
+    body: Vec<u8>,
+    min_version: &'static str,
+    match_any_path: bool,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
     let addr = listener.local_addr().expect("local addr");
-    let pack_bytes = pack.encode().expect("encode sync pack");
 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -154,14 +175,14 @@ fn spawn_sync_server(pack: SyncPack) -> String {
             let head = String::from_utf8_lossy(&buf).to_string();
             let path = head.split_whitespace().nth(1).unwrap_or("");
 
-            let (status, body) = if path.ends_with("/code") {
-                ("200 OK", pack_bytes.clone())
+            let (status, body) = if match_any_path || path.ends_with("/code") {
+                (status, body.clone())
             } else {
                 ("404 Not Found", b"not found".to_vec())
             };
             let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n\
-                 X-Atomic-Min-Version: 0.16.2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
+                 X-Atomic-Min-Version: {min_version}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(response.as_bytes());
@@ -264,4 +285,206 @@ fn fresh_clone_ingests_provenance_and_attestations() {
             "expected exactly one attestation sidecar in the fresh clone"
         );
     }
+}
+
+/// A decode failure on a client that satisfies the server's reported minimum
+/// (any equal-or-newer patch/minor counts) must NOT be framed as a version
+/// mismatch: no "incompatible versions" diagnosis, no upgrade hint. The user
+/// needs the underlying decode cause instead.
+#[test]
+fn clone_decode_failure_with_satisfied_min_version_is_not_version_mismatch() {
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    // 0.0.1 is older than any real client, so the running CLI satisfies the
+    // server's minimum — yet the served body is not a valid sync pack.
+    let server = spawn_sync_server_raw(
+        "200 OK",
+        "application/octet-stream",
+        b"not a zstd frame".to_vec(),
+        "0.0.1",
+        false,
+    );
+    let target = work.path().join("cloned");
+
+    let out = atomic(
+        work.path(),
+        home.path(),
+        &[
+            "clone",
+            &format!("{server}/workspaces/ws/projects/proj/code"),
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cloning a corrupt pack must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !output.contains("incompatible versions"),
+        "a satisfied min-version must not be framed as a version mismatch:\n{output}"
+    );
+    assert!(
+        !output.contains("atomic update"),
+        "the upgrade hint must not appear when the client satisfies the minimum:\n{output}"
+    );
+    assert!(
+        output.contains("decode"),
+        "the decode cause should surface instead:\n{output}"
+    );
+}
+
+/// The counterpart: a client genuinely older than the server's minimum keeps
+/// the version-mismatch diagnosis and the upgrade hint.
+#[test]
+fn clone_decode_failure_below_server_min_version_reports_version_mismatch() {
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    // 999.0.0 is newer than any real client version, so the running CLI is
+    // guaranteed to be below the server's minimum.
+    let server = spawn_sync_server_raw(
+        "200 OK",
+        "application/octet-stream",
+        b"not a zstd frame".to_vec(),
+        "999.0.0",
+        false,
+    );
+    let target = work.path().join("cloned");
+
+    let out = atomic(
+        work.path(),
+        home.path(),
+        &[
+            "clone",
+            &format!("{server}/workspaces/ws/projects/proj/code"),
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cloning a corrupt pack must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        output.contains("incompatible versions"),
+        "an outdated client should be told about version incompatibility:\n{output}"
+    );
+    assert!(
+        output.contains("atomic update"),
+        "an outdated client should be pointed at the upgrade command:\n{output}"
+    );
+}
+
+/// A 404 from an Atomic storage server (the marker header present, JSON
+/// error envelope in the body) means the URL does not address a repository
+/// — the client must say so plainly, naming the server's own error code,
+/// instead of a bare "HTTP error 404" with no message.
+#[test]
+fn clone_404_on_atomic_server_reports_invalid_repo_address() {
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let server = spawn_sync_server_raw(
+        "404 Not Found",
+        "application/json",
+        br#"{"code":"PROJECT_NOT_FOUND","message":"Not found. Looks like these atoms are missing some electrons."}"#
+            .to_vec(),
+        "0.23.0",
+        true,
+    );
+    let target = work.path().join("cloned");
+
+    let out = atomic(
+        work.path(),
+        home.path(),
+        &[
+            "clone",
+            &format!("{server}/workspaces/crm/"),
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cloning a non-repository address must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        output.contains("Not a valid Atomic repository address"),
+        "should diagnose the address, not the HTTP layer:\n{output}"
+    );
+    assert!(
+        output.contains("PROJECT_NOT_FOUND"),
+        "should relay the server's error code:\n{output}"
+    );
+    assert!(
+        !output.contains("HTTP error 404: "),
+        "the blank old message must be gone:\n{output}"
+    );
+}
+
+/// A 200 that is really an HTML page rather than a sync pack must be
+/// reported as "no repository found" at the address — not as a decode or
+/// version failure, and without speculating about what the page is.
+#[test]
+fn clone_html_response_reports_no_repo_found() {
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let server = spawn_sync_server_raw(
+        "200 OK",
+        "text/html; charset=utf-8",
+        b"<!doctype html><html lang=\"en\"><head><title>Atomic</title></head></html>".to_vec(),
+        "0.23.0",
+        true,
+    );
+    let target = work.path().join("cloned");
+
+    let out = atomic(
+        work.path(),
+        home.path(),
+        &[
+            "clone",
+            &format!("{server}/workspaces/crm/"),
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cloning a non-repository address must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        output.contains("Not a valid Atomic repository address"),
+        "should diagnose the address:\n{output}"
+    );
+    assert!(
+        output.contains("projects/<project>/code"),
+        "should show the endpoint shape:\n{output}"
+    );
+    assert!(
+        !output.contains("incompatible versions"),
+        "must not be framed as a version problem:\n{output}"
+    );
 }

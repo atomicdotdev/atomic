@@ -46,6 +46,7 @@ pub mod sandbox_grants;
 pub mod sandbox_wire;
 pub mod services;
 pub mod services_agent;
+pub mod services_insights;
 pub mod services_maintenance;
 pub mod services_provenance;
 pub mod services_query;

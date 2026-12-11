@@ -9,6 +9,7 @@ members = [
     "atomic-core",
     "atomic-config",
     "atomic-identity",
+    "atomic-insights",
     "atomic-objects",
     "atomic-remote",
     "atomic-repository",
@@ -20,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.23.1"
+version = "0.23.2"
 edition = "2021"
 authors = ["Atomic Contributors"]
 license = "Apache-2.0"
@@ -43,6 +44,7 @@ atomic-repository = { path = "atomic-repository" }
 atomic-semantic = { path = "atomic-semantic" }
 atomic-shacl = { path = "atomic-shacl" }
 atomic-teams = { path = "atomic-teams" }
+atomic-insights = { path = "atomic-insights" }
 libatomic = { path = "libatomic" }
 
 # gRPC (one contract, many transports)

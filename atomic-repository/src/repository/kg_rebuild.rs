@@ -2,11 +2,11 @@ use super::*;
 use atomic_core::{
     kg::{project_id::MintReason, KG_GENERATION},
     pristine::{
-        IntentSummary, KgMutTxnT, KgTxnT, VaultEntry, VaultEntryMeta, VaultEntryType,
-        VaultManifest, VaultTxnT,
+        IntentSummary, VaultEntry, VaultEntryMeta, VaultEntryType, VaultManifest, VaultTxnT,
     },
     KgSubgraph, PristineError,
 };
+use atomic_core::{KgProjectionTxn as _, SessionKgProjection as _};
 use std::collections::BTreeMap;
 
 impl Repository {
@@ -63,6 +63,33 @@ impl Repository {
         supplied: Option<&SuppliedVault>,
     ) -> Result<(), RepositoryError> {
         txn.begin_kg_rebuild()?;
+        match supplied {
+            Some(vault) => self.derive_kg(
+                txn,
+                |_, project, hashes| vault_graphs(vault, project, hashes),
+                Some(&vault.manifest),
+            )?,
+            None => self.derive_kg(txn, vault_graphs, None)?,
+        }
+        txn.finish_kg_rebuild()?;
+        Ok(())
+    }
+
+    /// Derive the whole graph into `txn`, which starts empty: the changes and
+    /// views, what each vault entry contributes (`vault_graphs`), the session
+    /// turns, attestations and change availability. The same steps whether
+    /// `txn` is the graph tables of a write transaction or a graph held in
+    /// memory.
+    fn derive_kg<T: atomic_core::KgProjectionTxn>(
+        &self,
+        txn: &mut T,
+        vault_graphs: impl FnOnce(
+            &T,
+            atomic_core::kg::project_id::ProjectId,
+            Vec<Hash>,
+        ) -> Result<Vec<KgSubgraph>, RepositoryError>,
+        manifest: Option<&VaultManifest>,
+    ) -> Result<(), RepositoryError> {
         self.project_vcs_kg(txn)?;
         let hashes = self
             .change_store
@@ -70,10 +97,7 @@ impl Repository {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| RepositoryError::Database(e.to_string()))?;
         let project = txn.kg_project()?;
-        let graphs = match supplied {
-            Some(vault) => vault_graphs(vault, project, hashes)?,
-            None => vault_graphs(&*txn, project, hashes)?,
-        };
+        let graphs = vault_graphs(txn, project, hashes)?;
         // Nodes before relationships: references can point to later vault rows.
         for graph in &graphs {
             for node in &graph.nodes {
@@ -92,8 +116,7 @@ impl Repository {
                 txn.upsert_kg_edge(edge)?;
             }
         }
-        let manifest = supplied.map(|vault| &vault.manifest);
-        for (record, turns) in txn.kg_session_rows()? {
+        for (record, turns) in txn.session_rows()? {
             txn.project_session_kg_with(&record, &turns, manifest)?;
         }
         self.project_attestations_kg(txn)?;
@@ -115,8 +138,36 @@ impl Repository {
                 });
             }
         }
-        txn.finish_kg_rebuild()?;
         Ok(())
+    }
+
+    /// The workflow snapshot of a vault given as `entries`, derived in
+    /// memory. Each is a vault-relative path and its entry;
+    /// [`vault_entry_for_file`] makes one from a file.
+    ///
+    /// For reading one view's workflow: the graph is derived from the view's
+    /// own vault files and read back, and nothing is written. The graph
+    /// tables, the vault tables and the project identity are left as they
+    /// are, so this is safe behind a read-only request on a repository
+    /// someone is working in. A repository with no project identity yet is
+    /// refused rather than given one.
+    ///
+    /// A path given twice is refused.
+    pub fn workflow_snapshot_of_vault_entries(
+        &self,
+        entries: &[(String, VaultEntry)],
+    ) -> Result<WorkflowSnapshot, RepositoryError> {
+        let vault = SuppliedVault::new(entries)?;
+        let txn = self.pristine.read_txn()?;
+        let mut derived = atomic_core::KgOverlay::new(&txn);
+        self.derive_kg(
+            &mut derived,
+            |_, project, hashes| vault_graphs(&vault, project, hashes),
+            Some(&vault.manifest),
+        )?;
+        let nodes = derived.all_kg_nodes()?;
+        let edges = derived.all_kg_edges()?;
+        self.workflow_snapshot_from(txn, nodes, edges)
     }
 
     pub(super) fn refresh_session_kg(&self) -> Result<(), RepositoryError> {
@@ -328,6 +379,80 @@ mod supplied_vault_tests {
 
         repo.rebuild_kg_from_vault_entries(&rows(&repo)).unwrap();
         assert_eq!(graph(&repo), from_tables);
+    }
+
+    /// What `workflow_snapshot_of_vault_entries` returns, in the same
+    /// comparable form as [`graph`], with the snapshot's identity.
+    fn derived(
+        repo: &Repository,
+        rows: &[(String, VaultEntry)],
+    ) -> (Vec<String>, Vec<String>, String) {
+        let snapshot = repo.workflow_snapshot_of_vault_entries(rows).unwrap();
+        let mut nodes: Vec<String> = snapshot
+            .nodes
+            .iter()
+            .map(|node| serde_json::to_string(node).unwrap())
+            .collect();
+        let mut edges: Vec<String> = snapshot
+            .edges
+            .iter()
+            .map(|edge| serde_json::to_string(edge).unwrap())
+            .collect();
+        nodes.sort();
+        edges.sort();
+        (nodes, edges, snapshot.identity)
+    }
+
+    /// Derived in memory, a vault gives exactly the snapshot it gives when
+    /// the graph tables are rebuilt from it: the same nodes, the same edges,
+    /// the same identity.
+    #[test]
+    fn the_snapshot_derived_in_memory_is_the_one_the_tables_give() {
+        let (_dir, repo, _) = working();
+        let rows = rows(&repo);
+        repo.rebuild_kg_from_vault_entries(&rows).unwrap();
+        let (nodes, edges) = graph(&repo);
+        let identity = repo.workflow_snapshot().unwrap().identity;
+        assert_eq!(intents(&repo), 1);
+        assert_eq!(governed_turns(&repo), 1, "the fixture links a turn");
+
+        assert_eq!(derived(&repo, &rows), (nodes, edges, identity));
+    }
+
+    /// Deriving in memory writes nothing: the stored graph still describes
+    /// the working vault after a snapshot of another vault was read.
+    #[test]
+    fn deriving_in_memory_leaves_the_stored_graph_as_it_was() {
+        let (_dir, repo, _) = working();
+        repo.rebuild_kg(true).unwrap();
+        let stored = graph(&repo);
+        let identity = repo.workflow_snapshot().unwrap().identity;
+
+        let (nodes, _, of_empty) = derived(&repo, &[]);
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| node.contains("Ship billing export")),
+            "the snapshot describes the empty vault it was given"
+        );
+        assert_ne!(of_empty, identity);
+
+        assert_eq!(graph(&repo), stored);
+        assert_eq!(repo.workflow_snapshot().unwrap().identity, identity);
+    }
+
+    /// A graph that is stale, or was never built, does not stand in the way:
+    /// the derived snapshot does not read the stored graph.
+    #[test]
+    fn deriving_in_memory_does_not_need_a_stored_graph() {
+        let (_dir, repo, _) = working();
+        let rows = rows(&repo);
+        let before_any_rebuild = derived(&repo, &rows);
+
+        repo.rebuild_kg_from_vault_entries(&rows).unwrap();
+        let (nodes, edges) = graph(&repo);
+        let identity = repo.workflow_snapshot().unwrap().identity;
+        assert_eq!(before_any_rebuild, (nodes, edges, identity));
     }
 
     #[test]

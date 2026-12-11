@@ -23,11 +23,11 @@ completion engine are load-bearing surfaces.
 
 ---
 
-## 1. Method inventory (112 RPCs / 16 services, contract revision 3)
+## 1. Method inventory (119 RPCs / 17 services, contract revision 3)
 
 | Service | RPCs | Scopes |
 |---|---|---|
-| DaemonService | Health, GetCapabilities, ResolveRepository, RegisterRepository, ListRepositories, Shutdown | BOTH/BOTH/LOCAL/LOCAL/LOCAL/LOCAL |
+| DaemonService | Health, GetCapabilities, ResolveRepository, RegisterRepository, InitRepository, ListRepositories, Shutdown | BOTH/BOTH/LOCAL/LOCAL/LOCAL/LOCAL/LOCAL |
 | ProvenanceService | ReserveTurn, AppendEnvelopes, PrepareCheckpoint, LoadFrozenEnvelopes, BindCheckpointHash, AcknowledgeCheckpoint, UpdateTurn, GetTurn, GetSession, ForkSession, RebuildSessionIndex, GetProvenance, ExportProvenance | journal 8×BOTH + session/projection 5×(BOTH/LOCAL) |
 | SandboxService | OpenSandbox, RenewSandbox, CloseSandbox, CreateSandboxTree, StageSandboxImage, SealSandboxImage, Materialize (stream), GetFileStates, GetChanges, PublishProvenance, SubmitChange | admin/trees LOCAL; data ops BOTH |
 | RepositoryQueryService | Status, Log, GetChange, Diff (stream), DiffWorkingCopy (stream), PreviewMutation, PreviewRestore, ListConflicts | workspace reads LOCAL; repository reads/previews BOTH |
@@ -37,9 +37,10 @@ completion engine are load-bearing surfaces.
 | VaultService | InitVault, SyncVault, GetVaultEntry, ListVaultEntries, GetVaultContext, ExportVault, CreateVaultEntity, UpdateVaultEntity, DeleteVaultEntity, ValidateVaultEntity, LinkVaultEntities | view-scoped reads/writes BOTH, including sandboxes; SyncVault/ExportVault LOCAL |
 | KnowledgeService | QueryGraph, MaintainKnowledgeGraph | BOTH, LOCAL |
 | AttestationService | PrepareAttestation, RecordAttestation, VerifyAttestation, ListAttestations | all BOTH |
-| SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject | all LOCAL |
+| SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject, PreviewSyncIdentity | all LOCAL |
 | GitInteropService | ImportFromGit, PreviewGitImport, PushToGit | LOCAL |
 | TriageService | ListTriageCandidates | BOTH |
+| InsightsService | GetUsageInsights, ListIntentInsights, GetIntentInsights, ListOutcomeInsights, GetOverviewInsights | all BOTH |
 | ReviewService | GenerateReview, RenderReview, PrepareSourceReview, GetReview, InspectReviews | BOTH |
 | ReviewService | OpenReview, ApproveReview, CancelReviewJob | LOCAL |
 | MaintenanceService | Repair, CheckRepository, ReindexWorkspace, CompactDatabase | LOCAL, BOTH, LOCAL, LOCAL |
@@ -357,8 +358,9 @@ prevent an old dry-run caller's flag being ignored by a new apply handler.
 | Replay | ResponseMeta on mutations; fingerprint/scope by repository/principal/grant/method; auth before replay |
 | Signing/events | Public prepare + caller-held key; no daemon signer under provenance.read; consumer checkpoint has its own capability/ownership |
 
-`python proto/check_contract.py` compiles 36 protobufs and checks all 94 method
-descriptors, including the exact 32-method sandbox allowlist. It checks contract
+The Rust integration gate (`cargo test -p libatomic --test contract_test`, also
+available as `tests/harness/50_rpc_contract.sh`) checks all current method
+descriptors, including the exact reviewed sandbox allowlist. It checks contract
 declarations, not an RPC implementation. Content validation, view-index isolation,
 leases, snapshot calculation, replay storage and failpoint parity remain slice-
 level implementation gates. This pass does not migrate Atomic storage.

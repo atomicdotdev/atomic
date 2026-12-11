@@ -94,6 +94,11 @@ const METHOD_MATRIX: &[(&str, &str)] = &[
     ("KnowledgeService", "QueryGraph"),
     ("KnowledgeService", "GetProjectIdentity"),
     ("KnowledgeService", "GetWorkflowSnapshot"),
+    ("InsightsService", "GetUsageInsights"),
+    ("InsightsService", "ListIntentInsights"),
+    ("InsightsService", "GetIntentInsights"),
+    ("InsightsService", "ListOutcomeInsights"),
+    ("InsightsService", "GetOverviewInsights"),
     ("ProvenanceService", "DispatchTurnEvent"),
     ("ProvenanceService", "AppendHookLog"),
     ("ProvenanceService", "LoadHookLog"),
@@ -201,6 +206,12 @@ impl daemon_service_server::DaemonService for DaemonImpl {
                             RpcEffect::RepositoryRead
                         } as i32],
                     }
+                } else if let Some(declared) = (*service == "InsightsService")
+                    .then(|| crate::contract::declared(service, method))
+                    .flatten()
+                {
+                    // What the contract declares, read from its descriptors.
+                    declared
                 } else {
                     MethodDescriptorInfo {
                         service: service.to_string(),
@@ -250,6 +261,7 @@ impl daemon_service_server::DaemonService for DaemonImpl {
         request: Request<InitRepositoryRequest>,
     ) -> Result<Response<InitRepositoryResponse>, Status> {
         let request = request.into_inner();
+        let meta = request.meta.unwrap_or_default();
         let path = std::path::Path::new(&request.path);
         if path.exists() {
             return Err(Status::already_exists(format!(
@@ -270,6 +282,11 @@ impl daemon_service_server::DaemonService for DaemonImpl {
         self.state.log_rpc("InitRepository", Some(&handle));
         Ok(Response::new(InitRepositoryResponse {
             repository: Some(handle.repository_ref()),
+            meta: Some(ResponseMeta {
+                request_id: meta.request_id,
+                replayed: false,
+                snapshot: None,
+            }),
         }))
     }
 

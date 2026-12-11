@@ -96,20 +96,91 @@ fn resolve_identity_name_with_override(
     remote_url: &str,
     identity_override: Option<&str>,
 ) -> Option<String> {
-    if let Some(name) = identity_override {
-        return Some(name.to_string());
+    identity_selection(remote_url, identity_override).map(|selection| selection.name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdentitySelection {
+    name: String,
+    source: &'static str,
+    detail: String,
+}
+
+fn identity_selection(remote_url: &str, identity: Option<&str>) -> Option<IdentitySelection> {
+    select_identity(
+        remote_url,
+        identity,
+        std::env::var(AGENT_IDENTITY_ENV).ok().as_deref(),
+        &configured_server_identity_bindings(),
+    )
+}
+
+// The preview and actual transport share this exact precedence policy.
+fn select_identity(
+    remote_url: &str,
+    explicit: Option<&str>,
+    environment: Option<&str>,
+    servers: &[ServerBinding],
+) -> Option<IdentitySelection> {
+    select_identity_with_policy(remote_url, explicit, environment, servers, false)
+}
+
+fn select_identity_with_policy(
+    remote_url: &str,
+    explicit: Option<&str>,
+    environment: Option<&str>,
+    servers: &[ServerBinding],
+    interactive_user: bool,
+) -> Option<IdentitySelection> {
+    let selection = |name: String, source, detail: String| IdentitySelection {
+        name,
+        source,
+        detail,
+    };
+    if let Some(name) = explicit {
+        return Some(selection(name.into(), "explicit", String::new()));
     }
-    // A CI runner has no config to bind and no interactive step to write one;
-    // an env var is the only handle it has. Behind --identity, ahead of config,
-    // because a runner setting it means it.
-    if let Ok(name) = std::env::var(AGENT_IDENTITY_ENV) {
-        let name = name.trim();
-        if !name.is_empty() {
-            log::debug!("Using agent identity from {AGENT_IDENTITY_ENV}: {name}");
-            return Some(name.to_string());
+    if let Some(name) = environment
+        .map(str::trim)
+        .filter(|name| !interactive_user && !name.is_empty())
+    {
+        return Some(selection(
+            name.into(),
+            "environment",
+            AGENT_IDENTITY_ENV.into(),
+        ));
+    }
+    let url = Url::parse(remote_url).ok()?;
+    if !url.username().is_empty() {
+        return Some(selection(
+            url.username().into(),
+            "url_userinfo",
+            String::new(),
+        ));
+    }
+    let host = url.host_str()?;
+    if let Some(binding) = matching_server(host, servers) {
+        if interactive_user {
+            return Some(selection(
+                binding.identity.clone(),
+                "server_identity",
+                binding.host.clone(),
+            ));
         }
+        return Some(match &binding.agent_identity {
+            Some(name) => selection(name.clone(), "server_agent", binding.host.clone()),
+            None => selection(
+                binding.identity.clone(),
+                "server_identity",
+                binding.host.clone(),
+            ),
+        });
     }
-    resolve_identity_from_url(remote_url, &configured_server_identity_bindings())
+    if interactive_user {
+        None
+    } else {
+        extract_subdomain(host).map(|name| selection(name, "subdomain", String::new()))
+    }
 }
 
 /// Collect the server profiles from the global config — both the default
@@ -182,25 +253,9 @@ fn configured_server_identity_bindings() -> Vec<ServerBinding> {
 /// userinfo → server-host match (longest suffix, active wins ties) → first-label
 /// subdomain. Split from the config-loading wrapper so it can be unit-tested
 /// without a config file on disk.
+#[cfg(test)]
 fn resolve_identity_from_url(remote_url: &str, servers: &[ServerBinding]) -> Option<String> {
-    let url = Url::parse(remote_url).ok()?;
-
-    // 1. Explicit in the URL: http://bob@host/...
-    let username = url.username();
-    if !username.is_empty() {
-        return Some(username.to_string());
-    }
-
-    let host = url.host_str()?;
-
-    // 2. Configured server binding: identity follows the server (apex), so any
-    //    tenant under it resolves to the same identity.
-    if let Some(identity) = match_server_identity(host, servers) {
-        return Some(identity);
-    }
-
-    // 3. Legacy: treat the first DNS label as the identity name.
-    extract_subdomain(host)
+    select_identity(remote_url, None, None, servers).map(|selection| selection.name)
 }
 
 /// Pick the identity bound to the configured server whose host is the longest
@@ -213,20 +268,194 @@ fn resolve_identity_from_url(remote_url: &str, servers: &[ServerBinding]) -> Opt
 /// (`staging.atomic.storage`) beats a broader active one (`atomic.storage`)
 /// for hosts under both — e.g. `x.staging.atomic.storage` resolves to the
 /// staging identity, not prod.
-fn match_server_identity(remote_host: &str, servers: &[ServerBinding]) -> Option<String> {
+fn matching_server<'a>(
+    remote_host: &str,
+    servers: &'a [ServerBinding],
+) -> Option<&'a ServerBinding> {
     servers
         .iter()
         .filter(|b| host_is_under(remote_host, &b.host))
         .max_by_key(|b| (b.host.len(), b.active))
-        // An agent bound to this profile is the one that should be signing
-        // repository traffic: that is the whole reason it was created. The
-        // human binding remains the fallback, so a profile with no agent
-        // behaves exactly as before.
-        .map(|b| {
-            b.agent_identity
-                .clone()
-                .unwrap_or_else(|| b.identity.clone())
-        })
+}
+
+/// Non-secret local facts about the identity the transport would select.
+/// This is advisory, not proof of key availability or server authorization.
+#[derive(Debug, Clone)]
+pub struct SyncIdentityPreview {
+    pub identity_name: String,
+    pub identity_type: String,
+    pub source: String,
+    pub source_detail: String,
+    /// available, missing, revoked, expired, or delegation_unusable.
+    pub status: String,
+    pub expires_at: Option<String>,
+    pub detail: String,
+    /// Why a default was selected instead of an implicit candidate, if applicable.
+    pub fallback_reason: String,
+}
+
+/// Preview the transport's selection without opening private keys, signing a
+/// token, contacting a server or changing config. Local revocation/expiry is
+/// checked with the same delegation resolver used during token minting.
+pub fn preview_sync_identity(
+    remote_url: &str,
+    explicit: Option<&str>,
+) -> AuthResult<SyncIdentityPreview> {
+    let store = IdentityStore::open_default_existing()
+        .map_err(|e| AuthError::Internal(anyhow::anyhow!(e)))?;
+    preview_with_store(
+        &store,
+        remote_url,
+        explicit,
+        identity_selection(remote_url, explicit),
+    )
+}
+
+fn preview_with_store(
+    store: &IdentityStore,
+    remote_url: &str,
+    explicit: Option<&str>,
+    inferred: Option<IdentitySelection>,
+) -> AuthResult<SyncIdentityPreview> {
+    preview_with_store_policy(store, remote_url, explicit, inferred, false)
+}
+
+/// Interactive applications deliberately use the configured server's user
+/// identity, then the global user default. Agent defaults/environment are for
+/// automation, not a human's push dialog. Explicit selectors remain authoritative.
+/// The caller must pass the confirmed name explicitly to the actual transport;
+/// this does not change CLI/agent authentication policy or any stored config.
+pub fn preview_sync_user_identity(
+    remote_url: &str,
+    explicit: Option<&str>,
+) -> AuthResult<SyncIdentityPreview> {
+    let store = IdentityStore::open_default_existing()
+        .map_err(|e| AuthError::Internal(anyhow::anyhow!(e)))?;
+    let inferred = select_identity_with_policy(
+        remote_url,
+        explicit,
+        None,
+        &configured_server_identity_bindings(),
+        true,
+    );
+    preview_with_store_policy(&store, remote_url, explicit, inferred, true)
+}
+
+fn preview_with_store_policy(
+    store: &IdentityStore,
+    remote_url: &str,
+    explicit: Option<&str>,
+    inferred: Option<IdentitySelection>,
+    interactive_user: bool,
+) -> AuthResult<SyncIdentityPreview> {
+    let inferred_name = inferred.as_ref().map(|selection| selection.name.as_str());
+    let intentional = explicit.is_some()
+        || inferred
+            .as_ref()
+            .is_some_and(|s| s.source == "url_userinfo");
+    let candidate = inferred_name.and_then(|name| load_identity_lenient(store, name));
+    let unsuitable_agent = interactive_user
+        && !intentional
+        && candidate
+            .as_ref()
+            .is_some_and(|id| id.identity_type.is_delegated());
+    // URL userinfo is an intentional selector for the interactive policy. The
+    // ordinary transport preview keeps its existing fallback policy unchanged.
+    let no_fallback = explicit.is_some() || (interactive_user && intentional);
+    let use_candidate = candidate.is_some() && !unsuitable_agent;
+    let identity = if !interactive_user {
+        // Keep transport preview's exact existing default-resolution behavior.
+        resolve_identity_with_default_fallback(store, inferred_name, explicit.is_some(), "preview")
+    } else if use_candidate {
+        candidate
+    } else if no_fallback {
+        None
+    } else {
+        store
+            .get_default()
+            .ok()
+            .flatten()
+            .filter(|id| !id.identity_type.is_delegated())
+    };
+    let fallback_reason = if identity.is_some() && !use_candidate {
+        if unsuitable_agent {
+            "server_identity_not_user"
+        } else if inferred.is_some() {
+            if interactive_user {
+                "server_identity_missing"
+            } else {
+                "inferred_identity_missing"
+            }
+        } else {
+            "no_server_identity"
+        }
+    } else {
+        ""
+    };
+    let selection = if use_candidate || no_fallback {
+        inferred
+    } else {
+        None
+    };
+    let mut preview = SyncIdentityPreview {
+        identity_name: identity
+            .as_ref()
+            .map(|id| id.name.clone())
+            .or_else(|| selection.as_ref().filter(|_| no_fallback).map(|s| s.name.clone()))
+            .unwrap_or_default(),
+        identity_type: String::new(),
+        source: selection.as_ref().map(|s| s.source).unwrap_or("default").into(),
+        source_detail: selection.map(|s| s.detail).unwrap_or_default(),
+        fallback_reason: fallback_reason.into(),
+        status: "missing".into(),
+        expires_at: None,
+        detail: "No matching local identity. Select an existing identity; no fallback is made for an explicit override.".into(),
+    };
+    let Some(identity) = identity else {
+        if interactive_user && !intentional {
+            preview.detail = "No user identity is configured for this server or as the global default. Enter an explicit identity; an automation identity is not substituted.".into();
+        }
+        return Ok(preview);
+    };
+    preview.identity_type = if identity.identity_type.is_delegated() {
+        "agent"
+    } else {
+        "user"
+    }
+    .into();
+    preview.status = "available".into();
+    preview.detail = "Identity available locally. Signing key availability, project/view scope and server write authorization have not been checked.".into();
+    if identity.identity_type.is_delegated() {
+        let server = apex_server_url(remote_url);
+        match delegation::active_for(store, &identity, server.as_deref()) {
+            Ok(active) => {
+                preview.expires_at = active.delegation.expires.map(|date| date.to_rfc3339());
+            }
+            Err(error) => {
+                preview.status = "delegation_unusable".into();
+                preview.detail = error.to_string();
+                // An explicit environment grant must never be replaced by a
+                // stored certificate, even for the displayed diagnosis.
+                if std::env::var(delegation::DELEGATION_ENV)
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    if let Some(latest) = delegation::load_for_delegate(store, &identity)?.first() {
+                        use atomic_identity::DelegationStatus;
+                        preview.status = match latest.status {
+                            DelegationStatus::Revoked => "revoked",
+                            DelegationStatus::Expired => "expired",
+                            DelegationStatus::Active => "delegation_unusable",
+                        }
+                        .into();
+                        preview.expires_at =
+                            latest.delegation.expires.map(|date| date.to_rfc3339());
+                    }
+                }
+            }
+        }
+    }
+    Ok(preview)
 }
 
 /// Whether `remote_host` is the server host itself or a subdomain of it,
@@ -669,6 +898,221 @@ fn extract_subdomain(host: &str) -> Option<String> {
     }
 
     Some(subdomain.to_string())
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use atomic_identity::{
+        Delegation, DelegationPermission, DelegationScope, IdentityType, KeyPair,
+    };
+
+    #[test]
+    fn preview_selection_metadata_uses_transport_precedence() {
+        let servers = vec![ServerBinding {
+            host: "atomic.storage".into(),
+            identity: "human".into(),
+            agent_identity: Some("reviewer".into()),
+            active: true,
+        }];
+        let url = "https://url-user@tenant.atomic.storage/code";
+        for (explicit, env, expected, source) in [
+            (Some("chosen"), Some("env"), "chosen", "explicit"),
+            (None, Some(" env "), "env", "environment"),
+            (None, None, "url-user", "url_userinfo"),
+        ] {
+            let result = select_identity(url, explicit, env, &servers).unwrap();
+            assert_eq!((result.name.as_str(), result.source), (expected, source));
+        }
+        let result = select_identity(
+            "https://tenant.atomic.storage/code",
+            None,
+            Some(" "),
+            &servers,
+        )
+        .unwrap();
+        assert_eq!(
+            (result.name.as_str(), result.source, result.detail.as_str()),
+            ("reviewer", "server_agent", "atomic.storage")
+        );
+        let result = select_identity("https://tenant.other.test/code", None, None, &[]).unwrap();
+        assert_eq!(result.source, "subdomain");
+    }
+
+    #[test]
+    fn interactive_user_policy_prefers_server_user_not_agent_or_environment() {
+        let servers = vec![ServerBinding {
+            host: "atomic.storage".into(),
+            identity: "human".into(),
+            agent_identity: Some("reviewer".into()),
+            active: true,
+        }];
+        let url = "https://tenant.atomic.storage/code";
+        let user =
+            select_identity_with_policy(url, None, Some("environment-agent"), &servers, true)
+                .unwrap();
+        assert_eq!(
+            (user.name.as_str(), user.source),
+            ("human", "server_identity")
+        );
+        assert_eq!(
+            select_identity(url, None, Some("environment-agent"), &servers)
+                .unwrap()
+                .name,
+            "environment-agent"
+        );
+        assert_eq!(
+            select_identity(url, None, None, &servers).unwrap().name,
+            "reviewer"
+        );
+        assert!(
+            select_identity_with_policy(url, None, Some("environment-agent"), &[], true).is_none()
+        );
+        assert_eq!(
+            select_identity_with_policy(url, Some("chosen-agent"), None, &servers, true)
+                .unwrap()
+                .name,
+            "chosen-agent"
+        );
+        assert_eq!(
+            select_identity_with_policy(
+                "https://named@tenant.atomic.storage/code",
+                None,
+                None,
+                &servers,
+                true
+            )
+            .unwrap()
+            .name,
+            "named"
+        );
+    }
+
+    #[test]
+    #[serial_test::file_serial]
+    fn preview_reads_public_metadata_without_loading_keys_or_substituting_invalid_agents() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = IdentityStore::open(directory.path()).unwrap();
+        let human_key = KeyPair::generate();
+        let human = Identity::new("Human", &human_key);
+        store.save(&human).unwrap(); // deliberately no private key
+        store.set_default(&human.id).unwrap();
+        let remote = "https://tenant.atomic.storage/code";
+        let inferred = select_identity(remote, None, None, &[]);
+        let fallback = preview_with_store(&store, remote, None, inferred).unwrap();
+        assert_eq!(
+            (
+                fallback.identity_name.as_str(),
+                fallback.source.as_str(),
+                fallback.status.as_str()
+            ),
+            ("Human", "default", "available")
+        );
+        let missing = preview_with_store(
+            &store,
+            remote,
+            Some("missing"),
+            select_identity(remote, Some("missing"), None, &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            (missing.identity_name.as_str(), missing.status.as_str()),
+            ("missing", "missing")
+        );
+        let case = preview_with_store(
+            &store,
+            remote,
+            Some("human"),
+            select_identity(remote, Some("human"), None, &[]),
+        )
+        .unwrap();
+        assert_eq!(case.identity_name, "Human");
+        let user_default = preview_with_store_policy(&store, remote, None, None, true).unwrap();
+        assert_eq!(
+            (
+                user_default.identity_name.as_str(),
+                user_default.source.as_str()
+            ),
+            ("Human", "default")
+        );
+        assert_eq!(user_default.fallback_reason, "no_server_identity");
+        let missing_server = IdentitySelection {
+            name: "missing-server-user".into(),
+            source: "server_identity",
+            detail: "atomic.storage".into(),
+        };
+        let fallback =
+            preview_with_store_policy(&store, remote, None, Some(missing_server), true).unwrap();
+        assert_eq!(fallback.identity_name, "Human");
+        assert_eq!(fallback.source, "default");
+        assert_eq!(fallback.fallback_reason, "server_identity_missing");
+        let missing_url = "https://missing-url-user@tenant.atomic.storage/code";
+        let url_selection = select_identity_with_policy(missing_url, None, None, &[], true);
+        let url_preview =
+            preview_with_store_policy(&store, missing_url, None, url_selection, true).unwrap();
+        assert_eq!(url_preview.identity_name, "missing-url-user");
+        assert_eq!(url_preview.source, "url_userinfo");
+        assert_eq!(url_preview.status, "missing");
+        assert!(url_preview.fallback_reason.is_empty());
+        for (label, expiry, revoked, expected) in [
+            ("active", 1, false, "available"),
+            ("expired", -1, false, "expired"),
+            ("revoked", 1, true, "revoked"),
+        ] {
+            let agent = Identity::builder(label)
+                .identity_type(IdentityType::Agent)
+                .delegated_by(human.id)
+                .build()
+                .unwrap();
+            store.save(&agent).unwrap();
+            let bound_agent = IdentitySelection {
+                name: label.into(),
+                source: "server_identity",
+                detail: "atomic.storage".into(),
+            };
+            let fallback =
+                preview_with_store_policy(&store, remote, None, Some(bound_agent), true).unwrap();
+            assert_eq!(fallback.identity_name, "Human");
+            assert_eq!(fallback.source, "default");
+            assert_eq!(fallback.fallback_reason, "server_identity_not_user");
+            let scope = DelegationScope::builder()
+                .permission(DelegationPermission::Read)
+                .server("https://atomic.storage")
+                .build();
+            let terms =
+                Delegation::new(&human, &agent, scope).expires_in(chrono::Duration::days(expiry));
+            let doc = atomic_canonical::delegation::mint(&human, &human_key, &terms);
+            store
+                .save_delegation(&terms.id.to_base32(), &serde_json::to_string(&doc).unwrap())
+                .unwrap();
+            if revoked {
+                store.save_revocation(&terms.id.to_base32(), "{}").unwrap();
+            }
+            let result = preview_with_store(
+                &store,
+                remote,
+                Some(label),
+                select_identity(remote, Some(label), None, &[]),
+            )
+            .unwrap();
+            assert_eq!(result.status, expected);
+            assert_eq!(result.identity_name, label);
+            assert!(result.expires_at.is_some());
+            store.set_default(&agent.id).unwrap();
+            let no_user = preview_with_store_policy(&store, remote, None, None, true).unwrap();
+            assert_eq!(no_user.status, "missing");
+            assert!(
+                no_user.identity_name.is_empty(),
+                "an implicit agent must not prefill the human UI"
+            );
+            let url_selection = select_identity_with_policy(missing_url, None, None, &[], true);
+            let url_preview =
+                preview_with_store_policy(&store, missing_url, None, url_selection, true).unwrap();
+            assert_eq!(url_preview.status, "missing");
+            assert_eq!(url_preview.identity_name, "missing-url-user");
+            store.set_default(&human.id).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

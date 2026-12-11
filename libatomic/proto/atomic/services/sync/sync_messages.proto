@@ -23,6 +23,36 @@ import "atomic/common/common.proto";
 
 
 
+// Trusted embedded callers only. No credentials, keys or JWTs cross this API.
+message PreviewSyncIdentityRequest {
+  RepositoryRef repository = 1;
+  string remote = 2; // empty = configured default, also accepts a URL
+  optional string identity = 3;
+  // Human-facing UI default: server.identity, then global user default.
+  // Ignores implicit agent bindings/environment/subdomain heuristics. Explicit
+  // identity and URL userinfo remain intentional selectors. Does not change push.
+  bool interactive_user = 4;
+}
+
+message PreviewSyncIdentityResponse {
+  string remote_name = 1; // configured name, or "(URL)" (never echoes URL credentials)
+  string identity_name = 2;
+  string identity_type = 3; // user or agent; empty when missing
+  // explicit, environment, url_userinfo, server_agent, server_identity,
+  // subdomain or default. source_detail is an env name or server host.
+  string source = 4;
+  string source_detail = 5;
+  // available, missing, revoked, expired or delegation_unusable.
+  // available is NOT proof of key availability or server write permission.
+  string status = 6;
+  optional string expires_at = 7; // RFC 3339, local certificate only
+  string detail = 8;
+  bool interactive_user = 9; // receipt that the requested user policy was applied
+  // Empty when no fallback occurred. Otherwise: no_server_identity,
+  // server_identity_missing, server_identity_not_user, or inferred_identity_missing.
+  string fallback_reason = 10;
+}
+
 message PushChangesRequest {
   RepositoryRef repository = 1;
   RequestMeta meta = 2;

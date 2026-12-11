@@ -23,6 +23,11 @@ use crate::atomic::{
     QueryGraphRequest, RecordRequest, ReplayVaultEvidenceRequest, ResolveRepositoryRequest,
     StatusRequest, SwitchViewRequest, VerifyAttestationRequest,
 };
+use crate::atomic::{
+    insights_service_server::InsightsService, GetIntentInsightsRequest, GetOverviewInsightsRequest,
+    GetUsageInsightsRequest, ListIntentInsightsRequest, ListOutcomeInsightsRequest,
+};
+use crate::daemon::services_insights::InsightsImpl;
 use crate::daemon::{
     services::{DaemonImpl, MutationImpl, QueryImpl},
     services_agent::{AttestationImpl, KnowledgeImpl, VaultImpl},
@@ -107,6 +112,43 @@ impl LocalService {
             }};
         }
         match method {
+            "/atomic.SyncService/PreviewSyncIdentity" => {
+                let request = decode::<crate::atomic::PreviewSyncIdentityRequest>(request)?;
+                require_repository(&request.repository)?;
+                let handle = self.state.resolve(request.repository.as_ref().unwrap())?;
+                let response = tokio::task::spawn_blocking(move || {
+                    let repo = handle.repository_readonly()?;
+                    let (name, url) = resolve_sync_remote(&repo, &request.remote)?;
+                    drop(repo);
+                    let preview = if request.interactive_user {
+                        auth::preview_sync_user_identity(&url, request.identity.as_deref())
+                    } else {
+                        auth::preview_sync_identity(&url, request.identity.as_deref())
+                    }
+                    .map_err(auth_status)?;
+                    Ok::<_, Status>(crate::atomic::PreviewSyncIdentityResponse {
+                        // A URL selector may contain a password in userinfo;
+                        // never echo it through identity preview metadata.
+                        remote_name: if name.contains("://") {
+                            "(URL)".into()
+                        } else {
+                            name
+                        },
+                        identity_name: preview.identity_name,
+                        identity_type: preview.identity_type,
+                        source: preview.source,
+                        source_detail: preview.source_detail,
+                        status: preview.status,
+                        expires_at: preview.expires_at,
+                        detail: preview.detail,
+                        interactive_user: request.interactive_user,
+                        fallback_reason: preview.fallback_reason,
+                    })
+                })
+                .await
+                .map_err(|e| Status::internal(e.to_string()))??;
+                Ok(response.encode_to_vec())
+            }
             "/atomic.DaemonService/GetCapabilities" => {
                 let request = decode::<GetCapabilitiesRequest>(request)?;
                 let response = DaemonImpl {
@@ -408,6 +450,55 @@ impl LocalService {
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }
+            "/atomic.InsightsService/GetUsageInsights" => {
+                let request = decode::<GetUsageInsightsRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = InsightsImpl {
+                    state: self.state.clone(),
+                }
+                .get_usage_insights(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.InsightsService/ListIntentInsights" => {
+                let request = decode::<ListIntentInsightsRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = InsightsImpl {
+                    state: self.state.clone(),
+                }
+                .list_intent_insights(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.InsightsService/GetIntentInsights" => {
+                let request = decode::<GetIntentInsightsRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = InsightsImpl {
+                    state: self.state.clone(),
+                }
+                .get_intent_insights(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.InsightsService/ListOutcomeInsights" => {
+                let request = decode::<ListOutcomeInsightsRequest>(request)?;
+                require_repository(&request.repository)?;
+                let response = InsightsImpl {
+                    state: self.state.clone(),
+                }
+                .list_outcome_insights(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
+            "/atomic.InsightsService/GetOverviewInsights" => {
+                let request = decode::<GetOverviewInsightsRequest>(request)?;
+                let response = InsightsImpl {
+                    state: self.state.clone(),
+                }
+                .get_overview_insights(Request::new(request))
+                .await?;
+                Ok(response.into_inner().encode_to_vec())
+            }
             "/atomic.AttestationService/VerifyAttestation" => {
                 let request = decode::<VerifyAttestationRequest>(request)?;
                 require_repository(&request.repository)?;
@@ -433,30 +524,11 @@ impl LocalService {
         push: bool,
     ) -> Result<(String, String, HttpRemoteConfig), Status> {
         let handle = self.state.resolve(repository)?;
-        let remote = (!remote.is_empty()).then(|| remote.to_owned());
+        let remote = remote.to_owned();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let repo = handle.repository_readonly()?;
-            let name = remote.unwrap_or_else(|| {
-                repo.get_default_remote()
-                    .map(|(name, _)| name)
-                    .unwrap_or_else(|_| "origin".to_owned())
-            });
-            let url = if name.contains("://") {
-                name.clone()
-            } else {
-                repo.get_remote(&name)
-                    .map_err(|error| match error {
-                        atomic_repository::RepositoryError::RemoteNotFound { .. } => {
-                            crate::daemon::state::domain_status(
-                                crate::atomic::ErrorCode::NotFound,
-                                format!("remote '{name}' not found"),
-                            )
-                        }
-                        other => repository_error(other),
-                    })?
-                    .url
-            };
+            let (name, url) = resolve_sync_remote(&repo, &remote)?;
             if push {
                 auth::check_push_credentials(&url, identity.as_deref()).map_err(auth_status)?;
             }
@@ -471,6 +543,35 @@ impl LocalService {
         .await
         .map_err(|e| Status::internal(format!("credentials task failed: {e}")))?
     }
+}
+
+fn resolve_sync_remote(
+    repo: &atomic_repository::Repository,
+    remote: &str,
+) -> Result<(String, String), Status> {
+    let name = if remote.is_empty() {
+        repo.get_default_remote()
+            .map(|(name, _)| name)
+            .unwrap_or_else(|_| "origin".into())
+    } else {
+        remote.to_owned()
+    };
+    let url = if name.contains("://") {
+        name.clone()
+    } else {
+        repo.get_remote(&name)
+            .map_err(|error| match error {
+                atomic_repository::RepositoryError::RemoteNotFound { .. } => {
+                    crate::daemon::state::domain_status(
+                        crate::atomic::ErrorCode::NotFound,
+                        format!("remote '{name}' not found"),
+                    )
+                }
+                other => repository_error(other),
+            })?
+            .url
+    };
+    Ok((name, url))
 }
 
 fn reject_transport_credentials(

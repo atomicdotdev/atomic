@@ -31,6 +31,7 @@ atomic-remote = { workspace = true }
 # Full review inspection must not depend on CLI feature unification. Embedded
 # and Node builds need the same historical signature/SHACL policy engine.
 atomic-repository = { workspace = true, features = ["review-shacl"] }
+atomic-insights = { workspace = true }
 atomic-semantic = { workspace = true }
 bytes = { workspace = true }
 
@@ -65,6 +66,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+# Compile negative contract fixtures in Rust, preserving custom method options.
+protox = { workspace = true }
 # Loopback protocol acceptance harness only; no production listener is added.
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
 serde = { workspace = true, features = ["derive"] }
