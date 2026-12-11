@@ -84,6 +84,7 @@ async fn rejects_invalid_requests_and_unknown_methods() {
         "/atomic.RepositoryMutationService/Record",
         "/atomic.RepositoryMutationService/InsertChanges",
         "/atomic.SyncService/PushChanges",
+        "/atomic.SyncService/PreviewSyncIdentity",
         "/atomic.SyncService/PullChanges",
         "/atomic.SyncService/ListRemotes",
         "/atomic.SyncService/ManageRemotes",

@@ -31,6 +31,15 @@ fn remote_info(name: &str, entry: &atomic_repository::remote::RemoteEntry) -> Re
 
 #[tonic::async_trait]
 impl sync_service_server::SyncService for SyncImpl {
+    async fn preview_sync_identity(
+        &self,
+        _request: Request<PreviewSyncIdentityRequest>,
+    ) -> Result<Response<PreviewSyncIdentityResponse>, Status> {
+        Err(Status::permission_denied(
+            "identity preview is available only through trusted in-process LocalService",
+        ))
+    }
+
     async fn push_changes(
         &self,
         request: Request<PushChangesRequest>,
