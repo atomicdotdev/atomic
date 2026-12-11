@@ -36,12 +36,12 @@ trees + remote data ops) · repository_query (Status, Log, GetChange, Diff
 stream, conflicts) · repository_mutation (record/insert/revise/unrecord/
 add/remove/move/restore/stash) · view · tag · vault (intents/memories/goals as
 ONE entity model) · knowledge (11 query verbs → 2 RPCs) · attestation
-(prepare/signed external signing) · sync (push/pull/remotes/project binding)
+(prepare/signed external signing) · sync (push/pull/remotes/project binding/identity preview)
 · git_interop · triage (candidate discovery) · review (current recorded-source AST)
 · maintenance · reactor (CONTRACT DRAFT — server lands
 Phase 3).
 
-118 RPCs across 17 services. **Contract version 3** replaces the legacy triage
+119 RPCs across 17 services. **Contract version 3** replaces the legacy triage
 review endpoint; see [review migration](REVIEW-MIGRATION.md). Earlier hardening
 and reserved field numbers remain intact. Older draft clients MUST fail
 version negotiation, not send an ignored `dry_run`/`drop_after` field to a writer.
