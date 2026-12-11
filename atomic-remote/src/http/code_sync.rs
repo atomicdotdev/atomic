@@ -15,7 +15,7 @@
 use atomic_objects::{
     SyncError, SyncPack, SyncWants, PROTOCOL_HEADER, PROTOCOL_SYNC_V1, SYNC_MEDIA_TYPE,
 };
-use reqwest::header::{CONTENT_TYPE, HeaderMap};
+use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use reqwest::StatusCode;
 use serde::Deserialize;
 
@@ -314,15 +314,13 @@ mod tests {
         // The bare-404 shape has no content-type; the same sniff applies to
         // a 200 whose HTML body arrives without one.
         let h = headers(&[("x-atomic-min-version", "0.23.0")]);
-        assert!(
-            classify_invalid_repo_address(
-                "https://host/",
-                &h,
-                StatusCode::OK,
-                b"<!doctype html><html></html>"
-            )
-            .is_some()
-        );
+        assert!(classify_invalid_repo_address(
+            "https://host/",
+            &h,
+            StatusCode::OK,
+            b"<!doctype html><html></html>"
+        )
+        .is_some());
     }
 
     #[test]
@@ -331,9 +329,12 @@ mod tests {
             ("x-atomic-min-version", "0.23.0"),
             ("content-type", "application/octet-stream"),
         ]);
-        assert!(
-            classify_invalid_repo_address("https://host/x/code", &h, StatusCode::OK, b"\x02bin")
-                .is_none()
-        );
+        assert!(classify_invalid_repo_address(
+            "https://host/x/code",
+            &h,
+            StatusCode::OK,
+            b"\x02bin"
+        )
+        .is_none());
     }
 }

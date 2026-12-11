@@ -578,7 +578,10 @@ mod tests {
             msg.contains("(server: PROJECT_NOT_FOUND)"),
             "should relay the server's error code:\n{msg}"
         );
-        assert!(msg.contains("workspaces/crm/"), "should name the URL:\n{msg}");
+        assert!(
+            msg.contains("workspaces/crm/"),
+            "should name the URL:\n{msg}"
+        );
         assert!(err.suggestion().is_some());
         assert!(!err.is_retryable());
     }
@@ -588,7 +591,10 @@ mod tests {
         let err = RemoteError::invalid_repo_address("https://host/workspaces/crm/", None);
         let msg = err.to_string();
         assert!(msg.contains("Not a valid Atomic repository address"));
-        assert!(!msg.contains("(server:"), "no code, no parenthetical:\n{msg}");
+        assert!(
+            !msg.contains("(server:"),
+            "no code, no parenthetical:\n{msg}"
+        );
     }
 
     #[test]
