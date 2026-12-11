@@ -434,10 +434,36 @@ impl RemoteSandboxLink for TestLink {
             )),
         }
     }
+
+    fn allocate_intent_keys(
+        &self,
+        root: &Path,
+        author: &str,
+        count: u32,
+    ) -> Result<Vec<String>, String> {
+        let route = Self::route(root)?;
+        let service = SandboxImpl {
+            state: Arc::clone(&route.state),
+        };
+        let response = route
+            .rt
+            .block_on(service.allocate_intent_keys(with_token(
+                AllocateIntentKeysRequest {
+                    repository: Some(route.repository.clone()),
+                    meta: None,
+                    target: None,
+                    author: author.to_string(),
+                    count,
+                },
+                &route.token,
+            )))
+            .map_err(status_text)?
+            .into_inner();
+        Ok(response.keys)
+    }
 }
 
 // ── the sandbox: a directory with a pointer and a cache ─────────────────
-
 struct Vm {
     _dir: TempDir,
     root: PathBuf,

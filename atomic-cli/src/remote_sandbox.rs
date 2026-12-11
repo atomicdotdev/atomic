@@ -360,6 +360,35 @@ impl RemoteSandboxLink for CliLink {
             }
         })
     }
+
+    fn allocate_intent_keys(
+        &self,
+        root: &Path,
+        author: &str,
+        count: u32,
+    ) -> Result<Vec<String>, String> {
+        let author = author.to_string();
+        exchange(root, move |repository, target, channel| async move {
+            let response = sandbox_client(channel)
+                .allocate_intent_keys(pb::AllocateIntentKeysRequest {
+                    repository: Some(repository),
+                    meta: Some(pb::RequestMeta {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        observed_at: None,
+                    }),
+                    target: Some(target),
+                    author,
+                    count,
+                })
+                .await
+                .map_err(refused)?
+                .into_inner();
+            if response.keys.is_empty() {
+                return Err("the repository reserved no intent keys".to_string());
+            }
+            Ok(response.keys)
+        })
+    }
 }
 
 /// Install the link, once per process. Harmless outside a remote sandbox:

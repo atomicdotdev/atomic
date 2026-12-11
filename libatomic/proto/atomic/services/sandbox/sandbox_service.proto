@@ -144,4 +144,19 @@ service SandboxService {
     option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_WRITE;
   }
+  // Service-side human-key allocation for `intent new` (see
+  // AllocateIntentKeysRequest). A sandbox's cache sees only its view's vault
+  // slice, so the serving repository — which owns every view's intents and
+  // the delete-surviving counters — assigns the next free sequence for the
+  // `PROJECT::author` scope. The reservation writes only the repository's
+  // manifest counters: it burns the reserved numbers for everyone, so an
+  // intent key is never reused.
+  rpc AllocateIntentKeys(AllocateIntentKeysRequest) returns (AllocateIntentKeysResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "vault.write";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_WRITE;
+  }
 }

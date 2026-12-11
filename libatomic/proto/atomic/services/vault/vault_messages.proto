@@ -251,6 +251,15 @@ message CreateVaultEntityRequest {
   optional string memory_status = 15; // active|superseded|retracted
   ViewRef view = 20;
   ViewSnapshot expected_snapshot = 21;
+  // A caller-chosen intent human key (`PROJECT::author::seq`, add-only).
+  // Optional and intent-only: when absent — the common case, and what the
+  // CLI sends — the service assigns the next free sequence for the
+  // `PROJECT::author` scope against the whole repository (every view, and
+  // the counters that survive deletes). When present, the service verifies
+  // it against that same full state and refuses a collision with
+  // AlreadyExists: a duplicated key would register only on the creating
+  // view and be invisible to every other one.
+  optional string explicit_id = 22;
 }
 message CreateVaultEntityResponse {
   VaultEntry entry = 1;

@@ -17,6 +17,7 @@ const SANDBOX_METHODS: &[(&str, &[&str])] = &[
             "SubmitChange",
             "PublishProvenance",
             "SubmitAttestation",
+            "AllocateIntentKeys",
         ],
     ),
     (

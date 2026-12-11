@@ -1281,6 +1281,13 @@ impl vault_service_server::VaultService for VaultImpl {
                     )));
                 }
                 let review_target = request.review_target.clone();
+                // An absent explicit key (the common case) is SERVICE-side
+                // assignment: the repository database this handler owns holds
+                // every view's intents, so the assigned sequence is unique
+                // repository-wide. A present one is verified against the same
+                // full state, and a collision is a loud AlreadyExists — never
+                // a silent orphan.
+                let explicit_key = request.explicit_id.clone();
                 let created_kind = intent_kind.clone();
                 let handle_for_task = handle.clone();
                 let result = tokio::task::spawn_blocking({
@@ -1288,16 +1295,33 @@ impl vault_service_server::VaultService for VaultImpl {
                     move || {
                         let repo = vault_repository(&handle)?;
                         let created = repo
-                            .vault_intent_create(IntentCreateOptions {
-                                title: title.clone(),
-                                priority: None,
-                                assignee: None,
-                                labels: Vec::new(),
-                                session_id: None,
-                                turn_id: None,
-                                kind: (intent_kind != "feature").then_some(intent_kind),
-                            })
-                            .map_err(repository_error)?;
+                            .vault_intent_create_with_key(
+                                IntentCreateOptions {
+                                    title: title.clone(),
+                                    priority: None,
+                                    assignee: None,
+                                    labels: Vec::new(),
+                                    session_id: None,
+                                    turn_id: None,
+                                    kind: (intent_kind != "feature").then_some(intent_kind),
+                                },
+                                explicit_key.as_deref(),
+                            )
+                            .map_err(|error| match error {
+                                atomic_repository::RepositoryError::IntentKeyExists { key } => {
+                                    Status::already_exists(format!(
+                                        "intent key '{key}' is already in use in this \
+                                         repository; intent keys must be unique across every view"
+                                    ))
+                                }
+                                atomic_repository::RepositoryError::MalformedIntentKey {
+                                    key,
+                                    reason,
+                                } => Status::invalid_argument(format!(
+                                    "malformed intent key '{key}': {reason}"
+                                )),
+                                other => repository_error(other),
+                            })?;
                         // The CLI's `intent new` overwrites the legacy
                         // positional scaffold with the directive scaffold
                         // through the same update path — the daemon must
