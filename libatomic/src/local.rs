@@ -142,6 +142,7 @@ impl LocalService {
                         expires_at: preview.expires_at,
                         detail: preview.detail,
                         interactive_user: request.interactive_user,
+                        fallback_reason: preview.fallback_reason,
                     })
                 })
                 .await

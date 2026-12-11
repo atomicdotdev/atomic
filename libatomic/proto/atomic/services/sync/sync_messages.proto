@@ -48,6 +48,9 @@ message PreviewSyncIdentityResponse {
   optional string expires_at = 7; // RFC 3339, local certificate only
   string detail = 8;
   bool interactive_user = 9; // receipt that the requested user policy was applied
+  // Empty when no fallback occurred. Otherwise: no_server_identity,
+  // server_identity_missing, server_identity_not_user, or inferred_identity_missing.
+  string fallback_reason = 10;
 }
 
 message PushChangesRequest {

@@ -290,6 +290,8 @@ pub struct SyncIdentityPreview {
     pub status: String,
     pub expires_at: Option<String>,
     pub detail: String,
+    /// Why a default was selected instead of an implicit candidate, if applicable.
+    pub fallback_reason: String,
 }
 
 /// Preview the transport's selection without opening private keys, signing a
@@ -347,33 +349,70 @@ fn preview_with_store_policy(
     interactive_user: bool,
 ) -> AuthResult<SyncIdentityPreview> {
     let inferred_name = inferred.as_ref().map(|selection| selection.name.as_str());
-    let identity =
-        resolve_identity_with_default_fallback(store, inferred_name, explicit.is_some(), "preview");
     let intentional = explicit.is_some()
         || inferred
             .as_ref()
             .is_some_and(|s| s.source == "url_userinfo");
-    let identity =
-        identity.filter(|id| !interactive_user || intentional || !id.identity_type.is_delegated());
-    let inferred_exists = inferred_name
-        .and_then(|name| load_identity_lenient(store, name))
-        .is_some();
-    let selection = if explicit.is_some() || inferred_exists {
+    let candidate = inferred_name.and_then(|name| load_identity_lenient(store, name));
+    let unsuitable_agent = interactive_user
+        && !intentional
+        && candidate
+            .as_ref()
+            .is_some_and(|id| id.identity_type.is_delegated());
+    // URL userinfo is an intentional selector for the interactive policy. The
+    // ordinary transport preview keeps its existing fallback policy unchanged.
+    let no_fallback = explicit.is_some() || (interactive_user && intentional);
+    let use_candidate = candidate.is_some() && !unsuitable_agent;
+    let identity = if !interactive_user {
+        // Keep transport preview's exact existing default-resolution behavior.
+        resolve_identity_with_default_fallback(store, inferred_name, explicit.is_some(), "preview")
+    } else if use_candidate {
+        candidate
+    } else if no_fallback {
+        None
+    } else {
+        store
+            .get_default()
+            .ok()
+            .flatten()
+            .filter(|id| !id.identity_type.is_delegated())
+    };
+    let fallback_reason = if identity.is_some() && !use_candidate {
+        if unsuitable_agent {
+            "server_identity_not_user"
+        } else if inferred.is_some() {
+            if interactive_user {
+                "server_identity_missing"
+            } else {
+                "inferred_identity_missing"
+            }
+        } else {
+            "no_server_identity"
+        }
+    } else {
+        ""
+    };
+    let selection = if use_candidate || no_fallback {
         inferred
     } else {
         None
     };
     let mut preview = SyncIdentityPreview {
-        identity_name: identity.as_ref().map(|id| id.name.clone())
-            .or_else(|| explicit.map(str::to_owned)).unwrap_or_default(),
+        identity_name: identity
+            .as_ref()
+            .map(|id| id.name.clone())
+            .or_else(|| selection.as_ref().filter(|_| no_fallback).map(|s| s.name.clone()))
+            .unwrap_or_default(),
         identity_type: String::new(),
         source: selection.as_ref().map(|s| s.source).unwrap_or("default").into(),
         source_detail: selection.map(|s| s.detail).unwrap_or_default(),
-        status: "missing".into(), expires_at: None,
+        fallback_reason: fallback_reason.into(),
+        status: "missing".into(),
+        expires_at: None,
         detail: "No matching local identity. Select an existing identity; no fallback is made for an explicit override.".into(),
     };
     let Some(identity) = identity else {
-        if interactive_user && explicit.is_none() {
+        if interactive_user && !intentional {
             preview.detail = "No user identity is configured for this server or as the global default. Enter an explicit identity; an automation identity is not substituted.".into();
         }
         return Ok(preview);
@@ -996,6 +1035,25 @@ mod preview_tests {
             ),
             ("Human", "default")
         );
+        assert_eq!(user_default.fallback_reason, "no_server_identity");
+        let missing_server = IdentitySelection {
+            name: "missing-server-user".into(),
+            source: "server_identity",
+            detail: "atomic.storage".into(),
+        };
+        let fallback =
+            preview_with_store_policy(&store, remote, None, Some(missing_server), true).unwrap();
+        assert_eq!(fallback.identity_name, "Human");
+        assert_eq!(fallback.source, "default");
+        assert_eq!(fallback.fallback_reason, "server_identity_missing");
+        let missing_url = "https://missing-url-user@tenant.atomic.storage/code";
+        let url_selection = select_identity_with_policy(missing_url, None, None, &[], true);
+        let url_preview =
+            preview_with_store_policy(&store, missing_url, None, url_selection, true).unwrap();
+        assert_eq!(url_preview.identity_name, "missing-url-user");
+        assert_eq!(url_preview.source, "url_userinfo");
+        assert_eq!(url_preview.status, "missing");
+        assert!(url_preview.fallback_reason.is_empty());
         for (label, expiry, revoked, expected) in [
             ("active", 1, false, "available"),
             ("expired", -1, false, "expired"),
@@ -1007,6 +1065,16 @@ mod preview_tests {
                 .build()
                 .unwrap();
             store.save(&agent).unwrap();
+            let bound_agent = IdentitySelection {
+                name: label.into(),
+                source: "server_identity",
+                detail: "atomic.storage".into(),
+            };
+            let fallback =
+                preview_with_store_policy(&store, remote, None, Some(bound_agent), true).unwrap();
+            assert_eq!(fallback.identity_name, "Human");
+            assert_eq!(fallback.source, "default");
+            assert_eq!(fallback.fallback_reason, "server_identity_not_user");
             let scope = DelegationScope::builder()
                 .permission(DelegationPermission::Read)
                 .server("https://atomic.storage")
@@ -1037,6 +1105,11 @@ mod preview_tests {
                 no_user.identity_name.is_empty(),
                 "an implicit agent must not prefill the human UI"
             );
+            let url_selection = select_identity_with_policy(missing_url, None, None, &[], true);
+            let url_preview =
+                preview_with_store_policy(&store, missing_url, None, url_selection, true).unwrap();
+            assert_eq!(url_preview.status, "missing");
+            assert_eq!(url_preview.identity_name, "missing-url-user");
             store.set_default(&human.id).unwrap();
         }
     }

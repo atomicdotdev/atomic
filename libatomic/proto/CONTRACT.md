@@ -132,6 +132,10 @@ Its source/status/expiry are advisory local facts, never server authorization or
 proof of private-key availability. Push rechecks credentials; a UI confirming a
 displayed identity should pass that explicit name on push to avoid selection drift.
 An unusable explicit identity never silently falls back to another principal.
+The preview reports a non-secret `fallback_reason` when it selects a default
+instead of an implicit candidate, distinguishing an absent server binding from a
+missing or non-user server identity. In interactive-user previews, URL userinfo
+is an intentional selector: a missing identity is reported instead of replaced.
 
 Human-facing UIs request `interactive_user=true`: selection uses URL userinfo or
 the matching server profile's user `identity`, then the global user default, not

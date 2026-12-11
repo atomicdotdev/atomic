@@ -379,6 +379,23 @@ async fn native_sync_authenticates_transfers_graph_and_does_not_materialize_host
     assert!(user_preview.interactive_user);
     assert_eq!(user_preview.identity_name, wrong_identity.name);
     assert_eq!(user_preview.source, "default");
+    assert_eq!(user_preview.fallback_reason, "no_server_identity");
+    let missing_url: proto::PreviewSyncIdentityResponse = invoke(
+        &service,
+        "/atomic.SyncService/PreviewSyncIdentity",
+        &proto::PreviewSyncIdentityRequest {
+            repository: Some(source_ref.clone()),
+            remote: "https://missing-url-user:secret@tenant.atomic.storage/code".into(),
+            identity: None,
+            interactive_user: true,
+        },
+    )
+    .await;
+    assert_eq!(missing_url.status, "missing");
+    assert_eq!(missing_url.source, "url_userinfo");
+    assert_eq!(missing_url.identity_name, "missing-url-user");
+    assert!(missing_url.fallback_reason.is_empty());
+    assert!(!format!("{missing_url:?}").contains("secret"));
     assert!(!format!("{url_preview:?}").contains("should-not-leak"));
     assert_eq!(
         state.lock().unwrap().requests,
