@@ -5,9 +5,10 @@ ReviewService AST. See [review migration](REVIEW-MIGRATION.md). Revision 2's
 fencing, effect and caller restrictions below remain in force.
 
 This specifies obligations for the generated adapters, middleware and domain
-handlers. The protobufs expose targets, fences and permitted effects;
-`check_contract.py` checks those declarations. Payload validation, leases,
-transaction choice, filtering and replay enforcement remain implementation work.
+handlers. The protobufs expose targets, fences and permitted effects. The Rust
+integration test `libatomic/tests/contract_test.rs` checks those declarations.
+Payload validation, leases, transaction choice, filtering and replay enforcement
+remain implementation work.
 
 Grounding: `~/REACTOR_HANDOFF.md` §§2, 5, 9, 12 and the unified-service RFC D5–D8.
 The legacy owner process/protocol is dismantled; its provenance/isolation
