@@ -270,6 +270,9 @@ fn is_test_command(cmd: &str) -> bool {
         "python -m pytest",
         "python -m unittest",
         "python -m doctest",
+        // The interpreter is `python3` wherever no bare `python` is installed.
+        "python3 -m unittest",
+        "python3 -m doctest",
         // Go
         "go test",
         // Ruby
@@ -1001,6 +1004,30 @@ mod tests {
     fn test_classify_bash_pytest() {
         let input = serde_json::json!({"command": "pytest tests/"});
         assert_eq!(
+            classify_tool_call("bash", Some(&input), None, None),
+            NodeKind::Verification,
+        );
+    }
+
+    #[test]
+    fn test_classify_bash_python3_unittest() {
+        for command in [
+            "python3 -m unittest",
+            "cd /work/notes-cli && python3 -m unittest",
+            "python3 -m unittest discover -s tests",
+            "python3 -m doctest notes.py",
+            "python3 -m pytest tests/",
+        ] {
+            let input = serde_json::json!({ "command": command });
+            assert_eq!(
+                classify_tool_call("bash", Some(&input), None, None),
+                NodeKind::Verification,
+                "{command}"
+            );
+        }
+        // Running a script with python3 is not running its tests.
+        let input = serde_json::json!({"command": "python3 notes.py list"});
+        assert_ne!(
             classify_tool_call("bash", Some(&input), None, None),
             NodeKind::Verification,
         );
