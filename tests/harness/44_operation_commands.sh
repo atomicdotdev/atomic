@@ -79,16 +79,25 @@ assert_output_contains "operation log includes restore history" '"kind": "restor
     atomic op log -n 6 --json
 
 begin_section "Journaled materialization honors restrictive umask"
+# Insert refuses to refresh a working copy that holds unrecorded work, and a
+# deleted tracked file is unrecorded work. So the path has to be absent from
+# the view's closure as well as from disk: unrecord the change that adds it.
+create_file "umask-probe.txt" "umask probe content"
+assert_success "track umask probe" atomic add umask-probe.txt
+assert_success "record umask probe" atomic record -m "record umask probe fixture"
 CHANGE_REF="$(atomic log -n 1 -f oneline 2>/dev/null | awk 'NR == 1 { print $1 }')"
 assert_success "unrecord file before absent-path materialization" atomic unrecord
-rm -f state.txt
-if (umask 077; atomic insert "$CHANGE_REF" >/dev/null 2>&1); then
+rm -f umask-probe.txt
+assert_clean "working copy is clean before absent-path insert"
+if INSERT_OUT="$(umask 077; atomic insert "$CHANGE_REF" 2>&1)"; then
     _pass "insert rematerializes the absent file under umask 077"
 else
     _fail "insert rematerializes the absent file under umask 077" \
-        "atomic insert $CHANGE_REF failed"
+        "atomic insert $CHANGE_REF failed: $INSERT_OUT"
 fi
-MODE="$(stat -f '%Lp' state.txt 2>/dev/null || stat -c '%a' state.txt 2>/dev/null || echo unknown)"
+# GNU stat first: under GNU coreutils `stat -f` means --file-system and prints
+# a filesystem report on stdout before failing.
+MODE="$(stat -c '%a' umask-probe.txt 2>/dev/null || stat -f '%Lp' umask-probe.txt 2>/dev/null || echo unknown)"
 if [[ "$MODE" == "600" ]]; then
     _pass "newly materialized file mode is restricted to 0600"
 else
