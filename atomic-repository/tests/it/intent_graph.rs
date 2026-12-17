@@ -430,3 +430,77 @@ fn recording_evidence_limits_are_deterministic_and_primary_changes_are_not_depen
         );
     }
 }
+
+#[test]
+fn dependency_traversal_stops_at_direct_dependencies_and_never_expands_history() {
+    let (mut snapshot, root, _change, dependency, _unrelated) = fixture();
+    let (project, _) = iri::parse_intent(&root).unwrap();
+    let other_intent = iri::mint_intent(&project, "01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap();
+    let transitive_ancestor = iri::mint_change(&Hash::of(b"transitive ancestor"));
+    for (id, class) in [
+        (transitive_ancestor.as_str(), C::Change),
+        ("urn:author:dep-only", C::Identity),
+        ("urn:file:dep-only", C::File),
+        ("urn:view:dep-only", C::View),
+        ("urn:turn:dep-only", C::SessionTurn),
+    ] {
+        snapshot.nodes.push(KgNode::new(id, class, id, "fixture"));
+    }
+    for (from, to, p) in [
+        (
+            dependency.as_str(),
+            transitive_ancestor.as_str(),
+            P::DirectlyDependsOnChange,
+        ),
+        (dependency.as_str(), "urn:author:dep-only", P::AuthoredBy),
+        (dependency.as_str(), "urn:file:dep-only", P::ModifiesFile),
+        (dependency.as_str(), "urn:view:dep-only", P::DirectlyOnView),
+        (dependency.as_str(), "urn:turn:dep-only", P::GeneratedBy),
+        (dependency.as_str(), other_intent.as_str(), P::Implements),
+    ] {
+        snapshot.edges.push(KgEdge::new(from, to, p));
+    }
+    let graph = IntentGraph::from_snapshot(&snapshot, &root, 100).unwrap();
+    assert_eq!(graph.dependency_changes, vec![dependency]);
+    assert!(graph.nodes.iter().any(|n| n.id == "urn:finding:gap"));
+    for excluded in [
+        transitive_ancestor.as_str(),
+        "urn:author:dep-only",
+        "urn:file:dep-only",
+        "urn:view:dep-only",
+        "urn:turn:dep-only",
+        other_intent.as_str(),
+    ] {
+        assert!(
+            !graph.nodes.iter().any(|n| n.id == excluded),
+            "dependency-only change must not expand {excluded}"
+        );
+    }
+}
+
+#[test]
+fn review_change_dependencies_do_not_inflate_reviewed_changes_or_pull_transitive_history() {
+    let (mut snapshot, root, _reviewer, reviewed_change) = review_fixture();
+    let review_dep = iri::mint_change(&Hash::of(b"direct dep of reviewed change"));
+    let review_grandparent = iri::mint_change(&Hash::of(b"transitive dep of reviewed change"));
+    for id in [&review_dep, &review_grandparent] {
+        snapshot
+            .nodes
+            .push(KgNode::new(id, C::Change, id, "fixture"));
+    }
+    snapshot.edges.push(KgEdge::new(
+        &reviewed_change,
+        &review_dep,
+        P::DirectlyDependsOnChange,
+    ));
+    snapshot.edges.push(KgEdge::new(
+        &review_dep,
+        &review_grandparent,
+        P::DirectlyDependsOnChange,
+    ));
+    let graph = IntentGraph::from_snapshot(&snapshot, &root, 1000).unwrap();
+    assert_eq!(graph.reviewed_changes, vec![reviewed_change]);
+    assert!(graph.dependency_changes.contains(&review_dep));
+    assert!(!graph.dependency_changes.contains(&review_grandparent));
+    assert!(!graph.nodes.iter().any(|n| n.id == review_grandparent));
+}

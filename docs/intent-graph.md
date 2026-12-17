@@ -98,7 +98,9 @@ The graph selects **asserted semantic lineage**, not a search neighborhood:
 - turns governed by the intent and directly implementing changes;
 - changes recording the selected intent's exact vault artifact, separately
   classified as recording evidence rather than implementation attribution;
-- transitive **direct change-dependency** closure, separately classified from implementation;
+- direct 1-hop **change-dependency** prerequisites, separately classified from
+  implementation (bounded so dependency-only changes do not pull transitive repo
+  history or expand unrelated authors, views, files, or turns);
 - recorded affected files, authors, direct view memberships and parent-view links;
 - generating turns/sessions, provenance, covering attestations, signer and verification links;
 - related review/memory/goal references and gap findings.

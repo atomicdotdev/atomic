@@ -406,6 +406,44 @@ impl VaultProjection {
                 }
             }
         }
+        for raw in links(&fm, "about") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok((project, file_path)) = iri::parse_file(trimmed) {
+                if project == self.project {
+                    self.file_link(&mut graph, subject, &file_path, P::References);
+                } else {
+                    self.link(&mut graph, subject, trimmed, P::References, path);
+                }
+            } else if let Some(file_path) = trimmed.strip_prefix("urn:atomic:file:") {
+                let normalized = file_path.trim_start_matches("./");
+                if !normalized.is_empty() {
+                    self.file_link(&mut graph, subject, normalized, P::References);
+                }
+            } else if trimmed.starts_with("urn:")
+                || trimmed.starts_with("intent:")
+                || trimmed.starts_with("memory:")
+            {
+                self.link(&mut graph, subject, trimmed, P::References, path);
+            } else if (trimmed.contains('/') || trimmed.contains('.'))
+                && !trimmed.contains(char::is_whitespace)
+                && !trimmed.contains("://")
+                && !trimmed.contains(':')
+            {
+                let normalized = trimmed.trim_start_matches("./");
+                if !normalized.is_empty() {
+                    self.file_link(&mut graph, subject, normalized, P::References);
+                }
+            } else {
+                let id = iri::mint_concept(&self.project, trimmed);
+                graph
+                    .nodes
+                    .push(KgNode::new(&id, C::Concept, trimmed, "vault"));
+                graph.edges.push(KgEdge::new(subject, id, P::References));
+            }
+        }
         if entry.entry_type == VaultEntryType::ToolResult {
             if let Some(goal) = path
                 .strip_prefix("goals/")
@@ -530,13 +568,24 @@ impl VaultProjection {
             }
         }
         for word in content.split_whitespace() {
+            if word.starts_with(':') {
+                continue;
+            }
             let file = word
+                .trim_end_matches('.')
                 .trim_matches([
                     '`', '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';',
                 ])
-                .trim_end_matches('.');
-            if file.len() < 201
+                .trim_end_matches('.')
+                .trim_start_matches("./");
+            if !file.is_empty()
+                && file.len() < 201
                 && file.contains('/')
+                && !file.contains("://")
+                && !file.contains(':')
+                && !file.contains('{')
+                && !file.contains('}')
+                && !file.contains('=')
                 && [".rs", ".py", ".ts", ".js", ".go", ".md", ".toml", ".json"]
                     .iter()
                     .any(|extension| file.ends_with(extension))

@@ -231,9 +231,7 @@ impl IntentGraph {
                         true,
                         P::IncludesIntent | P::IncludesSetAside | P::References,
                     ) => Some(None),
-                    (Role::ReviewChange, true, P::DirectlyDependsOnChange) => {
-                        Some(Some(Role::ReviewChange))
-                    }
+                    (Role::ReviewChange, true, P::DirectlyDependsOnChange) => Some(None),
                     (Role::ReviewEvidence, false, P::SubjectEvidence) => {
                         Some(Some(Role::ReviewSubject))
                     }
@@ -305,7 +303,10 @@ impl IntentGraph {
                         | P::References,
                     ) => Some(None),
                     (Role::Detail, true, P::Touches | P::Satisfies | P::References) => Some(None),
-                    (Role::Change, true, P::DirectlyDependsOnChange) => Some(Some(Role::Change)),
+                    // Direct 1-hop patch prerequisites only: never walk transitive repo
+                    // history or expand dependency-only changes into unrelated authors,
+                    // views, files, turns, or intents.
+                    (Role::Change, true, P::DirectlyDependsOnChange) => Some(None),
                     (Role::Change, true, P::AttestedBy)
                     | (Role::Change, false, P::CoversChange) => Some(Some(Role::Attestation)),
                     (Role::Change, false, P::GeneratedChange)
@@ -385,9 +386,12 @@ impl IntentGraph {
                     } else if predicate == P::DeclaresImplementation {
                         implementing.insert(next.clone());
                         declared.insert(next.clone());
-                    } else if predicate == P::DirectlyDependsOnChange {
-                        dependencies.insert(next.clone());
                     }
+                } else if forward
+                    && predicate == P::DirectlyDependsOnChange
+                    && matches!(role, Role::Change | Role::ReviewChange)
+                {
+                    dependencies.insert(next.clone());
                 }
                 if next_role == Some(Role::ReviewChange) {
                     reviewed.insert(next.clone());
@@ -414,7 +418,9 @@ impl IntentGraph {
                 }
             }
         }
-        dependencies.retain(|id| !implementing.contains(id) && !recording.contains(id));
+        dependencies.retain(|id| {
+            !implementing.contains(id) && !recording.contains(id) && !reviewed.contains(id)
+        });
         let selected_nodes: Vec<_> = selected
             .iter()
             .filter_map(|id| nodes.get(id.as_str()).map(|n| (*n).clone()))

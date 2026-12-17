@@ -474,3 +474,99 @@ fn membership_only_manifest_unrecord_and_reinsert_update_direct_view_facts() {
     repo.reinsert_change_on_view("mirror", &hash, None).unwrap();
     assert!(membership(&repo));
 }
+
+#[test]
+fn intent_directive_file_refs_do_not_emit_mangled_file_nodes() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = Repository::init(directory.path()).unwrap();
+    repo.init_vault().unwrap();
+    let body = format!(
+        ":::why\nSee https://example.com/repo/src/ignored.rs and `src/cli.rs`.\n:::\n\n\
+         :::acceptance-criterion{{#{UID}-ac-1 status=unmet}}\nClean file nodes.\n:::\n\n\
+         :::task{{#{UID}-1 status=open criteria={UID}-ac-1}}\nTouch timer and options.\n\
+         ::file-ref{{path=src/timer/mod.rs}}\n\
+         ::file-ref{{path=src/options.rs}}\n:::\n"
+    );
+    repo.vault_store(
+        &format!("intents/{UID}/intent.md"),
+        VaultEntryType::Intent,
+        body.into_bytes(),
+        serde_json::json!({
+            "uid": UID,
+            "id": "TEST::dev::1",
+            "title": "Directive file refs",
+            "status": "backlog"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let project = repo.project_id().unwrap();
+    let snapshot = repo.workflow_snapshot().unwrap();
+    let file_nodes: Vec<_> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.has_type(C::File))
+        .collect();
+    for expected in ["src/timer/mod.rs", "src/options.rs", "src/cli.rs"] {
+        let id = iri::mint_file(&project, expected);
+        assert!(
+            file_nodes.iter().any(|node| node.id == id),
+            "missing expected file node {expected}"
+        );
+    }
+    for node in &file_nodes {
+        assert!(
+            !node.label.contains("::file-ref")
+                && !node.label.contains("path=")
+                && !node.label.contains('{')
+                && !node.label.contains("://"),
+            "unexpected mangled file node: {} ({})",
+            node.label,
+            node.id
+        );
+    }
+}
+
+#[test]
+fn memory_about_frontmatter_projects_files_and_concepts_for_neighbor_lookup() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = Repository::init(directory.path()).unwrap();
+    repo.init_vault().unwrap();
+    let uid = "01m9zsk24r160eynehynjkmq7a";
+    repo.vault_store(
+        &format!("memory/{uid}.md"),
+        VaultEntryType::Memory,
+        b"Linux splice uses 64 KiB chunks to match default pipe capacity.".to_vec(),
+        serde_json::json!({
+            "uid": uid,
+            "memoryKind": "decision",
+            "status": "active",
+            "about": ["src/timer/mod.rs", "./src/options.rs", "pipe-io"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let project = repo.project_id().unwrap();
+    let memory_id = iri::mint_memory(&project, uid);
+    for path in ["src/timer/mod.rs", "src/options.rs"] {
+        let file_id = iri::mint_file(&project, path);
+        let neighbors = repo.vault_kg_neighbors(&file_id, 1).unwrap();
+        assert!(
+            neighbors.nodes.iter().any(|node| node.id == memory_id),
+            "expected memory neighbor for file {path}"
+        );
+    }
+    let concept_id = iri::mint_concept(&project, "pipe-io");
+    let snapshot = repo.workflow_snapshot().unwrap();
+    assert!(snapshot.edges.iter().any(|edge| {
+        edge.from_id == memory_id && edge.to_id == concept_id && edge.kind == P::References
+    }));
+    assert!(repo
+        .vault_kg_node(&iri::mint_finding(
+            &project,
+            "UnresolvedReference",
+            &memory_id
+        ))
+        .unwrap()
+        .is_none());
+}
