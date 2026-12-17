@@ -9,12 +9,9 @@ def history(name):
     return data('log', '--view', name, '--all', '--format', 'json')
 
 
-def new_intent(title, target=None):
+def new_intent(title):
     before = {row['id'] for row in data('intent', 'list', '--json')}
-    args = ['intent', 'new', title]
-    if target:
-        args += ['--review', 'urn:atomic:intent:' + target]
-    call(*args)
+    call('intent', 'new', title)
     row = next(row for row in data('intent', 'list', '--json') if row['id'] not in before)
     for path in (ROOT / '.vault/intents').glob('*/intent.md'):
         text = path.read_text()
@@ -50,41 +47,30 @@ Original change hashes and bytes must survive promotion.
 '''
 
 
-def review_body(uid, target, verifier):
-    return f''':::why
-Independently check the native fixture's exact bytes and original records.
-:::
-:::acceptance-criterion{{#{uid}-ac-1 status=met verifiedBy="{verifier}" evidence="Both original records and expected file bytes inspected"}}
-The native fixture meets its acceptance criterion.
-:::
-:::task{{#{uid}-1 status=done criteria={uid}-ac-1}}
-Review the work intent and its fixture records.
-:::
-:::ref{{to=urn:atomic:intent:{target} edge=reviews}}
-:::
-:::scope-in
-The native work intent and its two original code records.
-:::
-:::scope-out
-Git squash import or surrogate change synthesis.
-:::
-:::constraint
-The review signer must differ from the work signer.
-:::
-'''
-
-
-def complete_intent(identity, body, signer):
-    call('intent', 'update', identity, '--body', body, '--force')
-    call('intent', 'attest', identity, '--identity', signer)
-    call('intent', 'update', identity, '--status', 'done')
-    call('intent', 'attest', identity, '--identity', signer)
-    call('intent', 'validate', identity)
-    call('intent', 'verify', identity, '--identity', signer)
+def judge_cards(review):
+    """Fill every generated criterion card with an evidenced `met` judgment."""
+    path = next(path for path in (ROOT / '.vault/intents').glob('*/intent.md') if '::review-card{' in path.read_text())
+    lines = []
+    for line in path.read_text().split('---', 2)[2].splitlines():
+        if line.startswith('::review-card{'):
+            line = line.replace('outcome=pending', 'outcome=met rationale="Both original records and expected file bytes inspected" evidence="recorded src/one.rs and src/two.rs"')
+        elif line.startswith(':::task{') and '-task-approval ' not in line and '-task-finding-' not in line:
+            line = line.replace('status=open', 'status=done')
+        lines.append(line)
+    call('intent', 'update', review, '--body', '\n'.join(lines) + '\n', '--force')
 
 
 def report():
-    return data('triage', 'review', 'agent', '--into', 'dev', '--json')
+    return data('review', '--from', 'agent', '--to', 'dev', '--json')['view_comparison']['conformance']
+
+
+def added(conformance):
+    return {row['hash'] for row in conformance['changes'] if row['direction'] == 'added_to_after'}
+
+
+def unreviewed(conformance, key):
+    return any(line.startswith(key + ':') and 'no applicable signed source-intent review' in line
+               for line in conformance['diagnostics'])
 
 
 def main():
@@ -92,12 +78,12 @@ def main():
     call('identity', 'new', 'native-reviewer')
     call('init')
     check('native review fixture has no Git repository', not (ROOT / '.git').exists())
+    call('view', 'create', 'agent', '--draft', '--parent', 'dev', '--switch')
+    # The reviewed source intent must be assigned to the Draft being promoted.
     work_id, work_uid = new_intent('Native originals fixture')
+    work = 'urn:atomic:intent:' + work_uid
     call('intent', 'update', work_id, '--body', work_body(work_uid, False), '--force')
     call('intent', 'attest', work_id, '--identity', 'native-author')
-    call('add', '.vault')
-    record('record work explanation on shared baseline')
-    call('view', 'create', 'agent', '--draft', '--parent', 'dev', '--switch')
     (ROOT / 'src').mkdir()
     (ROOT / 'src/one.rs').write_bytes(b'fn one() {}\n')
     call('add', 'src/one.rs')
@@ -112,28 +98,38 @@ def main():
     original = data('change', second, '--format', 'json')
     check('second original retains dependency on first', first in original['dependencies'])
     before_review = report()
-    check('unmet and unreviewed work is blocked in triage', before_review['verdict'] == 'blocked')
-    check('triage names both original records', {first, second} <= set(before_review['inputs']['candidate_changes']))
+    check('unmet and unreviewed work is blocked in triage',
+          before_review['approved_reviews'] == {work: []} and unreviewed(before_review, work_id))
+    check('triage names both original records', {first, second} <= added(before_review))
+    check('a review cannot be opened before the work is handed off',
+          call('review', 'publish', '--source', work_id, '--dry-run', '--json', success=False).returncode != 0)
 
     check('work bytes satisfy the fixture before completion',
           (ROOT / 'src/one.rs').read_bytes() == b'fn one() { two(); }\n' and
           (ROOT / 'src/two.rs').read_bytes() == b'fn two() {}\n')
-    complete_intent(work_id, work_body(work_uid, True), 'native-author')
-    self_id, self_uid = new_intent('Self-review negative fixture', work_uid)
-    complete_intent(self_id, review_body(self_uid, work_uid, 'native-author'), 'native-author')
-    self_report = report()
-    check('self-authored review does not satisfy independent-review readiness', any(
-        finding['code'] == 'UNREVIEWED_CHANGE' and finding['severity'] == 'block'
-        for finding in self_report['findings']))
-    call('identity', 'default', 'native-reviewer')
-    independent_id, independent_uid = new_intent('Independent fixture review', work_uid)
-    complete_intent(independent_id, review_body(independent_uid, work_uid, 'native-reviewer'), 'native-reviewer')
+    call('intent', 'update', work_id, '--body', work_body(work_uid, True), '--force')
+    call('intent', 'update', work_id, '--status', 'needs-review')
+    call('intent', 'attest', work_id, '--identity', 'native-author')
+    author = re.search(r'author:\s+(\S+)', call('intent', 'verify', work_id, '--identity', 'native-author').stdout.decode()).group(1)
+    call('add', '.vault')
+    record('hand the attested work off for review')
+    review_id = data('review', 'publish', '--source', work_id, '--json')['review']['intent']
+    opened = report()
+    check('prepared but unapproved review does not satisfy readiness',
+          opened['approved_reviews'] == {work: []} and unreviewed(opened, work_id))
+    check('pending criterion judgments cannot be approved',
+          call('review', 'publish', review_id, '--approve', '--identity', 'native-reviewer', '--json', success=False).returncode != 0)
+    judge_cards(review_id)
+    approval = data('review', 'publish', review_id, '--approve', '--identity', 'native-reviewer', '--json')
+    check('approval is signed by the reviewer identity, not the work author',
+          approval['status'] == 'approved' and approval['result']['approved_by'] != author)
     call('add', '.vault')
     record('retain signed work and review evidence')
     ready = report()
-    check('independently reviewed work is ready for native insertion', ready['verdict'] == 'ready')
-    check('independent review clears the review finding', not any(f['code'] == 'UNREVIEWED_CHANGE' for f in ready['findings']))
-    check('review report retains both original code identities', {first, second} <= set(ready['inputs']['candidate_changes']))
+    check('independently reviewed work is ready for native insertion',
+          ready['approved_reviews'] == {work: [approval['result']['approval']]})
+    check('independent review clears the review finding', not unreviewed(ready, work_id))
+    check('review report retains both original code identities', {first, second} <= added(ready))
     source_history = history('agent')
     target_before_preview = history('dev')
     source_hashes = {row['hash'] for row in source_history}
@@ -169,7 +165,7 @@ def main():
     check('retiring Draft preserves Shared history', history('dev') == promoted)
     check('original change remains inspectable after Draft retirement', data('change', second, '--format', 'json')['hash'] == second)
     check('Shared working copy remains clean after Draft retirement', not call('status', '--short', '--no-untracked').stdout.strip())
-    call('intent', 'verify', independent_id, '--identity', 'native-reviewer')
+    call('intent', 'verify', review_id, '--identity', 'native-reviewer')
     check('signed independent review survives Draft retirement', True)
 
 
