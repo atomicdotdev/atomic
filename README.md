@@ -247,7 +247,7 @@ atomic insert @~1 --to dev
 atomic view delete agent-ses_3781fc7a6ffet5c6r1ILy1BEbv
 ```
 
-`atomic view split <name> --last N` moves changes out of the source into a new draft and asks you to acknowledge the risks. Use `--dry-run` to preview, or `--confirm` to acknowledge them non-interactively.
+`atomic view split <name> --last N` moves changes out of the source into a new draft and asks you to acknowledge the risks. Use `--dry-run` to preview, or `--confirm` to acknowledge them non-interactively. Splitting out of the checked-out view also updates the working copy to the source's new state, so it is refused while the working copy has unrecorded changes: record, stash, or move those files aside first.
 
 Deleting a draft checks for changes that would lose their last local view reference, shows their hashes, and requires confirmation. Those changes become invisible in all views; they do not automatically return to the source. Insert them elsewhere before deleting to keep them referenced. `--force` skips the deletion prompt.
 
