@@ -1,13 +1,13 @@
-//! TypeScript / TSX parser for semantic analysis.
+//! TypeScript / TSX / JavaScript / JSX parser for semantic analysis.
 //!
 //! Delegates to the existing [`TypeScriptExtractor`] which handles the full
-//! tree-sitter extraction pipeline for TypeScript and TSX files.
+//! tree-sitter extraction pipeline for TypeScript, TSX, JavaScript, and JSX files.
 
 use super::{Language, LanguageParser};
 use crate::entity::{Entity, Reference};
 use crate::parser::TypeScriptExtractor;
 
-/// TypeScript parser wrapping the existing [`TypeScriptExtractor`].
+/// TypeScript / JavaScript parser wrapping the existing [`TypeScriptExtractor`].
 pub struct TypeScriptParser {
     extractor: TypeScriptExtractor,
     language: Language,
@@ -33,6 +33,22 @@ impl TypeScriptParser {
         Self {
             extractor: TypeScriptExtractor::new_tsx(),
             language: Language::Tsx,
+        }
+    }
+
+    /// Create a new JavaScript parser (.js, .mjs, .cjs).
+    pub fn new_js() -> Self {
+        Self {
+            extractor: TypeScriptExtractor::new(),
+            language: Language::JavaScript,
+        }
+    }
+
+    /// Create a new JSX parser (.jsx — JavaScript with JSX).
+    pub fn new_jsx() -> Self {
+        Self {
+            extractor: TypeScriptExtractor::new_tsx(),
+            language: Language::Jsx,
         }
     }
 }
@@ -151,6 +167,76 @@ export function Button({ label, onClick }: ButtonProps) {
 
         let tsx = TypeScriptParser::new_tsx();
         assert_eq!(tsx.language(), Language::Tsx);
+
+        let js = TypeScriptParser::new_js();
+        assert_eq!(js.language(), Language::JavaScript);
+
+        let jsx = TypeScriptParser::new_jsx();
+        assert_eq!(jsx.language(), Language::Jsx);
+    }
+
+    #[test]
+    fn test_javascript_esm_functions_arrows_and_calls() {
+        let mut parser = TypeScriptParser::new_js();
+        let source = r#"
+import { loadTrack } from './tracks.mjs';
+export { formatStation } from './format.mjs';
+
+export function buildRoute(origin, destination) {
+    const track = loadTrack(origin, destination);
+    return normalizeTrack(track);
+}
+
+const normalizeTrack = (track) => {
+    return track;
+};
+
+export const singleParamArrow = item => item.id;
+"#;
+        let entities = parser.extract(source, "src/route.mjs");
+        assert!(entities
+            .iter()
+            .any(|e| e.name == "./tracks.mjs" && e.kind == EntityKind::Import));
+        assert!(entities
+            .iter()
+            .any(|e| e.name == "./format.mjs" && e.kind == EntityKind::Import));
+        assert!(entities.iter().any(|e| {
+            e.name == "buildRoute" && e.kind == EntityKind::Function && e.exported
+        }));
+        assert!(entities.iter().any(|e| {
+            e.name == "normalizeTrack" && e.kind == EntityKind::Function && !e.exported
+        }));
+        assert!(entities.iter().any(|e| {
+            e.name == "singleParamArrow" && e.kind == EntityKind::Function && e.exported
+        }));
+
+        let refs = parser.extract_references(source, "src/route.mjs");
+        assert!(refs.iter().any(|r| r.symbol == "loadTrack"));
+        assert!(refs.iter().any(|r| r.symbol == "normalizeTrack"));
+    }
+
+    #[test]
+    fn test_jsx_component() {
+        let mut parser = TypeScriptParser::new_jsx();
+        let source = r#"
+import { Badge } from './Badge.jsx';
+
+export function StationCard({ name }) {
+    return <section><Badge label={name} /></section>;
+}
+
+export const CompactCard = ({ name }) => <div>{name}</div>;
+"#;
+        let entities = parser.extract(source, "src/StationCard.jsx");
+        assert!(entities
+            .iter()
+            .any(|e| e.name == "./Badge.jsx" && e.kind == EntityKind::Import));
+        assert!(entities.iter().any(|e| {
+            e.name == "StationCard" && e.kind == EntityKind::Function && e.exported
+        }));
+        assert!(entities.iter().any(|e| {
+            e.name == "CompactCard" && e.kind == EntityKind::Function && e.exported
+        }));
     }
 
     #[test]

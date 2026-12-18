@@ -61,6 +61,10 @@ pub enum Language {
     TypeScript,
     /// TypeScript with JSX (.tsx)
     Tsx,
+    /// JavaScript (.js, .mjs, .cjs)
+    JavaScript,
+    /// JavaScript with JSX (.jsx)
+    Jsx,
     /// Python (.py, .pyi)
     Python,
     /// Rust (.rs)
@@ -88,6 +92,10 @@ impl Language {
             Some(Language::Tsx)
         } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
             Some(Language::TypeScript)
+        } else if lower.ends_with(".jsx") {
+            Some(Language::Jsx)
+        } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+            Some(Language::JavaScript)
         } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
             Some(Language::Python)
         } else if lower.ends_with(".rs") {
@@ -120,6 +128,8 @@ impl Language {
         match self {
             Language::TypeScript => "TypeScript",
             Language::Tsx => "TSX",
+            Language::JavaScript => "JavaScript",
+            Language::Jsx => "JSX",
             Language::Python => "Python",
             Language::Rust => "Rust",
             Language::Go => "Go",
@@ -135,6 +145,8 @@ impl Language {
         match self {
             Language::TypeScript => &[".ts", ".mts", ".cts"],
             Language::Tsx => &[".tsx"],
+            Language::JavaScript => &[".js", ".mjs", ".cjs"],
+            Language::Jsx => &[".jsx"],
             Language::Python => &[".py", ".pyi"],
             Language::Rust => &[".rs"],
             Language::Go => &[".go"],
@@ -159,8 +171,8 @@ pub fn is_supported(path: &str) -> bool {
 
 /// All supported file extensions across all languages.
 pub const ALL_EXTENSIONS: &[&str] = &[
-    ".ts", ".mts", ".cts", ".tsx", ".py", ".pyi", ".rs", ".go", ".java", ".cpp", ".cc", ".cxx",
-    ".hpp", ".hxx", ".h", ".c", ".swift",
+    ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".py", ".pyi", ".rs", ".go",
+    ".java", ".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".h", ".c", ".swift",
 ];
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -334,6 +346,14 @@ impl ParserRegistry {
         parsers.insert(
             Language::Tsx,
             Box::new(typescript::TypeScriptParser::new_tsx()),
+        );
+        parsers.insert(
+            Language::JavaScript,
+            Box::new(typescript::TypeScriptParser::new_js()),
+        );
+        parsers.insert(
+            Language::Jsx,
+            Box::new(typescript::TypeScriptParser::new_jsx()),
         );
         parsers.insert(Language::Python, Box::new(python::PythonParser::new()));
         parsers.insert(Language::Rust, Box::new(rust::RustParser::new()));
@@ -561,6 +581,32 @@ mod tests {
     }
 
     #[test]
+    fn test_detect_javascript() {
+        assert_eq!(Language::detect("src/app.js"), Some(Language::JavaScript));
+        assert_eq!(
+            Language::detect("lib/router.mjs"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::detect("config/build.cjs"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(Language::detect("src/APP.MJS"), Some(Language::JavaScript));
+    }
+
+    #[test]
+    fn test_detect_jsx() {
+        assert_eq!(
+            Language::detect("components/Card.jsx"),
+            Some(Language::Jsx)
+        );
+        assert_eq!(
+            Language::detect("components/CARD.JSX"),
+            Some(Language::Jsx)
+        );
+    }
+
+    #[test]
     fn test_detect_python() {
         assert_eq!(Language::detect("main.py"), Some(Language::Python));
         assert_eq!(Language::detect("types.pyi"), Some(Language::Python));
@@ -623,6 +669,10 @@ mod tests {
     #[test]
     fn test_is_supported() {
         assert!(is_supported("main.ts"));
+        assert!(is_supported("main.js"));
+        assert!(is_supported("main.mjs"));
+        assert!(is_supported("main.cjs"));
+        assert!(is_supported("App.jsx"));
         assert!(is_supported("main.py"));
         assert!(is_supported("main.rs"));
         assert!(is_supported("main.go"));
@@ -639,6 +689,8 @@ mod tests {
     fn test_language_name() {
         assert_eq!(Language::TypeScript.name(), "TypeScript");
         assert_eq!(Language::Tsx.name(), "TSX");
+        assert_eq!(Language::JavaScript.name(), "JavaScript");
+        assert_eq!(Language::Jsx.name(), "JSX");
         assert_eq!(Language::Python.name(), "Python");
         assert_eq!(Language::Rust.name(), "Rust");
         assert_eq!(Language::Go.name(), "Go");
@@ -650,6 +702,10 @@ mod tests {
     #[test]
     fn test_language_extensions() {
         assert!(Language::TypeScript.extensions().contains(&".ts"));
+        assert!(Language::JavaScript.extensions().contains(&".js"));
+        assert!(Language::JavaScript.extensions().contains(&".mjs"));
+        assert!(Language::JavaScript.extensions().contains(&".cjs"));
+        assert!(Language::Jsx.extensions().contains(&".jsx"));
         assert!(Language::Python.extensions().contains(&".py"));
         assert!(Language::Rust.extensions().contains(&".rs"));
         assert!(Language::Go.extensions().contains(&".go"));
@@ -662,6 +718,8 @@ mod tests {
     fn test_language_display() {
         assert_eq!(format!("{}", Language::Python), "Python");
         assert_eq!(format!("{}", Language::Rust), "Rust");
+        assert_eq!(format!("{}", Language::JavaScript), "JavaScript");
+        assert_eq!(format!("{}", Language::Jsx), "JSX");
     }
 
     // ── ParserRegistry ─────────────────────────────────────────────
@@ -672,6 +730,8 @@ mod tests {
         let langs = registry.supported_languages();
         assert!(langs.contains(&Language::TypeScript));
         assert!(langs.contains(&Language::Tsx));
+        assert!(langs.contains(&Language::JavaScript));
+        assert!(langs.contains(&Language::Jsx));
         assert!(langs.contains(&Language::Python));
         assert!(langs.contains(&Language::Rust));
         assert!(langs.contains(&Language::Go));
@@ -679,13 +739,17 @@ mod tests {
         assert!(langs.contains(&Language::Cpp));
         assert!(langs.contains(&Language::C));
         assert!(langs.contains(&Language::Swift));
-        assert_eq!(langs.len(), 9);
+        assert_eq!(langs.len(), 11);
     }
 
     #[test]
     fn test_registry_is_supported() {
         let registry = ParserRegistry::new();
         assert!(registry.is_supported("main.ts"));
+        assert!(registry.is_supported("main.js"));
+        assert!(registry.is_supported("main.mjs"));
+        assert!(registry.is_supported("main.cjs"));
+        assert!(registry.is_supported("App.jsx"));
         assert!(registry.is_supported("main.py"));
         assert!(registry.is_supported("main.rs"));
         assert!(registry.is_supported("main.go"));
@@ -702,6 +766,19 @@ mod tests {
             registry.detect_language("auth.ts"),
             Some(Language::TypeScript)
         );
+        assert_eq!(
+            registry.detect_language("server.mjs"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            registry.detect_language("config.cjs"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            registry.detect_language("util.js"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(registry.detect_language("Card.jsx"), Some(Language::Jsx));
         assert_eq!(registry.detect_language("main.py"), Some(Language::Python));
         assert_eq!(registry.detect_language("lib.rs"), Some(Language::Rust));
         assert_eq!(registry.detect_language("main.go"), Some(Language::Go));
@@ -800,6 +877,10 @@ mod tests {
         let mut registry = ParserRegistry::new();
         for path in &[
             "empty.ts",
+            "empty.js",
+            "empty.mjs",
+            "empty.cjs",
+            "empty.jsx",
             "empty.py",
             "empty.rs",
             "empty.go",
