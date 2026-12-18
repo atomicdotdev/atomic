@@ -381,7 +381,11 @@ impl SourceGraph {
         let caller = self.symbol(&call.caller, None)?;
         if !matches!(
             file.language,
-            Language::Rust | Language::TypeScript | Language::Tsx
+            Language::Rust
+                | Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Jsx
         ) && (call.receiver.is_some() || caller.owner.is_some())
         {
             return None;
