@@ -150,6 +150,17 @@ pub struct ApprovalResult {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct ReopenResult {
+    pub intent: String,
+    pub kind: String,
+    pub previous_status: String,
+    pub status: String,
+    pub path: String,
+    pub attestation_fresh: bool,
+    pub next_steps: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MaterializationLease {
     path: String,
@@ -290,6 +301,278 @@ impl ReviewSubject {
 }
 
 impl Repository {
+    /// Whether this repository has opted into the review workflow (any retained
+    /// approval, review subject, or review intent).
+    pub(crate) fn has_published_review_workflow(&self) -> Result<bool, RepositoryError> {
+        if self
+            .vault_list(PREFIX, None)?
+            .iter()
+            .any(|entry| entry.path.ends_with("/subject.md") || entry.path.ends_with("/approval.md"))
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .vault_manifest()?
+            .intents
+            .values()
+            .any(|summary| summary.kind == "review"))
+    }
+
+    /// Check whether a verified signed review approval covers `intent_key`.
+    /// For a `review` intent, matches `approval["review"] == node.id`.
+    /// For a source intent, matches `approval["completed"][intent_key]` against
+    /// `source_hash` (or any entry if `source_hash` is `None`).
+    pub(crate) fn has_signed_review_approval(
+        &self,
+        intent_key: &str,
+        node: &CanonicalNode,
+        source_hash: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        for approval in self.review_workflow_approvals()? {
+            if node.kind == "review" {
+                if approval["review"] == node.id {
+                    return Ok(true);
+                }
+            } else if let Some(completed) = approval["completed"].as_object() {
+                match (
+                    completed.get(intent_key).and_then(Value::as_str),
+                    source_hash,
+                ) {
+                    (Some(recorded), Some(expected)) if recorded == expected => return Ok(true),
+                    (Some(_), None) => return Ok(true),
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Refuse unsigned transitions into `done` for any `kind == "review"` intent
+    /// or for source intents once a review workflow is active in the repository.
+    pub(crate) fn guard_unsigned_done_transition(
+        &self,
+        intent_key: &str,
+        kind: &str,
+    ) -> Result<(), RepositoryError> {
+        if kind == "review" {
+            return Err(refused(format!(
+                "review intent '{intent_key}' cannot be marked done directly; \
+                 approve it with: atomic review publish {intent_key} --approve \
+                 (or abandon it with --status icebox)"
+            )));
+        }
+        if self.has_published_review_workflow()? {
+            return Err(refused(format!(
+                "intent '{intent_key}' cannot be marked done directly while a review workflow is active; \
+                 keep it in needs-review and complete it via: atomic review publish --source {intent_key} \
+                 followed by atomic review publish <REVIEW> --approve"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Recover a review or source intent that was marked `done` without a
+    /// verified signed review approval (for example via manual frontmatter edit
+    /// or a legacy `intent update --status done`). Never reopens an intent that
+    /// carries a verified signed approval.
+    pub fn reopen_unsigned_done_intent(&self, id: &str) -> Result<ReopenResult, RepositoryError> {
+        use atomic_core::pristine::{MutTxnT, VaultMutTxnT, VaultTxnT};
+
+        let _boundary = self.review_evidence_lock()?;
+        let key = self.resolve_intent_key(id)?;
+        let intent_file = self
+            .vault_intent_path(&key)?
+            .ok_or_else(|| refused("intent path missing"))?;
+        let disk_path = self.vault_dir().join(&intent_file);
+        if std::fs::symlink_metadata(&disk_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(refused("reopen refuses a symlinked intent"));
+        }
+        let (body, frontmatter_json) = if disk_path.exists() {
+            let file_content = std::fs::read_to_string(&disk_path)?;
+            let (fm_json, body) =
+                super::vault::parse_vault_frontmatter_at(Some(&intent_file), &file_content);
+            (body, fm_json)
+        } else {
+            let entry = self.vault_intent_show(&key)?;
+            (
+                String::from_utf8_lossy(&entry.content_bytes).into_owned(),
+                entry.frontmatter_json,
+            )
+        };
+        let mut fm: serde_json::Map<String, Value> =
+            serde_json::from_str(&frontmatter_json).map_err(refused)?;
+        let current_inputs = bridge::LiftInputs {
+            frontmatter: fm.clone(),
+            body: body.clone(),
+        };
+        let node = bridge::lift(&current_inputs)?;
+        if node.status != "done" {
+            return Err(refused(format!(
+                "intent '{key}' has status '{}', not done; no reopen needed",
+                node.status
+            )));
+        }
+        let current_hash = bridge::source_content_hash(&current_inputs);
+        if self.has_signed_review_approval(&key, &node, Some(&current_hash))? {
+            return Err(refused(format!(
+                "intent '{key}' already has a verified signed review approval and cannot be reopened"
+            )));
+        }
+
+        let target_status = if node.kind == "review" {
+            fm.remove("approvedBy");
+            "in_progress"
+        } else {
+            "needs-review"
+        };
+        fm.insert("status".to_string(), Value::String(target_status.into()));
+        fm.remove("doneSubstanceHash");
+        fm.remove("doneLapsedReason");
+        let new_fm = serde_json::to_string(&fm).map_err(refused)?;
+
+        self.vault_store(
+            &intent_file,
+            VaultEntryType::Intent,
+            body.as_bytes().to_vec(),
+            new_fm,
+        )?;
+        {
+            let mut txn = self
+                .pristine
+                .write_txn()
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+            let mut manifest = txn
+                .get_vault_manifest()
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+            if let Some(summary) = manifest.intents.get_mut(&key) {
+                summary.status = target_status.to_string();
+                summary.done_substance_hash = None;
+                summary.done_lapsed_reason = None;
+                summary.kind = node.kind.clone();
+            }
+            txn.put_vault_manifest(&manifest)
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+            txn.commit()
+                .map_err(|e| RepositoryError::Database(e.to_string()))?;
+        }
+        self.vault_materialize(&intent_file)?;
+        self.vault_reindex_kg()?;
+
+        let updated_inputs = bridge::read_intent(self, &key)?;
+        let attestation_fresh = matches!(
+            bridge::load_attestation(self, &key, &updated_inputs)?,
+            bridge::Attestation::Fresh(_)
+        );
+
+        let mut next_steps = Vec::new();
+        if node.kind == "review" {
+            match self.review_intent_subject(&key) {
+                Ok(subject) => {
+                    let mut all_ready = true;
+                    for work in &subject.work {
+                        let work_inputs = bridge::read_intent(self, &work.key)?;
+                        let work_node = bridge::lift(&work_inputs)?;
+                        let work_hash = bridge::source_content_hash(&work_inputs);
+                        if work_node.status == "done"
+                            && !self.has_signed_review_approval(
+                                &work.key,
+                                &work_node,
+                                Some(&work_hash),
+                            )?
+                        {
+                            all_ready = false;
+                            next_steps.push(format!("atomic review publish --reopen {}", work.key));
+                        } else if work_hash != work.source_hash {
+                            all_ready = false;
+                            next_steps.push(format!(
+                                "atomic intent update {} --status icebox --reason \"Superseded after reopening {}\"",
+                                key, work.key
+                            ));
+                            if !matches!(
+                                bridge::load_attestation(self, &work.key, &work_inputs)?,
+                                bridge::Attestation::Fresh(_)
+                            ) {
+                                next_steps.push(format!("atomic intent attest {}", work.key));
+                            }
+                            next_steps.push(format!("atomic review publish --source {}", work.key));
+                        } else if !matches!(
+                            bridge::load_attestation(self, &work.key, &work_inputs)?,
+                            bridge::Attestation::Fresh(_)
+                        ) {
+                            all_ready = false;
+                            next_steps.push(format!("atomic intent attest {}", work.key));
+                        }
+                    }
+                    if all_ready {
+                        next_steps.push(format!("atomic review publish {} --approve", key));
+                    }
+                }
+                Err(_) => {
+                    next_steps.push(format!("atomic review publish {} --approve", key));
+                }
+            }
+        } else {
+            if !attestation_fresh {
+                next_steps.push(format!("atomic intent attest {}", key));
+            }
+            let updated_hash = bridge::source_content_hash(&updated_inputs);
+            let mut found_review = false;
+            for (rev_key, summary) in self.vault_manifest()?.intents {
+                if summary.kind != "review" || summary.status == "icebox" {
+                    continue;
+                }
+                let Ok(rev_inputs) = bridge::read_intent(self, &rev_key) else {
+                    continue;
+                };
+                let Ok(rev_node) = bridge::lift(&rev_inputs) else {
+                    continue;
+                };
+                if !rev_node
+                    .depends_on
+                    .iter()
+                    .any(|r| r.edge == "reviews" && r.to == node.id)
+                {
+                    continue;
+                }
+                if rev_node.status == "done" {
+                    if !self.has_signed_review_approval(&rev_key, &rev_node, None)? {
+                        found_review = true;
+                        next_steps.push(format!("atomic review publish --reopen {}", rev_key));
+                    }
+                } else if rev_node.status == "in_progress" {
+                    found_review = true;
+                    let subject_matches = self.review_intent_subject(&rev_key).is_ok_and(|sub| {
+                        sub.work
+                            .iter()
+                            .any(|w| w.key == key && w.source_hash == updated_hash)
+                    });
+                    if subject_matches && attestation_fresh {
+                        next_steps.push(format!("atomic review publish {} --approve", rev_key));
+                    } else {
+                        next_steps.push(format!(
+                            "atomic intent update {} --status icebox --reason \"Superseded after reopening {}\"",
+                            rev_key, key
+                        ));
+                        next_steps.push(format!("atomic review publish --source {}", key));
+                    }
+                }
+            }
+            if !found_review {
+                next_steps.push(format!("atomic review publish --source {}", key));
+            }
+        }
+
+        Ok(ReopenResult {
+            intent: key,
+            kind: node.kind,
+            previous_status: node.status,
+            status: target_status.to_string(),
+            path: intent_file,
+            attestation_fresh,
+            next_steps,
+        })
+    }
+
     /// Retained approvals authenticate declarations, not reviewer independence.
     pub fn review_workflow_approvals(&self) -> Result<Vec<Value>, RepositoryError> {
         let mut approvals = Vec::new();
@@ -438,6 +721,38 @@ impl Repository {
             let entry = self.vault_intent_show(&key)?;
             let inputs = bridge::inputs_from_entry(&entry)?;
             let node = bridge::lift(&inputs)?;
+            if source.is_some() {
+                if node.kind == "review" {
+                    if node.status == "done"
+                        && !self.has_signed_review_approval(&key, &node, None)?
+                    {
+                        return Err(refused(format!(
+                            "{} is a review intent marked done without a signed approval; \
+                             recover with: atomic review publish --reopen {}",
+                            node.human_key, key
+                        )));
+                    }
+                    return Err(refused(format!(
+                        "{} is a review intent, not a source intent; approve it with: \
+                         atomic review publish {} --approve",
+                        node.human_key, key
+                    )));
+                }
+                if node.status == "done" {
+                    let current_hash = bridge::source_content_hash(&inputs);
+                    if self.has_signed_review_approval(&key, &node, Some(&current_hash))? {
+                        return Err(refused(format!(
+                            "{} is already done with a signed review approval",
+                            node.human_key
+                        )));
+                    }
+                    return Err(refused(format!(
+                        "{} is marked done without a signed review approval; \
+                         recover with: atomic review publish --reopen {}",
+                        node.human_key, key
+                    )));
+                }
+            }
             if node.kind == "review" || node.status == "done" || node.status == "icebox" {
                 continue;
             }
@@ -679,6 +994,24 @@ impl Repository {
                 "recorded source bytes, names or attributes changed; a new review is required",
             ));
         }
+        for work in &subject.work {
+            let inputs = bridge::read_intent(self, &work.key)?;
+            let source_node = bridge::lift(&inputs)?;
+            if source_node.status == "done" {
+                let current_hash = bridge::source_content_hash(&inputs);
+                if !self.has_signed_review_approval(&work.key, &source_node, Some(&current_hash))? {
+                    return Err(refused(format!(
+                        "linked source intent '{}' is marked done without a signed approval; \
+                         recover with: atomic review publish --reopen {}",
+                        work.key, work.key
+                    )));
+                }
+                return Err(refused(format!(
+                    "linked source intent '{}' is already done with a signed approval",
+                    work.key
+                )));
+            }
+        }
         let mut source_context = BTreeSet::new();
         if subject.schema == SOURCE_SCHEMA {
             for work in &subject.work {
@@ -779,7 +1112,12 @@ impl Repository {
         let node = bridge::lift(&inputs)?;
         let did = atomic_canonical::did::did_for_public_key(&identity.public_key);
         if node.status == "done" {
-            for approval in self.review_workflow_approvals()? {
+            let approvals = self.review_workflow_approvals()?;
+            let mut has_any_approval_for_review = false;
+            for approval in approvals {
+                if approval["review"] == node.id {
+                    has_any_approval_for_review = true;
+                }
                 if approval["review"] != node.id
                     || approval["approvedBy"] != did
                     || approval["subject"] != subject.urn()?
@@ -807,6 +1145,12 @@ impl Repository {
                     approved_by: did,
                     completed: completed.into_keys().collect(),
                 });
+            }
+            if !has_any_approval_for_review {
+                return Err(refused(format!(
+                    "review '{key}' is marked done without a signed approval; \
+                     recover with: atomic review publish --reopen {key}"
+                )));
             }
             return Err(refused(
                 "completed review has no matching approval for the selected identity",

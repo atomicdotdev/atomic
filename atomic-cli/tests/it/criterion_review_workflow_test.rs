@@ -272,3 +272,101 @@ fn missing_machine_observations_do_not_remove_the_original_criterion_obligation(
         "needs-review"
     );
 }
+
+#[test]
+fn reopen_cli_recovers_unsigned_done_deadlock_end_to_end() {
+    let (root, global, work, _criterion, _view) = fixture("src/lib.rs:1");
+    let opened = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", "--source", &work, "--json"],
+    );
+    let review = opened["review"]["intent"].as_str().unwrap().to_string();
+    let review_path = opened["review"]["path"].as_str().unwrap().to_string();
+
+    // Complete agent review-card checks.
+    {
+        let repo = Repository::open(root.path()).unwrap();
+        let entry = repo.vault_intent_show(&review).unwrap();
+        let mut updated = String::new();
+        for line in String::from_utf8_lossy(&entry.content_bytes).lines() {
+            if line.trim_start().starts_with(":::task{") {
+                updated.push_str(&line.replace("status=open", "status=done"));
+            } else if line.trim_start().starts_with("::review-card{") {
+                updated.push_str(line.strip_suffix('}').unwrap());
+                updated.push_str(" outcome=met rationale=\"Verified end-to-end\" evidence=\"src/lib.rs:1\"}");
+            } else {
+                updated.push_str(line);
+            }
+            updated.push('\n');
+        }
+        repo.vault_intent_update(
+            &review,
+            IntentUpdateOptions {
+                content: Some(updated),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // `atomic intent update <REVIEW> --status done` is refused by the CLI.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_atomic"));
+    cmd.current_dir(root.path())
+        .env("ATOMIC_CONFIG_DIR", global.path())
+        .args(["intent", "update", &review, "--status", "done"]);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "intent update --status done on review must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--approve"), "expected --approve guidance: {stderr}");
+
+    // Simulate a legacy deadlocked repo where the review intent was marked `done` unsigned.
+    {
+        let repo = Repository::open(root.path()).unwrap();
+        let entry = repo.vault_intent_show(&review).unwrap();
+        let mut fm: serde_json::Map<String, Value> =
+            serde_json::from_str(&entry.frontmatter_json).unwrap();
+        fm.insert("status".into(), serde_json::json!("done"));
+        let new_fm = serde_json::to_string(&fm).unwrap();
+        repo.vault_store(
+            &review_path,
+            atomic_core::pristine::VaultEntryType::Intent,
+            entry.content_bytes,
+            new_fm,
+        )
+        .unwrap();
+        repo.vault_materialize(&review_path).unwrap();
+        repo.vault_record_working_copy().unwrap();
+    }
+
+    // `atomic review publish <REV> --approve` fails with `--reopen <REV>` hint.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_atomic"));
+    cmd.current_dir(root.path())
+        .env("ATOMIC_CONFIG_DIR", global.path())
+        .args(["review", "publish", &review, "--approve", "--json"]);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("--reopen {review}")),
+        "expected --reopen hint: {stderr}"
+    );
+
+    // Recover with `atomic review publish --reopen <REV> --json`.
+    let reopened = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", "--reopen", &review, "--json"],
+    );
+    assert_eq!(reopened["status"], "reopened");
+    assert_eq!(reopened["result"]["status"], "in_progress");
+
+    // Explicit approval now succeeds end-to-end!
+    let approved = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", &review, "--approve", "--json"],
+    );
+    assert_eq!(approved["status"], "approved");
+}

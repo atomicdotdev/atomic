@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::{ReviewError, ReviewReport, ReviewRequest, ReviewResult};
 pub use atomic_repository::repository::review_workflow::{
-    ApprovalResult, OpenReview, ReviewSubject,
+    ApprovalResult, OpenReview, ReopenResult, ReviewSubject,
 };
 
 pub const SUBJECT_SCHEMA: &str = "atomic.review.subject.v1";
@@ -190,6 +190,18 @@ pub fn approve(
         &pair,
         &request.accepted_findings,
     )?)
+}
+
+/// Recover an unsigned `done` review or source intent back into an active
+/// reviewable status (`in_progress` for review intents, `needs-review` for
+/// source intents). Refuses to reopen intents that carry a verified signed
+/// approval.
+pub fn reopen(repo: &Repository, id: &str) -> ReviewResult<ReopenResult> {
+    if id.trim().is_empty() {
+        return Err(invalid("intent ID is required for reopen"));
+    }
+    let _boundary = repo.lock_review_publication()?;
+    Ok(repo.reopen_unsigned_done_intent(id)?)
 }
 
 /// Inspect signed current and historical artifacts without rewriting them.

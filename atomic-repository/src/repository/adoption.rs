@@ -1618,13 +1618,18 @@ impl Repository {
                         ),
                     })
                 })?;
+                let kind = match entry.kind {
+                    InodeKind::Regular => FileKind::Regular,
+                    InodeKind::Symlink => FileKind::Symlink,
+                    InodeKind::Gitlink => FileKind::Gitlink,
+                };
                 Ok(EffectValue::File(FileState {
-                    kind: match entry.kind {
-                        InodeKind::Regular => FileKind::Regular,
-                        InodeKind::Symlink => FileKind::Symlink,
-                        InodeKind::Gitlink => FileKind::Gitlink,
+                    kind,
+                    mode: if kind == FileKind::Symlink {
+                        u32::from(atomic_core::output::platform_symlink_mode())
+                    } else {
+                        u32::from(entry.mode)
                     },
-                    mode: u32::from(entry.mode),
                     content: atomic_core::Hash::of(&smudged.bytes),
                 }))
             };
@@ -1930,13 +1935,18 @@ impl Repository {
                     .map_err(|error| RepositoryError::InvalidOperation {
                         message: format!("cannot smudge reassembled '{path}': {error}"),
                     })?;
+                    let file_kind = match kind {
+                        InodeKind::Regular => FileKind::Regular,
+                        InodeKind::Symlink => FileKind::Symlink,
+                        InodeKind::Gitlink => FileKind::Gitlink,
+                    };
                     let expected_new = EffectValue::File(FileState {
-                        kind: match kind {
-                            InodeKind::Regular => FileKind::Regular,
-                            InodeKind::Symlink => FileKind::Symlink,
-                            InodeKind::Gitlink => FileKind::Gitlink,
+                        kind: file_kind,
+                        mode: if file_kind == FileKind::Symlink {
+                            u32::from(atomic_core::output::platform_symlink_mode())
+                        } else {
+                            u32::from(*mode)
                         },
-                        mode: u32::from(*mode),
                         content: atomic_core::Hash::of(&smudged.bytes),
                     });
                     // R2: same lease discipline as Remove — expected-old is
