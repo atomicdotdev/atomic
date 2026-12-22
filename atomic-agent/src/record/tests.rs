@@ -618,6 +618,31 @@ fn test_provenance_vendor_and_model() {
 }
 
 #[test]
+fn test_vendor_from_agent_name_cursor_is_not_hardcoded_anthropic() {
+    assert_eq!(
+        vendor_from_agent_name("cursor"),
+        AIVendor::Other("cursor".to_string())
+    );
+}
+
+#[test]
+fn test_provenance_cursor_editor_tool_and_xai_vendor() {
+    let mut session = make_session();
+    session.agent_name = "cursor".to_string();
+    session.agent_display_name = "Cursor".to_string();
+    session.agent_vendor = "xai".to_string();
+    session.model = "grok-4.7-high-fast".to_string();
+
+    let event = make_event();
+    let options = make_options(&session, &event);
+    let prov = build_turn_provenance(&options);
+
+    assert_eq!(prov.vendor, AIVendor::XAI);
+    assert_eq!(prov.model, "grok-4.7-high-fast");
+    assert_eq!(prov.tool, AITool::Editor("cursor".to_string()));
+}
+
+#[test]
 fn test_provenance_tool() {
     let session = make_session();
     let event = make_event();

@@ -56,14 +56,22 @@
 //! which also carry `session_id`). The `model` field is present in EVERY hook
 //! input.
 //!
+//! # Hook Execution Environment (Important)
+//!
+//! Cursor executes user-level hooks (`~/.cursor/hooks.json`) with `~/.cursor`
+//! as the working directory — not the open project root. A `test -d .atomic`
+//! shell guard can therefore never work. Instead, the installed commands invoke
+//! `atomic agent hooks cursor <verb>` directly, and this adapter resolves the
+//! repository from the `workspace_roots` field present in every Cursor hook
+//! payload (see [`AgentHook::repo_root_hints`]).
+//!
 //! # Installation
 //!
-//! Cursor hooks are installed by writing entries into `.cursor/hooks.json`.
-//! The `install()` method reads the existing file (or creates it), adds
-//! atomic hook commands for each event, and writes it back — preserving
-//! any existing non-atomic hooks.
+//! Cursor hooks are installed by the `atomic-cursor` integration package via
+//! `atomic agent enable --agent cursor`, which merges `hooks/cursor.atomic-hooks.json`
+//! into `~/.cursor/hooks.json` while preserving any existing non-atomic hooks.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -113,6 +121,10 @@ struct CommonInput {
     /// Path to the conversation transcript file.
     #[serde(default)]
     transcript_path: Option<String>,
+
+    /// Session identifier (sent alongside `conversation_id` in newer Cursor versions).
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// JSON input for sessionStart hook.
@@ -217,6 +229,10 @@ struct BeforeSubmitPromptInput {
     transcript_path: Option<String>,
 
     // Prompt-specific fields
+    /// Session identifier (sent alongside `conversation_id` in newer Cursor versions).
+    #[serde(default)]
+    session_id: Option<String>,
+
     /// The user's prompt text.
     #[serde(default)]
     prompt: Option<String>,
@@ -245,6 +261,10 @@ struct StopInput {
     transcript_path: Option<String>,
 
     // Stop-specific fields
+    /// Session identifier (sent alongside `conversation_id` in newer Cursor versions).
+    #[serde(default)]
+    session_id: Option<String>,
+
     /// Status of the agent response (e.g. "completed", "error").
     #[serde(default)]
     status: Option<String>,
@@ -277,6 +297,10 @@ struct PostToolUseInput {
     transcript_path: Option<String>,
 
     // Tool-specific fields
+    /// Session identifier (sent alongside `conversation_id` in newer Cursor versions).
+    #[serde(default)]
+    session_id: Option<String>,
+
     /// Name of the tool that was used.
     #[serde(default)]
     tool_name: Option<String>,
@@ -285,9 +309,9 @@ struct PostToolUseInput {
     #[serde(default)]
     tool_input: Option<serde_json::Value>,
 
-    /// Tool output text.
+    /// Tool output (JSON string or structured JSON value).
     #[serde(default)]
-    tool_output: Option<String>,
+    tool_output: Option<serde_json::Value>,
 
     /// Unique ID for this tool use.
     #[serde(default)]
@@ -325,6 +349,10 @@ struct AfterAgentThoughtInput {
     transcript_path: Option<String>,
 
     // Thought-specific fields
+    /// Session identifier (sent alongside `conversation_id` in newer Cursor versions).
+    #[serde(default)]
+    session_id: Option<String>,
+
     /// The thinking/reasoning text.
     #[serde(default)]
     text: Option<String>,
@@ -515,8 +543,9 @@ impl AgentHook for CursorHook {
                         reason: e.to_string(),
                     })?;
 
-                // TurnStart: use conversation_id as session_id
-                let session_id = Self::extract_session_id(parsed.conversation_id, None);
+                // TurnStart: prefer conversation_id, fall back to session_id
+                let session_id =
+                    Self::extract_session_id(parsed.conversation_id, parsed.session_id);
 
                 let mut event = TurnEvent::new(session_id, hook_type).with_raw_json(raw_json);
 
@@ -548,8 +577,9 @@ impl AgentHook for CursorHook {
                     }
                 })?;
 
-                // TurnEnd: use conversation_id as session_id
-                let session_id = Self::extract_session_id(parsed.conversation_id, None);
+                // TurnEnd: prefer conversation_id, fall back to session_id
+                let session_id =
+                    Self::extract_session_id(parsed.conversation_id, parsed.session_id);
 
                 let mut event = TurnEvent::new(session_id, hook_type).with_raw_json(raw_json);
 
@@ -557,7 +587,7 @@ impl AgentHook for CursorHook {
                     event = event.with_transcript_path(transcript);
                 }
 
-                // Store model, status in raw_json
+                // Store model, status, and normalized finish_reason in raw_json
                 if let Some(model) = parsed.model {
                     if let Some(ref mut raw) = event.raw_json {
                         if let Some(obj) = raw.as_object_mut() {
@@ -568,6 +598,14 @@ impl AgentHook for CursorHook {
                 if let Some(status) = parsed.status {
                     if let Some(ref mut raw) = event.raw_json {
                         if let Some(obj) = raw.as_object_mut() {
+                            let finish_reason = match status.as_str() {
+                                "completed" => "stop",
+                                "aborted" | "cancelled" => "aborted",
+                                other => other,
+                            }
+                            .to_string();
+                            obj.entry("finish_reason".to_string())
+                                .or_insert_with(|| serde_json::Value::String(finish_reason));
                             obj.insert("status".to_string(), serde_json::Value::String(status));
                         }
                     }
@@ -587,7 +625,8 @@ impl AgentHook for CursorHook {
                         }
                     })?;
 
-                let session_id = Self::extract_session_id(common.conversation_id, None);
+                let session_id =
+                    Self::extract_session_id(common.conversation_id, common.session_id);
                 let event = TurnEvent::new(session_id, hook_type).with_raw_json(raw_json);
                 Ok(event)
             }
@@ -608,7 +647,8 @@ impl AgentHook for CursorHook {
                         }
                     })?;
 
-                    let session_id = Self::extract_session_id(parsed.conversation_id, None);
+                    let session_id =
+                        Self::extract_session_id(parsed.conversation_id, parsed.session_id);
 
                     let mut event = TurnEvent::new(session_id, hook_type)
                         .with_tool_name("AgentThought".to_string())
@@ -657,7 +697,8 @@ impl AgentHook for CursorHook {
                             reason: e.to_string(),
                         })?;
 
-                    let session_id = Self::extract_session_id(parsed.conversation_id, None);
+                    let session_id =
+                        Self::extract_session_id(parsed.conversation_id, parsed.session_id);
 
                     let mut event = TurnEvent::new(session_id, hook_type).with_raw_json(raw_json);
 
@@ -692,10 +733,7 @@ impl AgentHook for CursorHook {
                     if let Some(output) = parsed.tool_output {
                         if let Some(ref mut raw) = event.raw_json {
                             if let Some(obj) = raw.as_object_mut() {
-                                obj.insert(
-                                    "tool_output".to_string(),
-                                    serde_json::Value::String(output),
-                                );
+                                obj.insert("tool_output".to_string(), output);
                             }
                         }
                     }
@@ -704,7 +742,12 @@ impl AgentHook for CursorHook {
                 }
             }
         }
-        .map(|event| event.with_timestamp(timestamp))
+        .map(|mut event| {
+            if let Some(ref mut raw) = event.raw_json {
+                apply_inferred_provider(raw);
+            }
+            event.with_timestamp(timestamp)
+        })
     }
 
     fn install(&self, _repo_root: &Path) -> AgentResult<usize> {
@@ -745,11 +788,150 @@ impl AgentHook for CursorHook {
             "after-thought",
         ]
     }
+
+    fn repo_root_hints(&self, event: &TurnEvent) -> Option<Vec<PathBuf>> {
+        // Cursor runs user-level hooks (~/.cursor/hooks.json) with ~/.cursor as
+        // the working directory rather than the open project. Every Cursor hook
+        // payload carries `workspace_roots` (and `postToolUse` may carry `cwd`).
+        let raw = event.raw_json.as_ref()?;
+        let mut paths = Vec::new();
+
+        if let Some(roots) = raw
+            .get("workspace_roots")
+            .and_then(serde_json::Value::as_array)
+        {
+            for root in roots
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let path = PathBuf::from(root);
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+
+        if let Some(cwd) = raw
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let path = PathBuf::from(cwd);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+
+        if paths.is_empty() {
+            None
+        } else {
+            Some(paths)
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Infer the canonical AI provider name from a Cursor model identifier.
+///
+/// Cursor's hook payloads include `"model"` (e.g. `"grok-4.7-high-fast"`,
+/// `"claude-sonnet-4-6"`, `"gpt-5"`, `"gemini-2.5-pro"`) and `"model_id"`,
+/// but do not emit a separate `"provider"` field. Inferring the provider here
+/// lets `TurnOrchestrator` record the actual model vendor rather than
+/// attributing every Cursor session to a single hardcoded vendor.
+fn infer_provider_from_model(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // Handle slash-prefixed identifiers (e.g. "xai/grok-4.7", "anthropic/claude-sonnet-4-6").
+    let model_part = if let Some((prefix, rest)) = lower.split_once('/') {
+        match prefix {
+            "anthropic" => return Some("anthropic"),
+            "openai" => return Some("openai"),
+            "google" | "google-ai" => return Some("google"),
+            "xai" | "x-ai" => return Some("xai"),
+            "meta" | "meta-llama" => return Some("meta"),
+            "mistral" | "mistralai" => return Some("mistral"),
+            "cohere" => return Some("cohere"),
+            "bedrock" | "amazon-bedrock" | "aws" => return Some("amazon-bedrock"),
+            "azure" | "azure-openai" => return Some("azure-openai"),
+            "deepseek" => return Some("deepseek"),
+            "cursor" => return Some("cursor"),
+            _ => rest,
+        }
+    } else {
+        lower.as_str()
+    };
+
+    if model_part.starts_with("claude") {
+        Some("anthropic")
+    } else if model_part.starts_with("grok") {
+        Some("xai")
+    } else if model_part.starts_with("gpt")
+        || model_part.starts_with("chatgpt")
+        || model_part.starts_with("codex")
+        || matches!(model_part, "o1" | "o3" | "o4")
+        || model_part.starts_with("o1-")
+        || model_part.starts_with("o3-")
+        || model_part.starts_with("o4-")
+    {
+        Some("openai")
+    } else if model_part.starts_with("gemini") || model_part.starts_with("gemma") {
+        Some("google")
+    } else if model_part.starts_with("llama") {
+        Some("meta")
+    } else if model_part.starts_with("mistral")
+        || model_part.starts_with("mixtral")
+        || model_part.starts_with("codestral")
+        || model_part.starts_with("devstral")
+        || model_part.starts_with("pixtral")
+    {
+        Some("mistral")
+    } else if model_part.starts_with("command-") || model_part.starts_with("cohere") {
+        Some("cohere")
+    } else if model_part.starts_with("deepseek") {
+        Some("deepseek")
+    } else if model_part == "auto"
+        || model_part.starts_with("cursor-")
+        || model_part.starts_with("composer-")
+    {
+        Some("cursor")
+    } else {
+        None
+    }
+}
+
+/// Populate `raw["provider"]` from `model` / `model_id` when no explicit
+/// non-empty `"provider"` field is already present.
+fn apply_inferred_provider(raw: &mut serde_json::Value) {
+    let Some(obj) = raw.as_object_mut() else {
+        return;
+    };
+    let has_provider = obj
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if has_provider {
+        return;
+    }
+
+    let inferred = ["model", "model_id"]
+        .into_iter()
+        .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
+        .find_map(infer_provider_from_model);
+
+    if let Some(provider) = inferred {
+        obj.insert(
+            "provider".to_string(),
+            serde_json::Value::String(provider.to_string()),
+        );
+    }
+}
 
 /// Generate a short hex string for fallback session IDs.
 ///
@@ -1272,5 +1454,184 @@ mod tests {
                 ht
             );
         }
+    }
+
+    // repo_root_hints tests
+
+    #[test]
+    fn test_repo_root_hints_from_workspace_roots() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "conv-1",
+            "prompt": "hello",
+            "workspace_roots": ["/Users/dev/demo-5"]
+        }"#;
+        let event = hook.parse_event(HookType::TurnStart, input).unwrap();
+        let hints = hook.repo_root_hints(&event).unwrap();
+        assert_eq!(hints, vec![PathBuf::from("/Users/dev/demo-5")]);
+    }
+
+    #[test]
+    fn test_repo_root_hints_multi_root_dedupes_and_skips_empty() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "conv-1",
+            "workspace_roots": ["", "/repo/a", "/repo/b", "/repo/a"],
+            "cwd": "/repo/b"
+        }"#;
+        let event = hook.parse_event(HookType::PostToolUse, input).unwrap();
+        let hints = hook.repo_root_hints(&event).unwrap();
+        assert_eq!(
+            hints,
+            vec![PathBuf::from("/repo/a"), PathBuf::from("/repo/b")]
+        );
+    }
+
+    #[test]
+    fn test_repo_root_hints_falls_back_to_cwd() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "conv-1",
+            "tool_name": "Shell",
+            "workspace_roots": [],
+            "cwd": "/repo/from-cwd"
+        }"#;
+        let event = hook.parse_event(HookType::PostToolUse, input).unwrap();
+        let hints = hook.repo_root_hints(&event).unwrap();
+        assert_eq!(hints, vec![PathBuf::from("/repo/from-cwd")]);
+    }
+
+    #[test]
+    fn test_repo_root_hints_missing_or_empty_returns_none() {
+        let hook = make_hook();
+        for input in [
+            br#"{"conversation_id": "conv-1"}"#.as_slice(),
+            br#"{"conversation_id": "conv-1", "workspace_roots": []}"#.as_slice(),
+            br#"{"conversation_id": "conv-1", "workspace_roots": [""], "cwd": ""}"#.as_slice(),
+        ] {
+            let event = hook.parse_event(HookType::TurnStart, input).unwrap();
+            assert!(hook.repo_root_hints(&event).is_none());
+        }
+    }
+
+    #[test]
+    fn test_parse_turn_end_normalizes_status_to_finish_reason() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "e80bb185-7cca-4125-9301-22b3bfe65aab",
+            "model": "grok-4.7-high-fast",
+            "status": "completed",
+            "input_tokens": 1035445,
+            "output_tokens": 8373,
+            "cache_read_tokens": 981120,
+            "cache_write_tokens": 0,
+            "workspace_roots": ["/Users/dev/demo-5"]
+        }"#;
+        let event = hook.parse_event(HookType::TurnEnd, input).unwrap();
+        let raw = event.raw_json.as_ref().unwrap();
+        assert_eq!(raw["status"], "completed");
+        assert_eq!(raw["finish_reason"], "stop");
+        assert_eq!(raw["input_tokens"], 1035445);
+        assert_eq!(raw["output_tokens"], 8373);
+        assert_eq!(
+            hook.repo_root_hints(&event),
+            Some(vec![PathBuf::from("/Users/dev/demo-5")])
+        );
+    }
+
+    #[test]
+    fn test_parse_post_tool_with_json_object_output() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "c1",
+            "tool_name": "Write",
+            "tool_output": {"success": true, "bytes": 42}
+        }"#;
+        let event = hook.parse_event(HookType::PostToolUse, input).unwrap();
+        let raw = event.raw_json.unwrap();
+        assert_eq!(raw["tool_output"]["success"], true);
+        assert_eq!(raw["tool_output"]["bytes"], 42);
+    }
+
+    #[test]
+    fn test_parse_turn_start_falls_back_to_session_id() {
+        let hook = make_hook();
+        let input = br#"{"session_id": "sess-only", "prompt": "hello"}"#;
+        let event = hook.parse_event(HookType::TurnStart, input).unwrap();
+        assert_eq!(event.session_id, "sess-only");
+    }
+
+    // Provider inference tests
+
+    #[test]
+    fn test_infer_provider_from_model() {
+        assert_eq!(infer_provider_from_model("grok-4.7-high-fast"), Some("xai"));
+        assert_eq!(infer_provider_from_model("grok-4.7"), Some("xai"));
+        assert_eq!(infer_provider_from_model("xai/grok-4.7"), Some("xai"));
+        assert_eq!(infer_provider_from_model("x-ai/grok-code"), Some("xai"));
+        assert_eq!(
+            infer_provider_from_model("claude-sonnet-4-6"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            infer_provider_from_model("anthropic/claude-opus-4-6"),
+            Some("anthropic")
+        );
+        assert_eq!(infer_provider_from_model("gpt-4o"), Some("openai"));
+        assert_eq!(infer_provider_from_model("gpt-5.3-codex"), Some("openai"));
+        assert_eq!(infer_provider_from_model("o3-mini"), Some("openai"));
+        assert_eq!(infer_provider_from_model("o4-mini"), Some("openai"));
+        assert_eq!(infer_provider_from_model("o1"), Some("openai"));
+        assert_eq!(infer_provider_from_model("gemini-2.5-pro"), Some("google"));
+        assert_eq!(infer_provider_from_model("llama-3.3-70b"), Some("meta"));
+        assert_eq!(infer_provider_from_model("mistral-large"), Some("mistral"));
+        assert_eq!(infer_provider_from_model("deepseek-r1"), Some("deepseek"));
+        assert_eq!(infer_provider_from_model("auto"), Some("cursor"));
+        assert_eq!(infer_provider_from_model("composer-1"), Some("cursor"));
+        assert_eq!(infer_provider_from_model("cursor-small"), Some("cursor"));
+        assert_eq!(infer_provider_from_model("custom-model"), None);
+        assert_eq!(infer_provider_from_model(""), None);
+    }
+
+    #[test]
+    fn test_parse_turn_start_infers_provider_from_model() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "conv-grok",
+            "model": "grok-4.7-high-fast",
+            "model_id": "grok-4.7",
+            "prompt": "build a cli"
+        }"#;
+        let event = hook.parse_event(HookType::TurnStart, input).unwrap();
+        let raw = event.raw_json.unwrap();
+        assert_eq!(raw["provider"], "xai");
+    }
+
+    #[test]
+    fn test_parse_turn_end_infers_provider_from_model_id_fallback() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "conv-grok",
+            "model": "fast-alias",
+            "model_id": "grok-4.7",
+            "status": "completed"
+        }"#;
+        let event = hook.parse_event(HookType::TurnEnd, input).unwrap();
+        let raw = event.raw_json.unwrap();
+        assert_eq!(raw["provider"], "xai");
+    }
+
+    #[test]
+    fn test_parse_preserves_explicit_provider() {
+        let hook = make_hook();
+        let input = br#"{
+            "conversation_id": "conv-explicit",
+            "model": "claude-sonnet-4-6",
+            "provider": "amazon-bedrock",
+            "prompt": "hello"
+        }"#;
+        let event = hook.parse_event(HookType::TurnStart, input).unwrap();
+        let raw = event.raw_json.unwrap();
+        assert_eq!(raw["provider"], "amazon-bedrock");
     }
 }

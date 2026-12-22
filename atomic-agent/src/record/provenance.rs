@@ -36,7 +36,7 @@ pub(crate) fn build_turn_provenance(options: &TurnRecordOptions<'_>) -> Provenan
         options.session.model.clone()
     };
 
-    let tool = AITool::Cli(options.session.agent_name.clone());
+    let tool = tool_from_agent_name(&options.session.agent_name);
 
     let prompt_content = match &options.prompt {
         Some(prompt) if !prompt.is_empty() => PromptContent::Hashed(Hash::of(prompt.as_bytes())),
@@ -179,6 +179,14 @@ pub(crate) fn build_turn_provenance(options: &TurnRecordOptions<'_>) -> Provenan
     }
 }
 
+/// Classify the agent interface kind (Editor vs CLI) from the agent registry name.
+pub(crate) fn tool_from_agent_name(agent_name: &str) -> AITool {
+    match agent_name {
+        "cursor" => AITool::Editor("cursor".to_string()),
+        _ => AITool::Cli(agent_name.to_string()),
+    }
+}
+
 /// Infer the AI vendor from the agent name.
 ///
 /// Used as a fallback when `session.agent_vendor` is not set.
@@ -190,7 +198,7 @@ pub(crate) fn vendor_from_agent_name(agent_name: &str) -> AIVendor {
         "codex" => AIVendor::OpenAI,
         "kiro" => AIVendor::AmazonBedrock,
         "copilot" => AIVendor::Other("github".to_string()),
-        "cursor" => AIVendor::Anthropic,
+        "cursor" => AIVendor::Other("cursor".to_string()),
         "opencode" => AIVendor::OpenAI,
         "grok" => AIVendor::XAI,
         _ => AIVendor::Other(agent_name.to_string()),
