@@ -731,6 +731,42 @@ impl Repository {
             }
         }
 
+        let intent_kind = fm
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("feature")
+            .to_string();
+        if options.status.as_deref() == Some("done") {
+            self.guard_unsigned_done_transition(&full_id, &intent_kind)?;
+        } else if prior_status.as_deref() == Some("done")
+            && options.status.as_deref().is_some_and(|s| s != "done")
+        {
+            let current_body = String::from_utf8_lossy(&content_bytes).into_owned();
+            if let Ok(prior_node) = atomic_canonical::lift::lift_intent(&fm, &current_body) {
+                let prior_inputs = crate::intent_bridge::LiftInputs {
+                    frontmatter: fm.clone(),
+                    body: current_body,
+                };
+                let prior_hash = crate::intent_bridge::source_content_hash(&prior_inputs);
+                if self.has_signed_review_approval(&full_id, &prior_node, Some(&prior_hash))? {
+                    return Err(RepositoryError::InvalidOperation {
+                        message: format!(
+                            "review workflow: intent '{}' already has a verified signed review approval and cannot be reopened",
+                            full_id
+                        ),
+                    });
+                }
+            }
+            // Reopening an unsigned done intent clears stale done-pin metadata
+            // (and unsigned approvedBy on review intents) so it does not taint
+            // source_content_hash or fresh attestations.
+            fm.remove("doneSubstanceHash");
+            fm.remove("doneLapsedReason");
+            if intent_kind == "review" {
+                fm.remove("approvedBy");
+            }
+        }
+
         if let Some(ref status) = options.status {
             fm.insert(
                 "status".to_string(),

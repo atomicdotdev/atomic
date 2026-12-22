@@ -193,11 +193,16 @@ impl Repository {
             });
         }
         if approvals.is_empty() {
-            return Err(refused("review is not approved; approve the review intent before insertion. No agent session or session-end attestation is required"));
+            let hint = self.unsigned_done_recovery_hint()?;
+            return Err(refused(format!(
+                "review is not approved; approve the review intent before insertion. \
+                 No agent session or session-end attestation is required{hint}"
+            )));
         }
         let project = self.project_id()?.to_urn();
         let mut accepted = Vec::new();
         let mut covered_views = BTreeMap::new();
+        let mut uncovered_unsigned_done = Vec::new();
         for approval in approvals {
             if approval["schema"] == "atomic.review-approval.v2"
                 && approval["coverageComplete"] != true
@@ -253,16 +258,29 @@ impl Repository {
                     *covered
                 } else {
                     let mut intents = Vec::new();
+                    let mut done_by_id = BTreeMap::new();
                     for source in
                         crate::intent_bridge::view_intent_sources(self, &subject.scope.view)?
                             .entries
                     {
                         let node = crate::intent_bridge::lift(&source.inputs)?;
                         if node.kind != "review" && node.status != "icebox" {
+                            if node.status == "done" {
+                                done_by_id.insert(node.id.clone(), source.key.clone());
+                            }
                             intents.push(node.id);
                         }
                     }
                     let coverage = self.review_coverage(&subject.scope.view, &intents)?;
+                    for (id, reviews) in &coverage {
+                        if reviews.is_empty() {
+                            if let Some(key) = done_by_id.get(id) {
+                                if !uncovered_unsigned_done.contains(key) {
+                                    uncovered_unsigned_done.push(key.clone());
+                                }
+                            }
+                        }
+                    }
                     let covered = !coverage.values().any(Vec::is_empty);
                     covered_views.insert(subject.scope.view.clone(), covered);
                     covered
@@ -291,6 +309,51 @@ impl Repository {
                 approval: Some(approval),
             });
         }
-        Err(refused("approved content does not match the content this insertion would produce, or included source intents lack signed review coverage. Review and approve the changed content and uncovered source intents; do not create a spanning approval, restructure changes, create a session, or modify trust settings"))
+        let hint = if uncovered_unsigned_done.is_empty() {
+            self.unsigned_done_recovery_hint()?
+        } else {
+            uncovered_unsigned_done.sort();
+            format_unsigned_done_hint(&uncovered_unsigned_done)
+        };
+        Err(refused(format!(
+            "approved content does not match the content this insertion would produce, or included source intents lack signed review coverage. \
+             Review and approve the changed content and uncovered source intents; do not create a spanning approval, restructure changes, create a session, or modify trust settings{hint}"
+        )))
     }
+
+    fn unsigned_done_recovery_hint(&self) -> Result<String, RepositoryError> {
+        let mut unsigned_done = Vec::new();
+        for (key, summary) in self.vault_manifest()?.intents {
+            if summary.status != "done" {
+                continue;
+            }
+            let Ok(inputs) = crate::intent_bridge::read_intent(self, &key) else {
+                continue;
+            };
+            let Ok(node) = crate::intent_bridge::lift(&inputs) else {
+                continue;
+            };
+            let hash = crate::intent_bridge::source_content_hash(&inputs);
+            if !self.has_signed_review_approval(&key, &node, Some(&hash))? {
+                unsigned_done.push(key);
+            }
+        }
+        unsigned_done.sort();
+        Ok(format_unsigned_done_hint(&unsigned_done))
+    }
+}
+
+fn format_unsigned_done_hint(keys: &[String]) -> String {
+    if keys.is_empty() {
+        return String::new();
+    }
+    let cmds = keys
+        .iter()
+        .map(|k| format!("atomic review publish --reopen {k}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        ". Unsigned done intent(s) detected: [{}]. Recover with: {cmds}",
+        keys.join(", ")
+    )
 }

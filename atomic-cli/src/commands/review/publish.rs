@@ -29,14 +29,14 @@ enum Action {
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(super) struct PublishArgs {
     /// Exact review intent to approve; never inferred from the view.
-    #[arg(value_name="REVIEW", requires="approve", conflicts_with_all=["source", "change", "findings", "dry_run", "cancel"])]
+    #[arg(value_name="REVIEW", requires="approve", conflicts_with_all=["source", "change", "findings", "dry_run", "cancel", "reopen"])]
     intent: Option<String>,
     /// Sign the criterion judgments and complete this review and its source intent.
     /// Normal recording remains separate. Does not insert or push.
     #[arg(long, requires = "intent")]
     approve: bool,
     /// The one source intent whose original acceptance criteria will be reviewed.
-    #[arg(long, value_name="INTENT", required_unless_present_any=["approve", "cancel"])]
+    #[arg(long, value_name="INTENT", required_unless_present_any=["approve", "cancel", "reopen"])]
     source: Option<String>,
     /// Optional recorded change selector; ownership must still match --source.
     #[arg(long)]
@@ -55,8 +55,11 @@ pub(super) struct PublishArgs {
     dry_run: bool,
     #[arg(long)]
     json: bool,
+    /// Recovery: reopen an unsigned `done` review or source intent.
+    #[arg(long, value_name="INTENT", conflicts_with_all=["source", "change", "findings", "dry_run", "approve", "identity", "cancel"])]
+    reopen: Option<String>,
     /// Cleanup only: cancel a retained job from the former agent publisher.
-    #[arg(long, conflicts_with_all=["source", "change", "findings", "dry_run", "approve", "identity"])]
+    #[arg(long, conflicts_with_all=["source", "change", "findings", "dry_run", "approve", "identity", "reopen"])]
     cancel: Option<String>,
     #[command(subcommand)]
     action: Option<Action>,
@@ -91,6 +94,34 @@ pub(super) fn run(args: &PublishArgs) -> CliResult<()> {
                 .map_err(CliError::Repository)?,
         )
     };
+    if let Some(id) = &args.reopen {
+        let reopened = workflow::reopen(&repo, id)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "reopened",
+                    "result": reopened,
+                    "automatic_recording": false,
+                    "insertion": false,
+                    "push": false
+                }))
+                .map_err(invalid)?
+            );
+        } else {
+            println!(
+                "Reopened {} ({}) from {} to {}\nFile: .vault/{}",
+                reopened.intent, reopened.kind, reopened.previous_status, reopened.status, reopened.path
+            );
+            if !reopened.next_steps.is_empty() {
+                println!("Next step(s):");
+                for step in &reopened.next_steps {
+                    println!("  {step}");
+                }
+            }
+        }
+        return Ok(());
+    }
     if args.approve {
         let id = args
             .intent

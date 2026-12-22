@@ -848,11 +848,21 @@ impl Repository {
     ) -> Result<Vec<String>, RepositoryError> {
         let mut updated_paths = Vec::new();
 
-        for change in changes {
+        // Apply non-intent entries (including review approval artifacts) before
+        // intent entries so clone/bootstrap deflations see signed approvals
+        // before validating any `status: done` intent.
+        let mut ordered: Vec<&VaultFileChange> = changes.iter().collect();
+        ordered.sort_by_key(|change| infer_entry_type(&change.path) == VaultEntryType::Intent);
+
+        for change in ordered {
             match change.change_type {
                 VaultChangeType::New | VaultChangeType::Modified => {
                     // Infer entry type from path
                     let entry_type = infer_entry_type(&change.path);
+
+                    if entry_type == VaultEntryType::Intent {
+                        self.guard_sync_unsigned_done_intent(change)?;
+                    }
 
                     // T5b record-time grant-lapse (gap #2): a raw on-disk
                     // substance edit to a `done` Draft intent reaches the vault
@@ -906,6 +916,56 @@ impl Repository {
         self.vault_reconcile_intent_manifest()?;
 
         Ok(updated_paths)
+    }
+
+    /// Reject manual on-disk frontmatter edits that transition a review intent
+    /// or a source intent under an active review workflow into `status: done`
+    /// without a matching verified signed review approval.
+    fn guard_sync_unsigned_done_intent(
+        &self,
+        change: &VaultFileChange,
+    ) -> Result<(), RepositoryError> {
+        let new_fm: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&change.frontmatter_json).unwrap_or_default();
+        if new_fm.get("status").and_then(|v| v.as_str()) != Some("done") {
+            return Ok(());
+        }
+        let prior_status = if matches!(change.change_type, VaultChangeType::Modified) {
+            self.vault_retrieve(&change.path)
+                .ok()
+                .flatten()
+                .and_then(|entry| {
+                    serde_json::from_str::<serde_json::Value>(&entry.frontmatter_json)
+                        .ok()
+                        .and_then(|fm| fm.get("status").and_then(|v| v.as_str()).map(str::to_owned))
+                })
+        } else {
+            None
+        };
+        if prior_status.as_deref() == Some("done") {
+            // Already `done` prior to this sync (handled by T5b lapse if substance drifted).
+            return Ok(());
+        }
+        let intent_key = new_fm
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&change.path);
+        let kind = new_fm
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("feature");
+        let body = String::from_utf8_lossy(&change.content).into_owned();
+        if let Ok(node) = atomic_canonical::lift::lift_intent(&new_fm, &body) {
+            let inputs = crate::intent_bridge::LiftInputs {
+                frontmatter: new_fm.clone(),
+                body,
+            };
+            let source_hash = crate::intent_bridge::source_content_hash(&inputs);
+            if self.has_signed_review_approval(intent_key, &node, Some(&source_hash))? {
+                return Ok(());
+            }
+        }
+        self.guard_unsigned_done_transition(intent_key, kind)
     }
 
     /// Record-time T5b grant-lapse for an intent deflated from disk (gap #2).

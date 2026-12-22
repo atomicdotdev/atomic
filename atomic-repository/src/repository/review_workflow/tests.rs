@@ -1602,3 +1602,216 @@ fn recorded_code_drift_blocks_completion() {
         "in_progress"
     );
 }
+
+fn force_unsigned_done(repo: &Repository, key: &str) {
+    use atomic_core::pristine::{MutTxnT, VaultMutTxnT, VaultTxnT};
+
+    let path = repo.vault_intent_path(key).unwrap().unwrap();
+    let entry = repo.vault_intent_show(key).unwrap();
+    let mut fm: serde_json::Map<String, Value> =
+        serde_json::from_str(&entry.frontmatter_json).unwrap();
+    fm.insert("status".into(), json!("done"));
+    fm.insert("doneSubstanceHash".into(), json!("blake3:deadbeef"));
+    let new_fm = serde_json::to_string(&fm).unwrap();
+    repo.vault_store(&path, VaultEntryType::Intent, entry.content_bytes, new_fm)
+        .unwrap();
+    {
+        let mut txn = repo.pristine.write_txn().unwrap();
+        let mut manifest = txn.get_vault_manifest().unwrap();
+        if let Some(summary) = manifest.intents.get_mut(key) {
+            summary.status = "done".into();
+            summary.done_substance_hash = Some("blake3:deadbeef".into());
+        }
+        txn.put_vault_manifest(&manifest).unwrap();
+        txn.commit().unwrap();
+    }
+    repo.vault_materialize(&path).unwrap();
+}
+
+#[test]
+fn unsigned_done_transitions_are_refused_by_update_and_vault_sync() {
+    let (repo, _dir, _identity, _pair, subject) = setup(1, false);
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let source_key = subject.work[0].key.clone();
+    finish_agent_checks(&repo, &opened);
+
+    // `atomic intent update <REVIEW> --status done` is refused.
+    let err = repo
+        .vault_intent_update(
+            &opened.intent,
+            IntentUpdateOptions {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--approve"),
+        "expected approval guidance for review intent: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&opened.intent].status,
+        "in_progress"
+    );
+
+    // `atomic intent update <SOURCE> --status done` is refused while review workflow is active.
+    let err = repo
+        .vault_intent_update(
+            &source_key,
+            IntentUpdateOptions {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--approve") && err.contains(&source_key),
+        "expected approval guidance for source intent: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&source_key].status,
+        "needs-review"
+    );
+
+    // Manual edit of review intent `.vault/.../intent.md` to `status: done` + `vault sync` is refused.
+    let rev_disk = repo.vault_dir().join(&opened.path);
+    let original_rev = std::fs::read_to_string(&rev_disk).unwrap();
+    let edited_rev = original_rev.replacen("status: in_progress", "status: done", 1);
+    std::fs::write(&rev_disk, &edited_rev).unwrap();
+    let err = repo
+        .vault_record_working_copy()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--approve"),
+        "manual disk edit of review intent to done must be refused by vault sync: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&opened.intent].status,
+        "in_progress"
+    );
+    std::fs::write(&rev_disk, &original_rev).unwrap();
+
+    // Manual edit of source intent `.vault/.../intent.md` to `status: done` + `vault sync` is refused.
+    let src_disk = repo.vault_dir().join(&subject.work[0].path);
+    let original_src = std::fs::read_to_string(&src_disk).unwrap();
+    let edited_src = original_src.replacen("status: needs-review", "status: done", 1);
+    std::fs::write(&src_disk, &edited_src).unwrap();
+    let err = repo
+        .vault_record_working_copy()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--approve"),
+        "manual disk edit of source intent to done must be refused by vault sync: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&source_key].status,
+        "needs-review"
+    );
+}
+
+#[test]
+fn reopen_recovers_unsigned_done_review_and_source_and_unblocks_approve_and_insert() {
+    let (repo, _dir, identity, pair, subject) = setup_fixture(1, false, true);
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let source_key = subject.work[0].key.clone();
+    finish_agent_checks(&repo, &opened);
+
+    // Simulate a pre-existing deadlocked repository where BOTH review and source
+    // intents were marked `done` unsigned.
+    force_unsigned_done(&repo, &source_key);
+    force_unsigned_done(&repo, &opened.intent);
+
+    // All three workflow endpoints refuse with explicit `--reopen` guidance.
+    let approve_err = repo
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        approve_err.contains(&format!("--reopen {}", opened.intent)),
+        "expected reopen hint from approve: {approve_err}"
+    );
+
+    let source_err = repo
+        .prepare_source_review_subject(&source_key, subject.report.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        source_err.contains(&format!("--reopen {source_key}")),
+        "expected reopen hint from prepare_source_review_subject: {source_err}"
+    );
+
+    let insert_err = repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        insert_err.contains("--reopen"),
+        "expected reopen hint from insert_from_view: {insert_err}"
+    );
+
+    // Reopen the source intent first: returns to needs-review, clears doneSubstanceHash,
+    // restores attestation freshness, and points to reopening the review intent.
+    let reopened_src = repo.reopen_unsigned_done_intent(&source_key).unwrap();
+    assert_eq!(reopened_src.status, "needs-review");
+    assert!(
+        reopened_src.attestation_fresh,
+        "reopening an untouched unsigned-done source must restore fresh attestation"
+    );
+    assert!(
+        reopened_src
+            .next_steps
+            .iter()
+            .any(|s| s.contains(&format!("--reopen {}", opened.intent))),
+        "expected next step to reopen review: {:?}",
+        reopened_src.next_steps
+    );
+    let src_inputs = bridge::read_intent(&repo, &source_key).unwrap();
+    assert!(src_inputs.frontmatter.get("doneSubstanceHash").is_none());
+
+    // Reopen the review intent: returns to in_progress and points straight to --approve.
+    let reopened_rev = repo.reopen_unsigned_done_intent(&opened.intent).unwrap();
+    assert_eq!(reopened_rev.status, "in_progress");
+    assert!(
+        reopened_rev
+            .next_steps
+            .iter()
+            .any(|s| s.contains(&format!("{} --approve", opened.intent))),
+        "expected next step to approve review: {:?}",
+        reopened_rev.next_steps
+    );
+
+    // Approval and cross-view insertion now both succeed cleanly.
+    let approved = repo
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(approved.completed.len(), 2);
+    repo.insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+
+    // Legitimately signed-approved intents can NEVER be reopened.
+    let err = repo
+        .reopen_unsigned_done_intent(&opened.intent)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("verified signed review approval"),
+        "signed-approved review must not reopen: {err}"
+    );
+    let err = repo
+        .reopen_unsigned_done_intent(&source_key)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("verified signed review approval"),
+        "signed-approved source must not reopen: {err}"
+    );
+}
