@@ -269,6 +269,22 @@ pub trait AgentHook: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Format an Atomic-repository governance reminder for hook stdout on this
+    /// host, if the host supports injecting model context on `hook_type`.
+    ///
+    /// Only invoked by the CLI hook handler after `repo_root` has been
+    /// confirmed to be an Atomic repository (or `.atomic-sandbox`) and normal
+    /// dispatch succeeded — non-Atomic workspaces stay completely quiet.
+    fn turn_context_stdout(
+        &self,
+        hook_type: HookType,
+        session_id: &str,
+        context: &str,
+    ) -> Option<String> {
+        let _ = (hook_type, session_id, context);
+        None
+    }
+
     /// Returns directories to search for the repository root, derived from
     /// the parsed event, if the agent's hooks do not run with the workspace
     /// as the process working directory.
@@ -282,6 +298,81 @@ pub trait AgentHook: Send + Sync + fmt::Debug {
         let _ = event;
         None
     }
+}
+
+/// Embedded fallback turn-governance reminder used when the shared
+/// `~/.atomic/integrations/atomic-skills/repo/TURN_CONTEXT.md` cache file is
+/// absent. Keep compact (well under Cursor's 10,000-character inline cap).
+const DEFAULT_TURN_CONTEXT_TEMPLATE: &str = "\
+# Atomic VCS Repository — Mandatory Turn Governance
+
+This workspace is an **Atomic VCS** repository (not git).
+- Never use `git` commands. Use `atomic status`, `atomic diff`, `atomic log`, `atomic change`, `atomic view list`.
+- Never run `atomic add` or `atomic record` — Atomic hooks record your turn automatically with AI provenance.
+
+## Required workflow before editing code on every coding turn
+
+1. **Check or create a governing intent first:** `atomic intent list` (reuse assigned intent) or `atomic intent new \"<short title>\" --kind feature|bug|chore`.
+2. **Explore with code intelligence (`atomic query code|search|entities|callers|neighbors`), fill every stub** in `.vault/intents/<UID>/intent.md` (`:::why`, `:::acceptance-criterion`, `:::task` with `::file-ref`, `:::scope-in`, `:::scope-out`, `:::constraint`), then run `atomic vault sync`.
+3. **Bind the governing intent to this turn BEFORE editing code:**
+   `atomic intent update <ID> --status in_progress --session-id {{SESSION_ID}}`
+4. **Verify, mark met, and attest before finishing:** set `status=met verifiedBy=\"...\" evidence=\"...\"` and `status=done`, then `atomic vault sync` -> `atomic intent update <ID> --status needs-review` -> `atomic intent attest <ID>` -> `atomic intent validate <ID>`.
+5. **Capture durable insights:** `atomic memory new --kind <kind> --text \"...\" --derived-from ...`, then `atomic memory attest` + `atomic memory validate`.";
+
+/// Load the canonical Atomic turn-governance reminder for hook context
+/// injection, preferring the shared `atomic-skills` cache so content updates
+/// propagate to every agent without rebuilding `atomic`.
+pub fn load_turn_context(session_id: &str) -> String {
+    let template = dirs::home_dir()
+        .map(|h| {
+            h.join(".atomic")
+                .join("integrations")
+                .join("atomic-skills")
+                .join("repo")
+                .join("TURN_CONTEXT.md")
+        })
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .filter(|content| !content.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TURN_CONTEXT_TEMPLATE.to_string());
+
+    render_turn_context(&template, session_id)
+}
+
+fn render_turn_context(template: &str, session_id: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.contains("{{SESSION_ID}}") {
+        trimmed.replace("{{SESSION_ID}}", session_id)
+    } else if !session_id.is_empty() {
+        format!(
+            "{trimmed}\n\nActive Atomic session ID (pass to `--session-id` when binding intent): {session_id}"
+        )
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format a Claude-compatible `hookSpecificOutput.additionalContext` JSON
+/// payload for hosts that share Claude Code's hook stdout contract
+/// (`claude-code`, `grok`, `codex`).
+pub(super) fn claude_compatible_turn_context_stdout(
+    hook_type: HookType,
+    context: &str,
+) -> Option<String> {
+    if context.trim().is_empty() {
+        return None;
+    }
+    let event_name = match hook_type {
+        HookType::TurnStart => "UserPromptSubmit",
+        HookType::SessionStart => "SessionStart",
+        _ => return None,
+    };
+    serde_json::to_string(&serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": event_name,
+            "additionalContext": context,
+        }
+    }))
+    .ok()
 }
 
 // AgentRegistry
