@@ -789,6 +789,33 @@ impl AgentHook for CursorHook {
         ]
     }
 
+    fn turn_context_stdout(
+        &self,
+        hook_type: HookType,
+        session_id: &str,
+        context: &str,
+    ) -> Option<String> {
+        if context.trim().is_empty() {
+            return None;
+        }
+        match hook_type {
+            HookType::TurnStart => serde_json::to_string(&serde_json::json!({
+                "continue": true,
+                "additional_context": context,
+            }))
+            .ok(),
+            HookType::SessionStart => serde_json::to_string(&serde_json::json!({
+                "env": {
+                    "ATOMIC_SESSION_ID": session_id,
+                    "ATOMIC_AGENT": "cursor",
+                },
+                "additional_context": context,
+            }))
+            .ok(),
+            _ => None,
+        }
+    }
+
     fn repo_root_hints(&self, event: &TurnEvent) -> Option<Vec<PathBuf>> {
         // Cursor runs user-level hooks (~/.cursor/hooks.json) with ~/.cursor as
         // the working directory rather than the open project. Every Cursor hook
@@ -1633,5 +1660,31 @@ mod tests {
         let event = hook.parse_event(HookType::TurnStart, input).unwrap();
         let raw = event.raw_json.unwrap();
         assert_eq!(raw["provider"], "amazon-bedrock");
+    }
+
+    #[test]
+    fn test_turn_context_stdout_formats_cursor_contracts() {
+        let hook = make_hook();
+        let turn_out = hook
+            .turn_context_stdout(HookType::TurnStart, "conv-42", "Use atomic intent new")
+            .expect("TurnStart must emit JSON");
+        let turn_json: serde_json::Value = serde_json::from_str(&turn_out).unwrap();
+        assert_eq!(turn_json["continue"], true);
+        assert_eq!(turn_json["additional_context"], "Use atomic intent new");
+
+        let start_out = hook
+            .turn_context_stdout(HookType::SessionStart, "conv-42", "Use atomic intent new")
+            .expect("SessionStart must emit JSON");
+        let start_json: serde_json::Value = serde_json::from_str(&start_out).unwrap();
+        assert_eq!(start_json["env"]["ATOMIC_SESSION_ID"], "conv-42");
+        assert_eq!(start_json["env"]["ATOMIC_AGENT"], "cursor");
+        assert_eq!(start_json["additional_context"], "Use atomic intent new");
+
+        assert!(hook
+            .turn_context_stdout(HookType::TurnEnd, "conv-42", "Use atomic intent new")
+            .is_none());
+        assert!(hook
+            .turn_context_stdout(HookType::PostToolUse, "conv-42", "Use atomic intent new")
+            .is_none());
     }
 }

@@ -348,6 +348,15 @@ impl AgentHook for CodexHook {
             "post-tool",
         ]
     }
+
+    fn turn_context_stdout(
+        &self,
+        hook_type: HookType,
+        _session_id: &str,
+        context: &str,
+    ) -> Option<String> {
+        super::claude_compatible_turn_context_stdout(hook_type, context)
+    }
 }
 
 pub fn verb_to_hook_type(verb: &str) -> Option<HookType> {
