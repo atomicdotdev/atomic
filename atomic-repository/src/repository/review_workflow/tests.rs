@@ -1815,3 +1815,117 @@ fn reopen_recovers_unsigned_done_review_and_source_and_unblocks_approve_and_inse
         "signed-approved source must not reopen: {err}"
     );
 }
+
+#[test]
+fn sequential_intent_modifying_same_file_after_insertion_is_not_blocked_by_historical_done_intent() {
+    // Round 1: approve and insert source intent 1 (which created/modified lib.rs) into target.
+    let (repo, dir, identity, pair, first_subject) = setup_fixture(1, false, true);
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let first_review = repo.open_review_intent(&first_subject).unwrap();
+    finish_agent_checks(&repo, &first_review);
+    repo.approve_review_intent(&first_review.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    record_path(&repo, ".vault");
+    repo.insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+
+    // Round 2: create a second intent on the same view that modifies lib.rs again.
+    let second = repo
+        .vault_intent_create(IntentCreateOptions {
+            title: "Follow-up edit to lib.rs".into(),
+            priority: None,
+            assignee: None,
+            labels: vec![],
+            session_id: None,
+            turn_id: None,
+            kind: None,
+        })
+        .unwrap();
+    let first_inputs = bridge::read_intent(&repo, &first_subject.work[0].key).unwrap();
+    let first_uid = first_inputs.frontmatter["uid"].as_str().unwrap();
+    repo.vault_intent_update(
+        &second.id,
+        IntentUpdateOptions {
+            content: Some(first_inputs.body.replace(first_uid, &second.uid)),
+            status: Some("needs-review".into()),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let second_inputs = bridge::read_intent(&repo, &second.id).unwrap();
+    let signed = atomic_canonical::lift_and_attest(
+        &second_inputs.frontmatter,
+        &second_inputs.body,
+        &identity,
+        &pair,
+    )
+    .unwrap();
+    let att_path = bridge::attestation_vault_path(&repo, &second.id).unwrap();
+    repo.vault_store(
+        &att_path,
+        VaultEntryType::Attestation,
+        serde_json::to_vec(&signed).unwrap(),
+        json!({"sourceContentHash": bridge::source_content_hash(&second_inputs)}).to_string(),
+    )
+    .unwrap();
+    repo.vault_materialize(&att_path).unwrap();
+
+    std::fs::write(dir.path().join("lib.rs"), "pub fn answer() -> u8 { 43 }\n").unwrap();
+    record_path(&repo, "lib.rs");
+    record_path(&repo, ".vault");
+
+    // Prepare, judge, approve, and record review for intent 2.
+    let mut report = first_subject.report.clone();
+    let target_members: Vec<_> = repo
+        .effective_history(Some(&target))
+        .unwrap()
+        .iter()
+        .map(|entry| entry.hash.to_base32())
+        .collect();
+    let source_members: Vec<_> = repo
+        .effective_history(None)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.hash.to_base32())
+        .collect();
+    let latest_hash = source_members.last().cloned().unwrap();
+    report["graph"]["scope"]["selected_roots"] = json!([latest_hash]);
+    report["graph"]["scope"]["dependency_closure"] = json!(source_members);
+    report["graph"]["scope"]["source_membership_hash"] = json!(digest(&source_members).unwrap());
+    report["graph"]["scope"]["view_state"] =
+        json!(repo.get_view_info("candidate").unwrap().state.to_base32());
+    report["view_comparison"] = json!({
+        "to": {
+            "view": target,
+            "state": repo.get_view_info(&target).unwrap().state.to_base32(),
+            "membership_hash": digest(&target_members).unwrap(),
+        }
+    });
+    report["graph"]["criteria"][0]["id"] = json!(format!("urn:atomic:ac:{}-ac-1", second.uid));
+    report["graph"]["criteria"][0]["intent"] = json!(signed.id);
+    report["graph"]["scope"]["intent_sources"] = json!({
+        signed.id.as_str(): bridge::source_content_hash(&second_inputs)
+    });
+    let second_subject = repo.prepare_source_review_subject(&second.id, report).unwrap();
+    let second_review = repo.open_review_intent(&second_subject).unwrap();
+    finish_agent_checks(&repo, &second_review);
+    let second_approval = repo
+        .approve_review_intent(&second_review.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    record_path(&repo, ".vault");
+
+    // Inserting round 2 into target must succeed; already-inserted round 1 intent
+    // must NOT be falsely rejected as unsigned or uncovered due to round 2's edit to lib.rs.
+    let inserted = repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+    assert_eq!(
+        inserted.review_approval.unwrap().approval,
+        second_approval.approval
+    );
+}

@@ -97,6 +97,27 @@ fn files(tree: &super::ProjectTree) -> BTreeMap<Vec<u8>, FileContent> {
         .collect()
 }
 
+fn vault_file_hashes(tree: &super::ProjectTree) -> BTreeMap<String, String> {
+    tree.manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .path
+                .as_bytes()
+                .split(|b| *b == b'/')
+                .any(|part| part == b".vault")
+        })
+        .map(|entry| {
+            let path = String::from_utf8_lossy(entry.path.as_bytes());
+            (
+                path.trim_start_matches("./").to_string(),
+                entry.content_identity.to_string(),
+            )
+        })
+        .collect()
+}
+
 fn changed_paths(
     before: &BTreeMap<Vec<u8>, FileContent>,
     after: &BTreeMap<Vec<u8>, FileContent>,
@@ -183,8 +204,11 @@ impl Repository {
             .project_tree_for_change_closure(target, &roots, &policy)
             .map_err(|error| refused(format!("cannot verify the prospective content: {error}")))?;
         let content_hash = super::review_workflow::application_content_hash(&tree)?;
-        let before = files(&self.project_tree(target, &policy).map_err(refused)?);
+        let target_tree = self.project_tree(target, &policy).map_err(refused)?;
+        let before = files(&target_tree);
         let after = files(&tree);
+        let target_vault_files = vault_file_hashes(&target_tree);
+        let prospective_vault_files = vault_file_hashes(&tree);
         let changed = changed_paths(&before, &after);
         if changed.is_empty() {
             return Ok(NativeInsertAdmission {
@@ -258,15 +282,34 @@ impl Repository {
                     *covered
                 } else {
                     let mut intents = Vec::new();
-                    let mut done_by_id = BTreeMap::new();
+                    let mut unsigned_done_by_id = BTreeMap::new();
                     for source in
                         crate::intent_bridge::view_intent_sources(self, &subject.scope.view)?
                             .entries
                     {
                         let node = crate::intent_bridge::lift(&source.inputs)?;
                         if node.kind != "review" && node.status != "icebox" {
-                            if node.status == "done" {
-                                done_by_id.insert(node.id.clone(), source.key.clone());
+                            // Historical signed-approved `done` intents already present
+                            // verbatim in `target` were admitted by an earlier insertion.
+                            // Re-checking their old file-transition approvals against a
+                            // later intent's modified files would falsely block any
+                            // follow-up change touching the same files.
+                            let signed_done = node.status == "done"
+                                && self.has_signed_review_approval(
+                                    &source.key,
+                                    &node,
+                                    Some(&source.hash),
+                                )?;
+                            let unchanged_in_target = target_vault_files
+                                .get(&source.path)
+                                .is_some_and(|hash| {
+                                    prospective_vault_files.get(&source.path) == Some(hash)
+                                });
+                            if signed_done && unchanged_in_target {
+                                continue;
+                            }
+                            if node.status == "done" && !signed_done {
+                                unsigned_done_by_id.insert(node.id.clone(), source.key.clone());
                             }
                             intents.push(node.id);
                         }
@@ -274,7 +317,7 @@ impl Repository {
                     let coverage = self.review_coverage(&subject.scope.view, &intents)?;
                     for (id, reviews) in &coverage {
                         if reviews.is_empty() {
-                            if let Some(key) = done_by_id.get(id) {
+                            if let Some(key) = unsigned_done_by_id.get(id) {
                                 if !uncovered_unsigned_done.contains(key) {
                                     uncovered_unsigned_done.push(key.clone());
                                 }
