@@ -252,6 +252,70 @@ failure: manually changing LF to CRLF left Git's index stat baseline stale;
 the final fixture renormalizes it and asserts Git-clean state before import.
 No user's imported repository or installed binary was modified.
 
+## Record → V2 handoff
+
+Issue #377 reported the same mismatch for native `record`: after a successful
+apply, `record` refreshed only the legacy `FILE_INDEX`, so a file it had just
+recorded had no `FILE_INDEX_V2` row. `verify_candidates` treats one missing row
+as a reason to invalidate every lease, which re-renders every tracked file.
+`atomic status`, `atomic diff` and `record --dry-run` open the repository
+read-only and cannot save the rows they compute, so the full re-render repeated
+on every call until a later writable `record` happened to repair the index.
+
+`record` now publishes V2 rows for the paths it made canonical (recorded,
+skipped, undeleted and move destinations) once its change is applied, and
+removes the rows of recorded deletions and move sources. The publication is the
+import handoff above, shared verbatim:
+
+- Canonical bytes for each recorded path are rendered from the graph the record
+  just wrote, exactly as the canonical status scan renders them, never copied
+  from the working copy.
+- A fresh filesystem observation is cleaned and compared with those bytes; a
+  second observation must be unchanged and the entry must not be racy. Dirty,
+  missing, replaced, racy or unstable entries are left uncached.
+- Rows carry the conversion policy of the whole canonical tracked set, the same
+  fingerprint an unfiltered status computes.
+- The batch lands in one transaction that first rechecks the working copy and
+  the view identity against the state the record published.
+
+A record can also invalidate leases it never touched. Adding or removing the
+first file of a directory changes that fingerprint, so every lease written
+before the record no longer matches what the next status computes, and a
+read-only status cannot replace those rows either. `record` therefore measures
+the leases of the other canonical paths against the new fingerprint and
+attributes, and re-verifies the ones that no longer match against the graph,
+with the same rules. A lease that still matches is kept as status verified it.
+
+Finally, a lease is only honest while the canonical bytes it was verified
+against are unchanged. `unrecord`, `reinsert`, converge-removal and `op undo` /
+`op restore` rewrite those bytes without touching the working file, so they now
+drop the V2 leases of the affected paths, as they already did for the legacy
+`FILE_INDEX`. Without this, the fresh lease a record publishes would let
+status report a retained, unrecorded edit as clean.
+
+Regressions in `atomic-repository/src/repository/file_index_v2.rs` inspect the
+persisted rows before status can backfill them: the first status after a record
+that adds, edits or deletes files reports zero content reads and a lease for
+every tracked file, including when the record adds a file in a new directory; a
+lease never covers dirty or unstable bytes; published rows equal the rows status
+itself writes on re-verification; and a recorded deletion, an unrecord and an
+undo all remove the lease of the affected path.
+
+On the reproduction from the issue (300 files in one directory, release build,
+macOS), the first status after adding a file logged `tracked=306, leases=0,
+hashed=306` on every call; it now logs `tracked=306, leases=306, hashed=0`.
+
+On a 2,000-file fixture in 40 directories (release build, macOS, five runs
+each), a read-only status after any record went from 199–206 ms with every file
+re-rendered to 162–165 ms with `leases=2006, hashed=0`, including the first
+status after the initial `record -a`. A record that edits an existing file went
+from 333–339 ms to 311–315 ms, because its own status phase now finds leases.
+A record that adds the first file of a new directory re-verifies the other
+2,000 leases once and went from 602–613 ms to 638–651 ms; before, that work was
+repeated by every read-only status. Rendering 2,000 small files costs about
+40 ms on this machine, so these are individual local runs, not a measurement of
+a slower repository.
+
 ## Large-history namespace and startup follow-up
 
 Intent `ATOM::continuouslee::17` follows the user's report that another fresh
