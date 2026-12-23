@@ -105,15 +105,15 @@ impl BuildGate {
 /// The repository's change store, counting plain loads and the verified
 /// loads that only a span context build performs, and optionally holding the
 /// first build up.
-struct ObservedStore<'a> {
+pub(super) struct ObservedStore<'a> {
     inner: &'a ChangeStore,
     plain_loads: AtomicUsize,
-    verified_loads: AtomicUsize,
+    pub(super) verified_loads: AtomicUsize,
     hold_first_build: Option<&'a BuildGate>,
 }
 
 impl<'a> ObservedStore<'a> {
-    fn new(inner: &'a ChangeStore) -> Self {
+    pub(super) fn new(inner: &'a ChangeStore) -> Self {
         Self {
             inner,
             plain_loads: AtomicUsize::new(0),
