@@ -253,7 +253,7 @@ impl KindList {
             table.set_columns(cols);
             for row in &rows {
                 let mut cells = vec![
-                    short_uid(&row.uid),
+                    row.uid.clone(),
                     row.title
                         .as_deref()
                         .map_or_else(|| "-".to_string(), display_text),
@@ -299,14 +299,6 @@ fn display_fields(spec: &KindSpec) -> Vec<String> {
         .collect()
 }
 
-/// The first 8 characters of a uid, marked as shortened.
-fn short_uid(uid: &str) -> String {
-    match uid.char_indices().nth(8) {
-        Some((cut, _)) => format!("{}…", &uid[..cut]),
-        None => uid.to_string(),
-    }
-}
-
 /// A field value on one table line; see [`display_text`].
 fn cell(value: Option<&Value>) -> String {
     match value {
@@ -319,12 +311,6 @@ fn cell(value: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn short_uid_truncates_to_eight() {
-        assert_eq!(short_uid("01JD8ZK3M6W2Q4V7X9B5N1C3TR"), "01JD8ZK3…");
-        assert_eq!(short_uid("ABC"), "ABC");
-    }
 
     #[test]
     fn display_fields_puts_plain_scalars_before_refs() {

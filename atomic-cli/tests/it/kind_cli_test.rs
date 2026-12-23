@@ -380,7 +380,16 @@ fn new_does_not_hold_the_repository_while_reading_stdin() {
 fn list_show_and_guidance() {
     let f = Fixture::new();
     f.write_definition("adr", ADR_DEFINITION);
-    f.ok(&["vault", "new", "adr", "--title", "First decision"]);
+    let created: serde_json::Value = serde_json::from_str(&f.ok(&[
+        "vault",
+        "new",
+        "adr",
+        "--title",
+        "First decision",
+        "--json",
+    ]))
+    .unwrap();
+    let uid = created["uid"].as_str().unwrap();
     // Instances without a definition are reported, not listed as a kind.
     fs::create_dir_all(f.kind_dir("rfc")).unwrap();
     fs::write(
@@ -399,7 +408,10 @@ fn list_show_and_guidance() {
 
     let instances = f.ok(&["vault", "kind", "list", "adr"]);
     let header = instances.lines().next().unwrap();
-    assert!(header.starts_with("UID        TITLE"), "{instances}");
+    assert!(
+        header.starts_with("UID ") && header.contains("  TITLE"),
+        "{instances}"
+    );
     assert!(
         header.contains("STATUS") && header.contains("INTENT"),
         "{instances}"
@@ -409,7 +421,11 @@ fn list_show_and_guidance() {
         "lists get no column: {instances}"
     );
     let row = instances.lines().nth(2).unwrap();
-    assert!(row.contains("…  First decision  proposed"), "{instances}");
+    // The whole uid, because a ref takes nothing shorter.
+    assert!(
+        row.starts_with(&format!("{uid}  First decision  proposed")),
+        "{instances}"
+    );
 
     let json: serde_json::Value =
         serde_json::from_str(&f.ok(&["vault", "kind", "list", "adr", "--json"])).unwrap();
@@ -934,7 +950,7 @@ fn list_keeps_going_past_an_unreadable_instance() {
     assert!(text.status.success(), "{text:?}");
     let table = String::from_utf8_lossy(&text.stdout);
     assert!(table.contains("Readable"), "{table}");
-    assert!(table.contains("01JD8ZK3"), "{table}");
+    assert!(table.contains(uid), "{table}");
 }
 
 /// Refusing to overwrite a kind file is the design working, so it reads as a
