@@ -369,6 +369,30 @@ impl Repository {
         Ok(())
     }
 
+    /// Refuse a `done` status that reaches the vault from the working copy
+    /// unless a verified signed review approval covers exactly this content.
+    /// Shared by every write path that can carry a `done` it did not set
+    /// itself: vault sync, and an intent update that names no status.
+    pub(crate) fn guard_done_without_signed_review(
+        &self,
+        intent_key: &str,
+        kind: &str,
+        frontmatter: &serde_json::Map<String, serde_json::Value>,
+        body: &str,
+    ) -> Result<(), RepositoryError> {
+        if let Ok(node) = atomic_canonical::lift::lift_intent(frontmatter, body) {
+            let inputs = crate::intent_bridge::LiftInputs {
+                frontmatter: frontmatter.clone(),
+                body: body.to_owned(),
+            };
+            let source_hash = crate::intent_bridge::source_content_hash(&inputs);
+            if self.has_signed_review_approval(intent_key, &node, Some(&source_hash))? {
+                return Ok(());
+            }
+        }
+        self.guard_unsigned_done_transition(intent_key, kind)
+    }
+
     /// Recover a review or source intent that was marked `done` without a
     /// verified signed review approval (for example via manual frontmatter edit
     /// or a legacy `intent update --status done`). Never reopens an intent that

@@ -910,6 +910,10 @@ impl Repository {
         changes: &[VaultFileChange],
     ) -> Result<Vec<String>, RepositoryError> {
         let mut updated_paths = Vec::new();
+        // Intents the unsigned-done guard refused. Each is left as the vault
+        // last accepted it; the rest of the working copy still syncs, and the
+        // refusals are returned together once it has.
+        let mut refused: Vec<String> = Vec::new();
 
         // Apply non-intent entries (including review approval artifacts) before
         // intent entries so clone/bootstrap deflations see signed approvals
@@ -924,7 +928,14 @@ impl Repository {
                     let entry_type = infer_entry_type(&change.path);
 
                     if entry_type == VaultEntryType::Intent {
-                        self.guard_sync_unsigned_done_intent(change)?;
+                        match self.guard_sync_unsigned_done_intent(change) {
+                            Ok(()) => {}
+                            Err(RepositoryError::InvalidOperation { message }) => {
+                                refused.push(message);
+                                continue;
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
 
                     // T5b record-time grant-lapse (gap #2): a raw on-disk
@@ -980,6 +991,11 @@ impl Repository {
 
         self.vault_reembed_changed_kinds(changes);
 
+        if !refused.is_empty() {
+            return Err(RepositoryError::InvalidOperation {
+                message: refused.join("\n"),
+            });
+        }
         Ok(updated_paths)
     }
 
@@ -1047,17 +1063,7 @@ impl Repository {
             .and_then(|v| v.as_str())
             .unwrap_or("feature");
         let body = String::from_utf8_lossy(&change.content).into_owned();
-        if let Ok(node) = atomic_canonical::lift::lift_intent(&new_fm, &body) {
-            let inputs = crate::intent_bridge::LiftInputs {
-                frontmatter: new_fm.clone(),
-                body,
-            };
-            let source_hash = crate::intent_bridge::source_content_hash(&inputs);
-            if self.has_signed_review_approval(intent_key, &node, Some(&source_hash))? {
-                return Ok(());
-            }
-        }
-        self.guard_unsigned_done_transition(intent_key, kind)
+        self.guard_done_without_signed_review(intent_key, kind, &new_fm, &body)
     }
 
     /// Record-time T5b grant-lapse for an intent deflated from disk (gap #2).
