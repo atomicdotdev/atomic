@@ -916,6 +916,29 @@ fn new_prints_the_kg_id_a_query_answers_to() {
     assert!(help.contains("kg_id"), "{help}");
 }
 
+/// `vault new` checks against the definition on disk, and the graph is projected
+/// from the stored one. After an edit the two differ until something syncs, so
+/// `vault new` stores the definition it used.
+#[test]
+fn new_projects_against_the_definition_it_validated_with() {
+    let f = Fixture::new();
+    // Stores the starter, whose statuses are draft, active and retired.
+    f.ok(&["vault", "kind", "init", "adr"]);
+    f.write_definition("adr", ADR_DEFINITION);
+
+    let create = |args: &[&str]| -> serde_json::Value {
+        let args = [&["vault", "new", "adr", "--json"], args].concat();
+        serde_json::from_str(&f.ok(&args)).unwrap()
+    };
+    let first = create(&["--title", "First"]);
+    let set = format!("supersedes={}", first["uid"].as_str().unwrap());
+    let second = create(&["--title", "Second", "--set", &set]);
+
+    let neighbors = f.ok(&["query", "neighbors", second["kg_id"].as_str().unwrap()]);
+    assert!(neighbors.contains("references supersedes"), "{neighbors}");
+    assert!(!neighbors.contains("Finding"), "{neighbors}");
+}
+
 /// One unreadable instance is one row: `vault kind list` goes on, as `vault kind validate`
 /// does, and points there for the reason.
 #[test]

@@ -50,7 +50,7 @@ impl Command for KindInit {
             std::fs::create_dir_all(parent)?;
         }
         write_new_file(&file, &content)?;
-        ingest(&repo, &rel, &content)?;
+        ingest(&repo, vec![(rel.clone(), content.clone())])?;
 
         let registered = matches!(
             KindDefinition::parse(kind, content.as_bytes()).status,
@@ -116,10 +116,15 @@ pub(crate) fn write_new_file(path: &std::path::Path, content: &str) -> CliResult
     Ok(())
 }
 
-/// Deflate one just-written vault file into the vault index, through the
-/// same path `atomic vault sync` uses for files on disk.
-pub(crate) fn ingest(repo: &Repository, vault_relative: &str, content: &str) -> CliResult<()> {
-    repo.vault_record_files(&[(vault_relative.to_string(), Some(content.to_string()))])
+/// Deflate vault files, as `(vault-relative path, content)`, into the vault
+/// index in the order given, through the same path `atomic vault sync` uses for
+/// files on disk. A file that matches its stored entry is skipped.
+pub(crate) fn ingest(repo: &Repository, files: Vec<(String, String)>) -> CliResult<()> {
+    let files: Vec<_> = files
+        .into_iter()
+        .map(|(path, content)| (path, Some(content)))
+        .collect();
+    repo.vault_record_files(&files)
         .map_err(CliError::Repository)?;
     Ok(())
 }

@@ -297,7 +297,22 @@ impl New {
         let path = repo.vault_dir().join(&rel);
         write_new_file(&path, &document)?;
         *self.progress.written.borrow_mut() = Some(display_path(&rel));
-        ingest(&repo, &rel, &document)?;
+        // The graph is projected from the stored definition, so store the one
+        // this instance was checked against first. Otherwise an edit not synced
+        // yet gives the new node a false finding and no edges.
+        let def_path = kind_definition_path(&self.kind);
+        let definition = files
+            .read(&def_path)
+            .map_err(CliError::Repository)?
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| (def_path, text));
+        ingest(
+            &repo,
+            definition
+                .into_iter()
+                .chain([(rel.clone(), document)])
+                .collect(),
+        )?;
 
         warn_if_definition_unrecorded(&repo, &self.kind)?;
 
