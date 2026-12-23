@@ -186,7 +186,7 @@ impl New {
             .map_err(CliError::Repository)?;
         let entry = registry
             .get(&self.kind)
-            .ok_or_else(|| kind_not_found(&self.kind))?;
+            .ok_or_else(|| kind_not_found(&repo, &KindSource::WorkingCopy, &self.kind))?;
         let spec = match &entry.definition.status {
             KindStatus::Registered(spec) => spec,
             KindStatus::Invalid(problems) => {

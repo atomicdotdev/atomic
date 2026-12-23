@@ -66,6 +66,14 @@ pub enum RepositoryError {
     #[error("View not found: {name}")]
     ViewNotFound { name: String },
 
+    /// No user-defined kind of this name has any file in the place searched
+    #[error("No kind named '{kind}' in the {searched}")]
+    KindNotFound {
+        kind: String,
+        /// `working copy` or `view <name>`.
+        searched: String,
+    },
+
     /// View already exists
     #[error("View already exists: {name}")]
     ViewAlreadyExists { name: String },

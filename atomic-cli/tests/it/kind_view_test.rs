@@ -440,3 +440,52 @@ fn view_validate_reports_name_conflicted_instance() {
     );
     assert_eq!(report["problems"].as_array().unwrap().len(), 1, "{report}");
 }
+
+/// A kind that is not here but is defined somewhere is never answered with
+/// `vault kind init`: a second definition would conflict with the first.
+#[test]
+fn not_found_hint_points_at_the_existing_definition() {
+    let f = Fixture::new();
+    let not_found = |args: &[&str]| -> String {
+        let out = f.run(args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {}", text(&out));
+        let text = text(&out);
+        assert!(!text.contains("kind init"), "{text}");
+        text
+    };
+
+    // On disk, not recorded in the view asked about.
+    f.draft("feature");
+    f.ok(&["vault", "kind", "init", "adr"]);
+    let hint = not_found(&["vault", "kind", "validate", "adr", "--view", "feature"]);
+    assert!(
+        hint.contains(&format!(
+            "{DEF_PATH} is in the working copy but not recorded in view 'feature'"
+        )),
+        "{hint}"
+    );
+
+    // Recorded, then deleted from disk. The suggested command works.
+    f.record_path("feat: add adr kind", DEF_PATH);
+    fs::remove_file(f.path(DEF_PATH)).unwrap();
+    let hint = not_found(&["vault", "new", "adr"]);
+    assert!(
+        hint.contains(&format!("`atomic restore {DEF_PATH}`")),
+        "{hint}"
+    );
+    f.ok(&["restore", DEF_PATH]);
+    f.ok(&["vault", "kind", "show", "adr"]);
+
+    // Recorded only in another view.
+    f.ok(&["view", "switch", "dev"]);
+    for args in [
+        vec!["vault", "kind", "show", "adr"],
+        vec!["vault", "kind", "validate", "adr", "--view", "dev"],
+    ] {
+        let hint = not_found(&args);
+        assert!(
+            hint.contains("defined in view 'feature' but not in view 'dev'"),
+            "{hint}"
+        );
+    }
+}

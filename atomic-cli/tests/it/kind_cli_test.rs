@@ -269,6 +269,28 @@ fn new_validates_before_writing() {
     assert!(goal.contains("a built-in vault name"), "{goal}");
     assert!(!goal.contains("kind init"), "{goal}");
 
+    // A typo is shown the kinds there are, and an instance's handle or a name
+    // that can never be defined is not sent to `init`.
+    let typo = f.fails(&["vault", "new", "ard"], 3);
+    assert!(
+        typo.contains("defined kinds: adr; define it with"),
+        "{typo}"
+    );
+    let handle = f.fails(
+        &["vault", "kind", "show", "adr:01JD8ZK3M6W2Q4V7X9B5N1C3TR"],
+        3,
+    );
+    assert!(
+        handle.contains("`atomic vault show adr:01JD8ZK3M6W2Q4V7X9B5N1C3TR`"),
+        "{handle}"
+    );
+    let case = f.fails(&["vault", "new", "ADR"], 3);
+    assert!(
+        case.contains("defined kinds: adr; a kind name is lowercase"),
+        "{case}"
+    );
+    assert!(!case.contains("kind init"), "{case}");
+
     // The old top-level command is gone.
     f.fails(&["kind", "list"], 2);
     let v = json_fail(&["vault", "new", "adr", "--set", "status", "--json"], 2);

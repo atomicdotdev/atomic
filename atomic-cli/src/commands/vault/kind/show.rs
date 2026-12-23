@@ -38,7 +38,7 @@ impl Command for KindShow {
             .map_err(CliError::Repository)?;
         let entry = registry
             .get(&self.kind)
-            .ok_or_else(|| kind_not_found(&self.kind))?;
+            .ok_or_else(|| kind_not_found(&repo, &KindSource::WorkingCopy, &self.kind))?;
         if self.json {
             let kg_id = repo
                 .kind_hub_iri(entry.name())

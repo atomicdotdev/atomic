@@ -41,10 +41,10 @@ impl Command for KindValidate {
         };
         let report = repo
             .kind_validate(&source, self.kind.as_deref())
-            .map_err(|e| match (e, &self.kind) {
-                (RepositoryError::InvalidOperation { .. }, Some(kind)) => kind_not_found(kind),
-                (RepositoryError::ViewNotFound { name }, _) => CliError::ViewNotFound { name },
-                (e, _) => CliError::Repository(e),
+            .map_err(|e| match e {
+                RepositoryError::KindNotFound { kind, .. } => kind_not_found(&repo, &source, &kind),
+                RepositoryError::ViewNotFound { name } => CliError::ViewNotFound { name },
+                e => CliError::Repository(e),
             })?;
 
         if self.json {

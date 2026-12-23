@@ -239,9 +239,10 @@ fn kinds_validate_conforming_and_violations() {
         .kind_validate(&KindSource::WorkingCopy, Some("adr"))
         .unwrap();
     assert_eq!(only.kinds, report.kinds);
-    assert!(repo
-        .kind_validate(&KindSource::WorkingCopy, Some("nope"))
-        .is_err());
+    assert!(matches!(
+        repo.kind_validate(&KindSource::WorkingCopy, Some("nope")),
+        Err(RepositoryError::KindNotFound { kind, .. }) if kind == "nope"
+    ));
 
     // Only the conforming instance left.
     std::fs::remove_file(root.join(format!(".vault/kinds/adr/{UID2}.md"))).unwrap();

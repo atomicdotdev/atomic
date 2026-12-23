@@ -33,8 +33,10 @@
 
 use clap::Subcommand;
 
-use atomic_canonical::kind_spec::{is_reserved_kind_name, is_unsafe_text_char};
-use atomic_repository::{KindDefinition, KindStatus, Repository};
+use atomic_canonical::kind_spec::{
+    is_reserved_kind_name, is_unsafe_text_char, is_valid_kind_name, is_valid_ulid,
+};
+use atomic_repository::{kind_definition_path, KindDefinition, KindSource, KindStatus, Repository};
 
 use crate::commands::{find_repository_root, open_readonly_repository, Command};
 use crate::error::{CliError, CliResult};
@@ -113,23 +115,87 @@ pub(crate) fn validation_failed(message: impl Into<String>) -> CliError {
     }
 }
 
-/// The error for a kind with no definition in the source.
-///
-/// A built-in name can never be defined, so it gets no `init` hint: `intent`
-/// and `memory` point at their own commands, which `atomic vault new intent`
-/// reads as if it should reach.
-pub(crate) fn kind_not_found(kind: &str) -> CliError {
-    let hint = match kind {
-        "intent" => "built in, not a user-defined kind: use `atomic intent new`".into(),
-        "memory" => "built in, not a user-defined kind: use `atomic memory new`".into(),
-        _ if is_reserved_kind_name(kind) => "a built-in vault name, not a user-defined kind".into(),
-        _ => format!("create it with `atomic vault kind init {kind}`"),
-    };
+/// The error for a kind with no definition in `source`, with what to do next.
+pub(crate) fn kind_not_found(repo: &Repository, source: &KindSource, kind: &str) -> CliError {
     CliError::VaultEntityNotFound {
         kind: "kind",
         id: kind.to_string(),
-        hint: Some(hint),
+        hint: Some(not_found_hint(repo, source, kind)),
     }
+}
+
+/// `vault kind init` is suggested only when the kind is new. A definition that
+/// exists somewhere else has to come from there: a second one for the same kind
+/// is a name conflict once the two meet in a view.
+fn not_found_hint(repo: &Repository, source: &KindSource, kind: &str) -> String {
+    match kind {
+        // `atomic vault new intent` reads as if it should work.
+        "intent" => return "built in, not a user-defined kind: use `atomic intent new`".into(),
+        "memory" => return "built in, not a user-defined kind: use `atomic memory new`".into(),
+        _ if is_reserved_kind_name(kind) => {
+            return "a built-in vault name, not a user-defined kind".into()
+        }
+        _ => {}
+    }
+    if let Some((of, uid)) = kind.split_once(':') {
+        if is_valid_kind_name(of) && is_valid_ulid(uid) {
+            return format!("that is an instance: read it with `atomic vault show {kind}`");
+        }
+    }
+
+    // A lookup that fails here only costs the reader a better hint.
+    let defined = repo
+        .kind_registry(source)
+        .map(|registry| {
+            let names: Vec<&str> = registry.kinds().map(|k| k.name()).collect();
+            names.join(", ")
+        })
+        .unwrap_or_default();
+    let defined = match defined.as_str() {
+        "" => String::new(),
+        names => format!("defined kinds: {names}; "),
+    };
+    if !is_valid_kind_name(kind) {
+        return format!(
+            "{defined}a kind name is lowercase letters, digits, `_` and `-`, starting with a letter"
+        );
+    }
+
+    let rel = kind_definition_path(kind);
+    let file = display_path(&rel);
+    match source {
+        KindSource::WorkingCopy => {
+            let view = repo.current_view();
+            let recorded = repo
+                .visible_file_paths(view)
+                .is_ok_and(|paths| paths.contains(&file));
+            if recorded {
+                return format!(
+                    "its definition is recorded in view '{view}' but missing from the working \
+                     copy: bring it back with `atomic restore {file}`"
+                );
+            }
+        }
+        KindSource::View(view) => {
+            let on_disk = repo
+                .kind_files(&KindSource::WorkingCopy)
+                .is_ok_and(|files| files.exists(&rel));
+            if on_disk {
+                return format!("{file} is in the working copy but not recorded in view '{view}'");
+            }
+        }
+    }
+    if let Ok(Some(other)) = repo.find_view_defining_kind(kind) {
+        let place = match source {
+            KindSource::WorkingCopy => format!("view '{}'", repo.current_view()),
+            KindSource::View(view) => format!("view '{view}'"),
+        };
+        return format!(
+            "defined in view '{other}' but not in {place}: insert it from there instead of \
+             defining it again"
+        );
+    }
+    format!("{defined}define it with `atomic vault kind init {kind}`")
 }
 
 /// A vault-relative path as the user sees it from the repository root.

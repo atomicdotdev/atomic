@@ -338,7 +338,7 @@ impl Repository {
     /// # Errors
     ///
     /// [`RepositoryError::ViewNotFound`] for a missing view, and
-    /// [`RepositoryError::InvalidOperation`] when `kind_filter` names a kind
+    /// [`RepositoryError::KindNotFound`] when `kind_filter` names a kind
     /// with no files at all in `source`.
     pub fn kind_validate(
         &self,
@@ -355,8 +355,9 @@ impl Repository {
                 || registry.unregistered().contains_key(k)
                 || registry.stray().iter().any(|p| kind_dir(p) == Some(k));
             if !known {
-                return Err(RepositoryError::InvalidOperation {
-                    message: format!("no kind named '{k}' in the {source}"),
+                return Err(RepositoryError::KindNotFound {
+                    kind: k.to_string(),
+                    searched: source.to_string(),
                 });
             }
         }

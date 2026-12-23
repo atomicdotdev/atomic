@@ -51,7 +51,9 @@ impl Command for KindList {
         match &self.kind {
             None => self.list_kinds(&registry),
             Some(kind) => {
-                let entry = registry.get(kind).ok_or_else(|| kind_not_found(kind))?;
+                let entry = registry
+                    .get(kind)
+                    .ok_or_else(|| kind_not_found(&repo, &KindSource::WorkingCopy, kind))?;
                 self.list_instances(&repo, entry)
             }
         }

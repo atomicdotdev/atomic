@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use atomic_canonical::kind_spec::{is_valid_kind_name, is_valid_ulid};
-use atomic_core::pristine::ViewTxnT;
+use atomic_core::pristine::{GraphTxnT, PathClaimState, PathClaimTxnT, ViewTxnT};
 use atomic_core::types::Merkle;
 
 use super::vault_projection::{kind_hub_name, kind_instance_name};
@@ -410,6 +410,38 @@ impl Repository {
         Ok(self
             .vault_retrieve(&kind_definition_path(kind))?
             .map(|entry| KindDefinition::from_stored(kind, &entry)))
+    }
+
+    /// A view in which `kind`'s definition is recorded, or `None`.
+    ///
+    /// Only views holding a change that created the path are searched, so this
+    /// stays cheap in a repository with many views. A view that inherits the
+    /// definition is not named: the ancestor it comes from is.
+    pub fn find_view_defining_kind(&self, kind: &str) -> Result<Option<String>, RepositoryError> {
+        if !is_valid_kind_name(kind) {
+            return Ok(None);
+        }
+        let db = |e: atomic_core::pristine::PristineError| RepositoryError::Database(e.to_string());
+        let path = format!("{VAULT_PREFIX}{}", kind_definition_path(kind));
+        let mut creators = Vec::new();
+        {
+            let txn = self.pristine.read_txn().map_err(db)?;
+            for event in txn.get_path_claims(&path).map_err(db)? {
+                if event.state == PathClaimState::Alive {
+                    creators.extend(txn.get_external(event.event_change).map_err(db)?);
+                }
+            }
+        }
+        let mut searched = HashSet::new();
+        for change in creators {
+            for view in self.views_containing_change(&change)? {
+                if searched.insert(view.clone()) && self.visible_file_paths(&view)?.contains(&path)
+                {
+                    return Ok(Some(view));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The knowledge-graph IRI of `kind`'s definition, or `None` while this
