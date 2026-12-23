@@ -59,7 +59,7 @@ impl Command for KindValidate {
         let shacl = run_shacl(&repo, &source, self.kind.as_deref())?;
 
         if self.json {
-            let mut value = serde_json::to_value(&with_display_paths(&report))
+            let mut value = serde_json::to_value(with_display_paths(&report))
                 .map_err(|e| CliError::Internal(e.into()))?;
             if let Some(shacl) = &shacl {
                 value["shacl"] =
