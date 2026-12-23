@@ -162,6 +162,18 @@ unchanged. Push preserves its identity/keypair preflight; public pulls may remai
 unauthenticated. All supported embedded repository operations require a reference
 resolved by the same LocalService instance (or one of its clones).
 
+Record and Revise sign what they write, and only for a trusted in-process
+caller: a record as the identity behind its author, a revise as the author of
+each change it rewrites. The signer follows the header's own key claim. An
+author that claims a public key is signed by that key and no other, so a change
+whose author's key is not on this host is left unsigned, never signed as
+another identity; an author with no key claim is signed by the default
+identity. A request that reached the handler over a transport, or that carries a
+bearer or sandbox credential, is served unsigned: the handlers open no signing
+key for it. `RecordResponse.change.has_signature` and Revise's add-only
+`author_key_unavailable` and `unsigned_reinserted` say what carries no
+signature, so a client never drops one silently.
+
 
 ## Sandbox grants and visibility
 

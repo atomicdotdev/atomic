@@ -242,7 +242,7 @@ impl LocalService {
                 let response = MutationImpl {
                     state: self.state.clone(),
                 }
-                .record(Request::new(request))
+                .record(crate::daemon::trusted_local::request(request))
                 .await?;
                 Ok(response.into_inner().encode_to_vec())
             }

@@ -1017,6 +1017,28 @@ change headers via `identity.to_author()`.
 Key types: `Identity`, `IdentityId`, `KeyPair`, `Delegation`, `DelegationScope`,
 `Signature`, `Signer`, `IdentityStore`.
 
+#### Change Signing
+
+`record` and `revise` sign the changes they write with an Ed25519 key, as the
+identity behind each change's author (`atomic_repository::record::ChangeSigner`):
+
+- An author that claims a public key (`Author::identity`) is signed by that key
+  and no other, when its keypair is on this host. The host never signs as an
+  identity whose key it lacks, so such a change is left unsigned.
+- An author with no key claim (a bare `--author`, or no author) is signed by the
+  host's default identity.
+- Every unsigned result is reported (`RecordResponse.change.has_signature`,
+  the add-only `ReviseResponse.author_key_unavailable` and
+  `unsigned_reinserted`), so the CLI can warn instead of dropping a signature
+  silently.
+
+The repository layer never opens the identity store on its own: the caller
+passes the signer. The service boundary decides who gets one
+(`libatomic::daemon::trusted_local`): an in-process dispatcher stamps its
+requests as trusted-local, and only those may use the host's keys. A request
+that arrived over a transport, or that carries a bearer or sandbox credential,
+is served unsigned. The review handlers' local-only gate uses the same check.
+
 ### Semantic Layer (in progress)
 
 The semantic layer translates raw graph operations (byte positions) into

@@ -19,24 +19,14 @@ struct Receipt {
     response_hash: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-struct TrustedLocalReview;
-
 pub(super) fn request<T>(input: T) -> Request<T> {
-    let mut request = Request::new(input);
-    request.extensions_mut().insert(TrustedLocalReview);
-    request
+    super::super::trusted_local::request(input)
 }
 
 pub(super) fn local<T>(request: &Request<T>) -> Result<(), Status> {
     // Transport hosts must also enforce the descriptor's LOCAL caller class.
     // Never treat restricted bearer/sandbox requests as trusted local signing.
-    if request.extensions().get::<TrustedLocalReview>().is_none()
-        || request.metadata().contains_key("authorization")
-        || request
-            .metadata()
-            .contains_key("x-atomic-sandbox-token-bin")
-    {
+    if !super::super::trusted_local::is_trusted_local(request) {
         return Err(Status::permission_denied(
             "review mutation requires a trusted local caller",
         ));

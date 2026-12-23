@@ -95,6 +95,7 @@ pub mod revise;
 pub(crate) mod rpc;
 pub mod sandbox;
 pub mod session;
+mod signing;
 pub mod split;
 pub mod stage;
 pub mod stash;

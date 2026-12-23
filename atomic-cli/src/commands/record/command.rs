@@ -101,13 +101,7 @@ impl Command for Record {
             Some(signing) => {
                 options = options.with_signing_identity(signing);
             }
-            None => {
-                print_warning(
-                    "No signing identity available — recording change UNSIGNED. \
-                     Others cannot verify authorship. Run `atomic identity new` \
-                     and `atomic identity default <name>` to enable signing.",
-                );
-            }
+            None => crate::commands::signing::warn_unsigned_record(),
         }
 
         // Repository::record owns --all inclusion so rename classification runs

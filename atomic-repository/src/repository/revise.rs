@@ -5,6 +5,7 @@
 use atomic_core::change::Author;
 use atomic_core::types::{Base32, Hash};
 
+use crate::record::{ChangeSigner, UnsignedReason};
 use crate::Repository;
 
 /// The outcome of a reword.
@@ -23,21 +24,28 @@ pub struct ReviseOutcome {
     pub new_hash: Hash,
     /// The changes re-applied above the target, in source order.
     pub reinserted: Vec<Hash>,
+    /// Every rewritten change that carries no signature — the revised change
+    /// and any re-recorded above it — with the reason. Empty when all are
+    /// signed.
+    pub unsigned: Vec<(Hash, UnsignedReason)>,
 }
 
 mod replay;
 
 impl Repository {
     /// Reword one recorded change on the current view: same hunks, new
-    /// header (message, optional author), signed with the default
-    /// identity, with the pending changes above it re-applied.
+    /// header (message, optional author), with the pending changes above it
+    /// re-applied.
+    ///
+    /// The replacements are written unsigned; a caller the host signs for
+    /// uses [`Self::revise_change`].
     pub fn reword_change(
         &mut self,
         target: &Hash,
         message: &str,
         author: Option<Author>,
     ) -> Result<RewordOutcome, crate::RepositoryError> {
-        let result = self.revise_stack(target, message, author, None)?;
+        let result = self.revise_change(target, message, author, None, &ChangeSigner::default())?;
         Ok(RewordOutcome {
             new_hash: result.new_hash,
             reinserted: result.reinserted,
@@ -49,6 +57,9 @@ impl Repository {
     /// are re-recorded against the revised graph in an isolated replay first.
     /// On failure, restore the original membership through journaled operations
     /// without materializing over the user's working bytes.
+    ///
+    /// The replacements are written unsigned; a caller the host signs for
+    /// uses [`Self::revise_change`].
     pub fn revise_content(
         &mut self,
         target: &Hash,
@@ -56,7 +67,36 @@ impl Repository {
         author: Option<Author>,
         paths: Vec<String>,
     ) -> Result<ReviseOutcome, crate::RepositoryError> {
-        self.revise_stack(target, message, author, Some(&paths))
+        self.revise_change(
+            target,
+            message,
+            author,
+            Some(paths),
+            &ChangeSigner::default(),
+        )
+    }
+
+    /// Replace a recorded change on the current view, re-applying the pending
+    /// changes above it, and sign each replacement as its author.
+    ///
+    /// `paths` selects the form. `None` keeps the change's hunks and gives it
+    /// `message` and, unless it is `None`, `author` in place of the original:
+    /// a reword. `Some` re-captures those working-copy paths into the change,
+    /// as [`Self::revise_content`] does.
+    ///
+    /// Each rewritten change is signed through `signer` as the identity behind
+    /// its author (see [`ChangeSigner::for_author`]); the outcome names the
+    /// ones left unsigned. Later changes that do not depend on the target keep
+    /// their hashes and signatures.
+    pub fn revise_change(
+        &mut self,
+        target: &Hash,
+        message: &str,
+        author: Option<Author>,
+        paths: Option<Vec<String>>,
+        signer: &ChangeSigner,
+    ) -> Result<ReviseOutcome, crate::RepositoryError> {
+        self.revise_stack(target, message, author, paths.as_deref(), signer)
     }
 
     fn revise_stack(
@@ -65,6 +105,7 @@ impl Repository {
         message: &str,
         author: Option<Author>,
         paths: Option<&[String]>,
+        signer: &ChangeSigner,
     ) -> Result<ReviseOutcome, crate::RepositoryError> {
         use crate::{InsertOptions, RepositoryError, UnrecordOptions};
 
@@ -104,7 +145,7 @@ impl Repository {
         if let Some(author) = author {
             header.authors = vec![author];
         }
-        let plan = replay::plan(self, &view, &history[target_index..], header, paths)?;
+        let plan = replay::plan(self, &view, &history[target_index..], header, paths, signer)?;
         // Persist only fully verified immutable replacement objects before any
         // source membership changes. Import through the normal graph API.
         for hash in &plan.hashes {
@@ -136,6 +177,7 @@ impl Repository {
             Ok(ReviseOutcome {
                 new_hash: plan.hashes[0],
                 reinserted: plan.hashes[1..].to_vec(),
+                unsigned: plan.unsigned,
             })
         })();
         if let Err(error) = result {
