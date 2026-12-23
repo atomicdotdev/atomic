@@ -15,9 +15,9 @@ use atomic_core::change::ChangeHeader;
 use atomic_core::change::Provenance;
 use atomic_core::pristine::ViewTxnT;
 use atomic_core::types::Base32;
-use atomic_identity::IdentityStore;
+use atomic_identity::{IdentityStore, IdentityUsage};
 use atomic_repository::apply::{CrossViewInsertOptions, InsertOptions};
-use atomic_repository::record::RecordOptions;
+use atomic_repository::record::{ChangeSigner, RecordOptions, UnsignedReason};
 use atomic_repository::status::StatusOptions;
 use atomic_repository::tracking::TrackingOptions;
 use atomic_repository::{HistoryOptions, Repository};
@@ -26,6 +26,7 @@ use tonic::{Request, Response, Status};
 use super::convert::*;
 use super::sandbox_wire::hash_from_proto;
 use super::state::{domain_status, repository_error, DaemonState};
+use super::trusted_local;
 
 /// Delete one already-resolved working-copy path, as `atomic remove` does when a
 /// path has to leave the working copy.
@@ -1389,18 +1390,6 @@ pub struct MutationImpl {
     pub state: Arc<DaemonState>,
 }
 
-fn resolve_author() -> Result<Option<Author>, String> {
-    let store = IdentityStore::open_default().map_err(|e| e.to_string())?;
-    let Some(identity) = store.get_default().map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    Ok(Some(Author::with_identity(
-        identity.name.clone(),
-        identity.email.clone(),
-        identity.public_key_base32(),
-    )))
-}
-
 /// Refuse unless the workspace's current view is at the state the caller
 /// last saw: `expected` names the view's merkle root (or the view snapshot
 /// carrying it), and the record response's `view_merkle` is the next call's
@@ -1617,11 +1606,23 @@ fn matches_canonical_entry(
     Ok(content == entry.content)
 }
 
-/// Authorship for a record: an explicit wire author wins; else a named
-/// identity from the serving host's store; else the default identity.
+/// An author as the host's store names the identity behind it.
+fn author_of(identity: &atomic_identity::Identity) -> Author {
+    Author::with_identity(
+        identity.name.clone(),
+        identity.email.clone(),
+        identity.public_key_base32(),
+    )
+}
+
+/// Authorship for a record, with the precedence the CLI's own path uses: an
+/// explicit wire author wins; else a named identity from the serving host's
+/// store; else that store's default identity for the usage context; else its
+/// default identity.
 fn resolve_author_for(
     author: Option<&crate::atomic::Author>,
     identity_name: Option<&str>,
+    usage: Option<&str>,
 ) -> Result<Option<Author>, String> {
     if let Some(author) = author {
         return Ok(Some(Author {
@@ -1630,16 +1631,33 @@ fn resolve_author_for(
             identity: None,
         }));
     }
+    let store = IdentityStore::open_default().map_err(|e| e.to_string())?;
     if let Some(name) = identity_name {
-        let store = IdentityStore::open_default().map_err(|e| e.to_string())?;
         let identity = store.load_by_name(name).map_err(|e| e.to_string())?;
-        return Ok(Some(Author::with_identity(
-            identity.name.clone(),
-            identity.email.clone(),
-            identity.public_key_base32(),
-        )));
+        return Ok(Some(author_of(&identity)));
     }
-    resolve_author()
+    if let Some(usage) = usage {
+        if let Ok(Some(identity)) = store.get_default_for_usage(&IdentityUsage::parse(usage)) {
+            return Ok(Some(author_of(&identity)));
+        }
+    }
+    Ok(store
+        .get_default()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(author_of))
+}
+
+/// The identities the host signs with for a caller: its own for a trusted
+/// in-process request, none for any other, which is served unsigned. A
+/// request that arrived over a transport, or that carries a bearer or sandbox
+/// credential, must never use the host's keys.
+fn change_signer_for(trusted: bool) -> ChangeSigner {
+    if trusted {
+        ChangeSigner::host()
+    } else {
+        ChangeSigner::Unsigned
+    }
 }
 
 #[tonic::async_trait]
@@ -1741,6 +1759,7 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
         &self,
         request: Request<RecordRequest>,
     ) -> Result<Response<RecordResponse>, Status> {
+        let signer = change_signer_for(trusted_local::is_trusted_local(&request));
         let request = request.into_inner();
         let handle = self
             .state
@@ -1753,6 +1772,7 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
         let meta = request.meta.unwrap_or_default();
         let author = request.author;
         let identity_name = request.identity_name;
+        let usage = request.usage;
         let expected = request.expected;
         let ai = request.ai_authorship;
         let skip_binary = request.skip_binary.unwrap_or(false);
@@ -1777,12 +1797,18 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                 check_record_fence(&repo, &view, expected)?;
             }
             let author =
-                resolve_author_for(author.as_ref(), identity_name.as_deref()).map_err(|error| {
-                    domain_status(
-                        ErrorCode::Internal,
-                        format!("identity resolution failed: {error}"),
-                    )
-                })?;
+                resolve_author_for(author.as_ref(), identity_name.as_deref(), usage.as_deref())
+                    .map_err(|error| {
+                        domain_status(
+                            ErrorCode::Internal,
+                            format!("identity resolution failed: {error}"),
+                        )
+                    })?;
+            // The change is signed as the identity that supplied its author.
+            // When that identity has no usable key here the change records
+            // unsigned, and the response's `has_signature` says so.
+            let usage_context = usage.as_deref().map(IdentityUsage::parse);
+            let signing = signer.for_author_in(author.as_ref(), usage_context.as_ref());
             let mut header = ChangeHeader::builder().message(message.clone());
             if let Some(author) = author {
                 header = header.author(author);
@@ -1791,6 +1817,9 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
             let mut options = RecordOptions::new()
                 .message(message.clone())
                 .with_skip_binary(skip_binary);
+            if let Some(signing) = signing {
+                options = options.with_signing_identity(signing);
+            }
             if let Some(max_file_size) = max_file_size {
                 options = options.with_max_file_size(max_file_size);
             }
@@ -2376,6 +2405,7 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
         &self,
         request: Request<ReviseRequest>,
     ) -> Result<Response<ReviseResponse>, Status> {
+        let signer = change_signer_for(trusted_local::is_trusted_local(&request));
         let request = request.into_inner();
         let handle = self
             .state
@@ -2466,25 +2496,39 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                     "reword_message or content is required (the interactive editor is client-side)",
                 )),
             };
-            let new_hash = if content_mode {
-                repo.revise_content(&target, &message, author, paths)
-                    .map(|outcome| outcome.new_hash)
-            } else {
-                repo.reword_change(&target, &message, author)
-                    .map(|outcome| outcome.new_hash)
-            }
-            .map_err(|error| match error {
-                atomic_repository::RepositoryError::ChangeNotFound { hash } => domain_status(
-                    ErrorCode::NotFound,
-                    format!("change {hash} not found on the current view"),
-                ),
-                other => domain_status(ErrorCode::ChangeRejected, other.to_string()),
-            })?;
+            // Each rewritten change is signed as its author; the outcome names
+            // the ones this host holds no key for, so none is silently unsigned.
+            let outcome = repo
+                .revise_change(
+                    &target,
+                    &message,
+                    author,
+                    content_mode.then_some(paths),
+                    &signer,
+                )
+                .map_err(|error| match error {
+                    atomic_repository::RepositoryError::ChangeNotFound { hash } => domain_status(
+                        ErrorCode::NotFound,
+                        format!("change {hash} not found on the current view"),
+                    ),
+                    other => domain_status(ErrorCode::ChangeRejected, other.to_string()),
+                })?;
+            let new_hash = outcome.new_hash;
             let change = repo
                 .load_change(&new_hash)
                 .map_err(|error| domain_status(ErrorCode::Repository, error.to_string()))?;
+            let re_recorded = outcome
+                .unsigned
+                .iter()
+                .filter(|(hash, _)| hash != &new_hash)
+                .map(|(hash, _)| hash_proto(hash))
+                .collect();
             Ok(ReviseResponse {
                 change: Some(change_info(&change, &new_hash)),
+                author_key_unavailable: outcome.unsigned.iter().any(|(hash, reason)| {
+                    hash == &new_hash && *reason == UnsignedReason::AuthorKeyUnavailable
+                }),
+                unsigned_reinserted: re_recorded,
                 meta: None,
             })
         })

@@ -564,9 +564,11 @@ impl Service {
             request.skip_binary.is_some() || request.max_file_size.is_some();
         self.call(move |backend| async move {
             match backend {
+                // This backend is the host's own process: mark the request as
+                // the trusted local caller the handler signs for.
                 Backend::Local(state) => {
                     services::MutationImpl { state }
-                        .record(Request::new(request))
+                        .record(libatomic::daemon::trusted_local::request(request))
                         .await
                         .map(|response| response.into_inner())
                 }
@@ -781,7 +783,7 @@ impl Service {
             match backend {
                 Backend::Local(state) => {
                     services::MutationImpl { state }
-                        .revise(Request::new(request))
+                        .revise(libatomic::daemon::trusted_local::request(request))
                         .await
                         .map(|response| response.into_inner())
                 }

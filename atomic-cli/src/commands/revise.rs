@@ -77,8 +77,9 @@
 use std::path::PathBuf;
 
 use atomic_core::types::{Base32, Hash};
+use atomic_repository::record::ChangeSigner;
 use atomic_repository::{
-    HistoryEntry, HistoryOptions, Repository, StatusOptions, WorkspaceTxnMode,
+    HistoryEntry, HistoryOptions, Repository, ReviseOutcome, StatusOptions, WorkspaceTxnMode,
 };
 use clap::Parser;
 
@@ -526,7 +527,11 @@ impl Revise {
     }
 
     /// Compose the interactive message before entering the shared domain flow.
-    fn execute_revise(&self, repo: &mut Repository, entry: &HistoryEntry) -> CliResult<Hash> {
+    fn execute_revise(
+        &self,
+        repo: &mut Repository,
+        entry: &HistoryEntry,
+    ) -> CliResult<ReviseOutcome> {
         let original = repo
             .load_change(&entry.hash)
             .map_err(CliError::Repository)?;
@@ -543,9 +548,14 @@ impl Revise {
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        repo.revise_content(&entry.hash, &message, author, paths)
-            .map(|outcome| outcome.new_hash)
-            .map_err(CliError::Repository)
+        repo.revise_change(
+            &entry.hash,
+            &message,
+            author,
+            Some(paths),
+            &ChangeSigner::host(),
+        )
+        .map_err(CliError::Repository)
     }
 }
 
@@ -627,8 +637,10 @@ impl Command for Revise {
                 sequence
             );
 
+            // This local body is the host's own process, so the host signs
+            // each replacement as its author.
             let outcome = repo
-                .reword_change(&entry.hash, &message, author)
+                .revise_change(&entry.hash, &message, author, None, &ChangeSigner::host())
                 .map_err(CliError::Repository)?;
 
             println!();
@@ -643,6 +655,7 @@ impl Command for Revise {
                     outcome.reinserted.len()
                 ));
             }
+            report_unsigned(&repo, &outcome);
             return Ok(());
         }
 
@@ -666,18 +679,44 @@ impl Command for Revise {
             sequence
         );
 
-        let new_hash = self.execute_revise(&mut repo, &entry)?;
+        let outcome = self.execute_revise(&mut repo, &entry)?;
 
         // Success message
         println!();
         print_success(&format!(
             "Revised {} → {}",
             format_hash(&entry.hash, false),
-            format_hash(&new_hash, false)
+            format_hash(&outcome.new_hash, false)
         ));
+        report_unsigned(&repo, &outcome);
 
         Ok(())
     }
+}
+
+/// Tell the user which changes a local revise wrote without a signature: the
+/// revised change, with why, and any re-recorded above it.
+fn report_unsigned(repo: &Repository, outcome: &ReviseOutcome) {
+    let revised = outcome
+        .unsigned
+        .iter()
+        .find(|(hash, _)| hash == &outcome.new_hash)
+        .map(|(_, reason)| *reason);
+    let re_recorded: Vec<Hash> = outcome
+        .unsigned
+        .iter()
+        .filter(|(hash, _)| hash != &outcome.new_hash)
+        .map(|(hash, _)| *hash)
+        .collect();
+    if revised.is_none() && re_recorded.is_empty() {
+        return;
+    }
+    let author = repo
+        .load_change(&outcome.new_hash)
+        .ok()
+        .and_then(|change| change.hashed.header.authors.first().cloned())
+        .map(|author| author.display_short());
+    crate::commands::signing::warn_unsigned_revisions(revised, author.as_deref(), &re_recorded);
 }
 
 // Tests

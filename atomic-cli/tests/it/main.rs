@@ -80,6 +80,7 @@ mod operation_cli_integration_test;
 mod provenance_integration_test;
 mod push_integration_test;
 mod record_rename_attributes_test;
+mod record_revise_signing_test;
 mod record_stale_conflict_cleanup_test;
 mod remote_sandbox_client_test;
 mod remove_recorded_path_test;

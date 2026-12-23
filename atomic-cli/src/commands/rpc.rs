@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use atomic_client::proto as pb;
 use atomic_core::types::{Base32, Merkle};
 use atomic_repository::intent_evidence;
+use atomic_repository::record::UnsignedReason;
 use libatomic::atomic::attestation_target::Kind as TargetKind;
 use libatomic::atomic::update_vault_entity_request::Update as UpdateKind;
 use libatomic::atomic::verify_attestation_request::Target as VerifyTarget;
@@ -664,9 +665,9 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
     // The message composes BEFORE any staging so a cancelled editor leaves
     // the working copy untouched (the same ordering the local body uses).
     let message = args.get_message()?;
-    // Authorship mirrors the local precedence: --identity wins over
-    // --author; the handler turns the named identity into an author and
-    // signing credentials host-side.
+    // Authorship mirrors the local precedence: --identity wins over --author,
+    // and --usage names the default identity for that context when neither
+    // is given. The handler resolves the identity on the host and signs as it.
     let (author, identity_name) = if let Some(name) = args.identity.clone() {
         (None, Some(name))
     } else {
@@ -723,6 +724,7 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
         identity_name,
         skip_binary: args.skip_binary.then_some(true),
         max_file_size: args.max_size,
+        usage: args.usage.clone(),
     };
     let response = session.record(request)?;
     let Some(change) = response.change else {
@@ -730,6 +732,10 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
             "record produced no change"
         )));
     };
+    // The service did the recording, so it says whether it could sign.
+    if !change.has_signature {
+        crate::commands::signing::warn_unsigned_record();
+    }
     let view = response
         .view
         .ok_or_else(|| CliError::Internal(anyhow::anyhow!("record returned no view")))?;
@@ -4667,6 +4673,27 @@ pub fn revise(args: &super::revise::Revise) -> CliResult<bool> {
     }
     let response = session.revise(request)?;
     let change = response.change.expect("revised change info");
+    // Which rewritten changes carry no signature, and for the revised change
+    // why: the service did the rewrite, so only it can say.
+    let author = change.authors.first().map(|author| match &author.email {
+        Some(email) => format!("{} <{email}>", author.name),
+        None => author.name.clone(),
+    });
+    let revised_unsigned = (!change.has_signature).then_some(if response.author_key_unavailable {
+        UnsignedReason::AuthorKeyUnavailable
+    } else {
+        UnsignedReason::NoSigningIdentity
+    });
+    let re_recorded: Vec<Merkle> = response
+        .unsigned_reinserted
+        .iter()
+        .filter_map(|hash| wire_hash(Some(hash)))
+        .collect();
+    crate::commands::signing::warn_unsigned_revisions(
+        revised_unsigned,
+        author.as_deref(),
+        &re_recorded,
+    );
     if args.reword {
         if above > 0 {
             print_hint(&format!("Re-applied {} pending change(s).", above));
@@ -4681,6 +4708,12 @@ pub fn revise(args: &super::revise::Revise) -> CliResult<bool> {
         full_hash(&change.hash)
     ));
     Ok(true)
+}
+
+/// A wire hash as the CLI's hash type, when it is a complete Blake3 digest.
+fn wire_hash(hash: Option<&pb::Hash>) -> Option<Merkle> {
+    hash.and_then(|hash| hash.value.as_slice().try_into().ok())
+        .map(Merkle)
 }
 
 /// The current view name, from the working-copy marker file (a client-side
