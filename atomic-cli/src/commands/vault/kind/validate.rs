@@ -11,7 +11,7 @@
 use clap::Parser;
 
 use atomic_repository::{
-    KindProblemCode, KindReportStatus, KindSource, KindValidationReport, Repository,
+    KindProblemCode, KindReport, KindReportStatus, KindSource, KindValidationReport, Repository,
     RepositoryError,
 };
 
@@ -111,21 +111,21 @@ fn with_display_paths(report: &KindValidationReport) -> KindValidationReport {
 
 /// The SHACL result for the selected kinds, when the repository has any.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct ShaclResult {
-    pub conforms: bool,
-    pub profile: String,
-    pub snapshot_identity: String,
-    pub diagnostics: Vec<String>,
-    pub results: Vec<serde_json::Value>,
+struct ShaclResult {
+    conforms: bool,
+    profile: String,
+    snapshot_identity: String,
+    diagnostics: Vec<String>,
+    results: Vec<serde_json::Value>,
 }
 
-/// Run the generated kind shapes over the selected kind rows.
+/// Run the generated kind shapes over the source-scoped RDF projection.
 ///
-/// The dataset is the ambient knowledge-graph projection filtered to the
-/// selected kind instances and their one-hop neighbourhood. That keeps the
-/// SHACL focus set aligned with the rows the field-level gate validated. An
-/// instance the registry tracks but the projection does not hold fails the
-/// gate rather than passing vacuously.
+/// The dataset is projected directly from `source` (the working copy or a
+/// named view) via [`super::shapes::validate_kind_shapes`], keeping the SHACL
+/// focus set aligned with the rows the field-level gate validated. An instance
+/// the registry tracks that cannot be projected fails the gate closed rather
+/// than passing vacuously.
 fn run_shacl(
     repo: &Repository,
     source: &KindSource,
@@ -145,30 +145,12 @@ fn run_shacl(
     if shapes.bundles.is_empty() {
         return Ok(None);
     }
-    let dataset = super::shapes::kind_dataset(repo, &shapes)?;
-    let request = atomic_shacl::ValidationRequest {
-        profile: atomic_shacl::Profile::Kind,
-        shape: None,
-        node: None,
-        custom: shapes.bundles,
-    };
-    let output =
-        atomic_shacl::validate_ntriples(&dataset.ntriples, &dataset.snapshot_identity, &request)
-            .map_err(|e| CliError::ShaclError(e.to_string()))?;
-
-    let mut diagnostics = output.diagnostics;
-    if !dataset.missing.is_empty() {
-        diagnostics.push(format!(
-            "{} kind instance(s) have no projected knowledge-graph node: {}",
-            dataset.missing.len(),
-            dataset.missing.join(", ")
-        ));
-    }
+    let output = super::shapes::validate_kind_shapes(repo, shapes, None, None)?;
     Ok(Some(ShaclResult {
-        conforms: output.conforms && dataset.missing.is_empty(),
+        conforms: output.conforms,
         profile: "kind".into(),
         snapshot_identity: output.snapshot_identity,
-        diagnostics,
+        diagnostics: output.diagnostics,
         results: output.results,
     }))
 }
@@ -228,9 +210,17 @@ fn print_shacl(shacl: &ShaclResult) {
             .and_then(|v| v.as_str())
             .unwrap_or("?");
         let message = result
-            .get("result_message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("does not conform");
+            .get("result_messages")
+            .and_then(|v| v.as_array())
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|m| m.get("value").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "does not conform".to_string());
         let path = result
             .get("result_path")
             .and_then(|v| v.as_str())
@@ -239,13 +229,69 @@ fn print_shacl(shacl: &ShaclResult) {
             "  {} {}: {}{}",
             error("✗"),
             display_text(focus),
-            display_text(message),
+            display_text(&message),
             if path.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", display_text(path))
             }
         );
+    }
+    for diagnostic in &shacl.diagnostics {
+        println!("  {} {}", error("✗"), display_text(diagnostic));
+    }
+}
+
+fn print_kind_entry(kind: &KindReport) {
+    let mark_ok = success("✓");
+    let mark_bad = error("✗");
+    match kind.status {
+        KindReportStatus::Registered => {
+            let edges = if kind.edges.is_empty() {
+                "no edges".to_string()
+            } else {
+                format!("edges {}", kind.edges.join(", "))
+            };
+            let bad = kind.instances.iter().filter(|i| !i.conforms).count();
+            let instances = match (kind.instance_count, bad) {
+                (0, _) => "no instances".to_string(),
+                (n, 0) => format!("{} conform", plural(n, "instance", "instances")),
+                (n, bad) => format!(
+                    "{} of {} do not conform",
+                    bad,
+                    plural(n, "instance", "instances")
+                ),
+            };
+            let fields = plural(kind.field_count, "field", "fields");
+            println!(
+                "{mark_ok} {}: {fields}, {edges}; {instances}",
+                display_text(&kind.name)
+            );
+            for instance in &kind.instances {
+                for v in &instance.violations {
+                    let at = v
+                        .field
+                        .as_deref()
+                        .map(|f| format!("{}: ", display_text(f)))
+                        .unwrap_or_default();
+                    println!(
+                        "{mark_bad} {}: {at}{}",
+                        display_text(&display_path(&instance.path)),
+                        display_text(&v.message)
+                    );
+                }
+            }
+        }
+        KindReportStatus::Invalid | KindReportStatus::Conflicted => {
+            for p in &kind.spec_problems {
+                println!(
+                    "{mark_bad} {}: {}",
+                    display_text(&display_path(&kind.def_path)),
+                    display_text(p)
+                );
+            }
+            println!("  ({} stays unregistered)", display_text(&kind.name));
+        }
     }
 }
 
@@ -255,50 +301,7 @@ fn print_report(report: &KindValidationReport, shacl: Option<&ShaclResult>) {
     let mark_ok = success("✓");
     let mark_bad = error("✗");
     for kind in &report.kinds {
-        match kind.status {
-            KindReportStatus::Registered => {
-                let edges = if kind.edges.is_empty() {
-                    "no edges".to_string()
-                } else {
-                    format!("edges {}", kind.edges.join(", "))
-                };
-                let bad = kind.instances.iter().filter(|i| !i.conforms).count();
-                let instances = match (kind.instance_count, bad) {
-                    (0, _) => "no instances".to_string(),
-                    (n, 0) => format!("{} conform", plural(n, "instance", "instances")),
-                    (n, bad) => format!("{} of {}", bad, plural(n, "instance", "instances")),
-                };
-                let fields = plural(kind.field_count, "field", "fields");
-                println!(
-                    "{mark_ok} {}: {fields}, {edges}; {instances}",
-                    display_text(&kind.name)
-                );
-                for instance in &kind.instances {
-                    for v in &instance.violations {
-                        let at = v
-                            .field
-                            .as_deref()
-                            .map(|f| format!("{}: ", display_text(f)))
-                            .unwrap_or_default();
-                        println!(
-                            "{mark_bad} {}: {at}{}",
-                            display_text(&display_path(&instance.path)),
-                            display_text(&v.message)
-                        );
-                    }
-                }
-            }
-            KindReportStatus::Invalid | KindReportStatus::Conflicted => {
-                for p in &kind.spec_problems {
-                    println!(
-                        "{mark_bad} {}: {}",
-                        display_text(&display_path(&kind.def_path)),
-                        display_text(p)
-                    );
-                }
-                println!("  ({} stays unregistered)", display_text(&kind.name));
-            }
-        }
+        print_kind_entry(kind);
     }
 
     // The definition-level problem was printed problem by problem above.

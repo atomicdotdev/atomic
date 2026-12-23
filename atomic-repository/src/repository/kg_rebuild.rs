@@ -204,13 +204,13 @@ fn vault_graphs(
 
 /// A vault held in memory, read the way the vault tables are, so the
 /// projection that reads the tables reads it unchanged.
-struct SuppliedVault {
+pub(super) struct SuppliedVault {
     entries: BTreeMap<String, VaultEntry>,
     manifest: VaultManifest,
 }
 
 impl SuppliedVault {
-    fn new(rows: &[(String, VaultEntry)]) -> Result<Self, RepositoryError> {
+    pub(super) fn new(rows: &[(String, VaultEntry)]) -> Result<Self, RepositoryError> {
         let mut entries = BTreeMap::new();
         for (path, entry) in rows {
             if entries.insert(path.clone(), entry.clone()).is_some() {
@@ -248,6 +248,28 @@ impl SuppliedVault {
                 });
         }
         Ok(Self { entries, manifest })
+    }
+
+    /// Supplement intent summaries from `stored` only for intents whose
+    /// `vault_path` is present in this supplied vault and not already claimed
+    /// by frontmatter in this vault. Keeps resolution strictly closed to the
+    /// supplied file set while still recognizing legacy manifest-only intents.
+    pub(super) fn with_manifest_for_present_paths(mut self, stored: &VaultManifest) -> Self {
+        for (key, summary) in &stored.intents {
+            if self.entries.contains_key(&summary.vault_path)
+                && !self
+                    .manifest
+                    .intents
+                    .values()
+                    .any(|existing| existing.vault_path == summary.vault_path)
+            {
+                self.manifest
+                    .intents
+                    .entry(key.clone())
+                    .or_insert_with(|| summary.clone());
+            }
+        }
+        self
     }
 }
 

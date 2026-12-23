@@ -830,12 +830,36 @@ fn query_validate_kind_profile_runs_the_generated_shapes() {
     let report = f.json(&["query", "validate", "--profile", "kind", "--format", "json"]);
     assert_eq!(report["profile"], "kind", "{report:#}");
     assert_eq!(report["conforms"], true, "{report:#}");
+    let coverage = report["target_coverage"]
+        .as_array()
+        .expect("target_coverage array");
+    assert_eq!(
+        coverage.len(),
+        1,
+        "only the generated adr shape should run (no leaked projection shapes): {report:#}"
+    );
     assert!(
-        report["target_coverage"]
-            .as_array()
-            .is_some_and(|coverage| !coverage.is_empty()),
+        coverage[0]["shape"]
+            .as_str()
+            .is_some_and(|shape| shape.ends_with(":kind:adr")),
         "{report:#}"
     );
+    assert!(
+        coverage[0]["evaluated"]
+            .as_u64()
+            .is_some_and(|evaluated| evaluated >= 2),
+        "{report:#}"
+    );
+}
+
+fn constraint_components(report: &Value) -> Vec<String> {
+    report["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .filter_map(|r| r["source_constraint_component"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The kind profile is the same closed gate as `kind validate`: an instance
@@ -856,4 +880,65 @@ fn query_validate_kind_profile_rejects_a_broken_instance() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["profile"], "kind", "{report:#}");
     assert_eq!(report["conforms"], false, "{report:#}");
+    let components = constraint_components(&report);
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#ClosedConstraintComponent")),
+        "expected ClosedConstraintComponent for bogus field: {report:#}"
+    );
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#InConstraintComponent")),
+        "expected InConstraintComponent for out-of-enum status: {report:#}"
+    );
+}
+
+/// An instance with only an undeclared field fails with `ClosedConstraintComponent`,
+/// and an instance whose frontmatter `uid` differs from its filename fails with
+/// `SPARQLConstraintComponent`.
+#[test]
+fn query_validate_kind_profile_catches_undeclared_field_only_and_uid_mismatch() {
+    let (f, _first, _second) = adr_fixture();
+    let undeclared = f
+        .root()
+        .join(".vault/kinds/adr/01M85C09EPAVHNW5WW5A56K0CE.md");
+    fs::write(
+        &undeclared,
+        "---\nuid: 01M85C09EPAVHNW5WW5A56K0CE\ntitle: Extra only\nstatus: accepted\nextra: surprise\n---\nValid body.\n",
+    )
+    .unwrap();
+    let out = f.run(&["query", "validate", "--profile", "kind", "--format", "json"]);
+    assert!(!out.status.success(), "undeclared field must fail the gate");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["conforms"], false, "{report:#}");
+    let components = constraint_components(&report);
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#ClosedConstraintComponent")),
+        "expected ClosedConstraintComponent: {report:#}"
+    );
+    fs::remove_file(&undeclared).unwrap();
+
+    let mismatched = f
+        .root()
+        .join(".vault/kinds/adr/01M85C09EPAVHNW5WW5A56K0CF.md");
+    fs::write(
+        &mismatched,
+        "---\nuid: 01M85C09EPAVHNW5WW5A56K0CG\ntitle: Wrong uid\nstatus: accepted\n---\nValid body.\n",
+    )
+    .unwrap();
+    let out = f.run(&["query", "validate", "--profile", "kind", "--format", "json"]);
+    assert!(!out.status.success(), "uid mismatch must fail the gate");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["conforms"], false, "{report:#}");
+    let components = constraint_components(&report);
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#SPARQLConstraintComponent")),
+        "expected SPARQLConstraintComponent for uid mismatch: {report:#}"
+    );
 }

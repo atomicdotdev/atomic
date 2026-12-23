@@ -165,8 +165,9 @@ pub fn validate_ntriples(
         iri: "https://atomic.dev/ns/shapes/projection/1.0.0".into(),
         turtle: PROJECTION_SHAPES.into(),
     }];
-    // Review uses source-backed evidence paths, not legacy plan shortcuts.
-    if request.profile == Profile::Review {
+    // Review uses source-backed evidence paths, not legacy plan shortcuts;
+    // Kind runs only the generated kind shapes supplied in `request.custom`.
+    if matches!(request.profile, Profile::Review | Profile::Kind) {
         bundles.clear();
     }
     if request.profile == Profile::Publication {

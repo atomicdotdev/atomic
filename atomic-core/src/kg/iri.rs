@@ -140,6 +140,13 @@ pub fn is_kind_class(iri: &str) -> bool {
     parse_kind_class(iri).is_ok()
 }
 
+/// Whether `iri` is an asserted class accepted by the knowledge graph:
+/// either a canonical workflow ontology class or a project-scoped custom kind
+/// extension class.
+pub fn is_asserted_class(iri: &str) -> bool {
+    super::ontology::Class::from_iri(iri).is_some() || is_kind_class(iri)
+}
+
 pub fn mint_identity(project: &ProjectId, name_or_did: &str) -> String {
     if name_or_did.starts_with("did:atomic:") {
         name_or_did.to_owned()
@@ -301,5 +308,17 @@ mod tests {
         assert!(!is_kind_class(
             &mint_intent(&project, "01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap()
         ));
+    }
+
+    #[test]
+    fn asserted_class_accepts_canonical_and_kind_classes_only() {
+        let project = ProjectId::generate();
+        assert!(is_asserted_class(crate::kg::ontology::Class::Concept.iri()));
+        assert!(is_asserted_class(&mint_kind_class(&project, "adr")));
+        assert!(!is_asserted_class("https://example.com/ns#Unknown"));
+        assert!(!is_asserted_class(&mint_concept(
+            &project,
+            "adr.01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        )));
     }
 }

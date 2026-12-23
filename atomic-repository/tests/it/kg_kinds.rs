@@ -801,6 +801,12 @@ fields:
         metadata["edges"],
         serde_json::json!(["implements", "mentioned", "tracks"])
     );
+    assert_eq!(
+        metadata["kind_edges"],
+        serde_json::json!(["implements", "mentioned", "tracks"])
+    );
+    assert!(metadata.get("kind_edge").is_none());
+    assert!(metadata.get("kind_field").is_none());
 
     let memory = iri::mint_memory(&repo.project_id().unwrap(), "notes");
     let memory = edges_between(&repo, &id, &memory);
@@ -808,6 +814,9 @@ fields:
     let metadata = memory[0].metadata.as_ref().unwrap();
     assert_eq!(metadata["fields"], serde_json::json!(["notes"]));
     assert_eq!(metadata["edges"], serde_json::json!(["@body", "cites"]));
+    assert_eq!(metadata["kind_edges"], serde_json::json!(["cites"]));
+    assert!(metadata.get("kind_edge").is_none());
+    assert!(metadata.get("kind_field").is_none());
     assert_eq!(
         metadata["derived_from_vault_path"],
         instance_path("plan", K1).as_str()
@@ -1790,6 +1799,272 @@ fn instances_are_searchable_by_title_uid_and_kind_name() {
     );
     assert!(search("ab").is_empty(), "shorter than the tokenizer keeps");
     assert!(search("test").is_empty(), "a stop word");
+}
+
+// ── Review regression coverage ──────────────────────────────────
+
+#[test]
+fn workflow_snapshot_of_vault_entries_preserves_kind_extension_class() {
+    let (_dir, repo) = kind_repo();
+    let entries = vec![
+        (
+            hub_path("adr"),
+            atomic_repository::vault_entry_for_file(&hub_path("adr"), ADR_SPEC, ""),
+        ),
+        (
+            instance_path("adr", K1),
+            atomic_repository::vault_entry_for_file(&instance_path("adr", K1), &adr(K1, ""), ""),
+        ),
+    ];
+
+    let snapshot = repo.workflow_snapshot_of_vault_entries(&entries).unwrap();
+    let project = repo.project_id().unwrap();
+    let id = concept(&repo, &format!("adr.{K1}"));
+    let kind_class = iri::mint_kind_class(&project, "adr");
+    let instance = snapshot
+        .nodes
+        .iter()
+        .find(|n| n.id == id)
+        .expect("custom kind instance in overlay snapshot");
+    assert_eq!(instance.types, [Class::Concept.iri(), kind_class.as_str()]);
+    assert_eq!(meta(instance, "kind_class"), kind_class.as_str());
+    assert_eq!(meta(instance, "kind_uid"), K1);
+}
+
+#[test]
+fn kind_kg_graph_with_only_includes_cross_kind_target_extension_class() {
+    const ADR_WITH_RFC: &str = "\
+---
+name: adr
+specVersion: 1
+fields:
+  status:
+    type: enum
+    values: [proposed, accepted]
+    required: true
+  implements_rfc:
+    type: ref
+    target: [rfc]
+    edge: implementsRfc
+---
+";
+    let (dir, repo) = kind_repo();
+    write_vault(&repo, &hub_path("adr"), ADR_WITH_RFC);
+    write_vault(&repo, &hub_path("rfc"), RFC_SPEC);
+    write_vault(&repo, &instance_path("rfc", K2), rfc(K2, ""));
+    write_vault(
+        &repo,
+        &instance_path("adr", K1),
+        adr(K1, &format!("implements_rfc: {K2}\n")),
+    );
+    // Do NOT call sync(&repo): working-copy files are uningested.
+
+    let project = repo.project_id().unwrap();
+    let adr_id = concept(&repo, &format!("adr.{K1}"));
+    let rfc_id = concept(&repo, &format!("rfc.{K2}"));
+    let adr_class = iri::mint_kind_class(&project, "adr");
+    let rfc_class = iri::mint_kind_class(&project, "rfc");
+
+    let (nodes, edges) = repo
+        .kind_kg_graph(&KindSource::WorkingCopy, Some("adr"))
+        .unwrap();
+    let adr_node = nodes
+        .iter()
+        .find(|n| n.id == adr_id)
+        .expect("selected adr node");
+    assert_eq!(adr_node.types, [Class::Concept.iri(), adr_class.as_str()]);
+
+    let rfc_nodes: Vec<&KgNode> = nodes.iter().filter(|n| n.id == rfc_id).collect();
+    assert_eq!(
+        rfc_nodes.len(),
+        1,
+        "rfc target node must be deduplicated without a stub duplicate"
+    );
+    assert_eq!(
+        rfc_nodes[0].types,
+        [Class::Concept.iri(), rfc_class.as_str()]
+    );
+    assert_eq!(meta(rfc_nodes[0], "kind_class"), rfc_class.as_str());
+
+    let edge = edges
+        .iter()
+        .find(|e| e.from_id == adr_id && e.to_id == rfc_id && e.kind == P::References)
+        .expect("cross-kind reference edge");
+    assert_eq!(
+        edge.metadata.as_ref().unwrap()["kind_edges"],
+        serde_json::json!(["implementsRfc"])
+    );
+
+    // Read-only repository handles must succeed without attempting writes.
+    drop(repo);
+    let readonly = Repository::open_readonly(dir.path()).unwrap();
+    let (ro_nodes, _) = readonly
+        .kind_kg_graph(&KindSource::WorkingCopy, Some("adr"))
+        .unwrap();
+    let ro_rfc = ro_nodes
+        .iter()
+        .find(|n| n.id == rfc_id)
+        .expect("rfc target on readonly handle");
+    assert_eq!(ro_rfc.types, [Class::Concept.iri(), rfc_class.as_str()]);
+}
+
+#[test]
+fn kind_kg_graph_enforces_strict_view_closure() {
+    use atomic_core::change::ChangeHeader;
+    use atomic_repository::{RecordOptions, TrackingOptions};
+
+    let (_dir, mut repo) = kind_repo();
+    let wc = repo.require_working_copy_id().unwrap();
+    let record_paths = |repo: &Repository, paths: &[String], msg: &str| {
+        for rel in paths {
+            repo.add(wc, format!(".vault/{rel}"), TrackingOptions::default())
+                .unwrap();
+        }
+        repo.record(wc, ChangeHeader::new(msg), RecordOptions::default())
+            .unwrap();
+    };
+
+    // Base definitions on main.
+    write_vault(&repo, &hub_path("adr"), ADR_SPEC);
+    write_vault(&repo, &hub_path("rfc"), RFC_SPEC);
+    record_paths(&repo, &[hub_path("adr"), hub_path("rfc")], "add kind specs");
+
+    // Two sibling views forked from the initial view.
+    let base_view = repo.current_view().to_string();
+    repo.create_view_from("view-targets", &base_view).unwrap();
+    repo.create_view_from("view-ref", &base_view).unwrap();
+
+    // Record an rfc on `view-ref` referencing targets that do not exist in
+    // `view-ref` (they will only exist in `view-targets`, the working copy,
+    // and the ambient vault index).
+    repo.switch_view(wc, "view-ref").unwrap();
+    write_vault(
+        &repo,
+        &instance_path("rfc", K3),
+        format!(
+            "---\nuid: {K3}\ntitle: Cross-view ref\ndecidedBy: {K1}\nintent: {INTENT_UID}\n---\nSee [[notes]].\n"
+        ),
+    );
+    record_paths(&repo, &[instance_path("rfc", K3)], "add rfc on view-ref");
+
+    // Record the targets on sibling `view-targets` and ingest them into the
+    // ambient index while leaving `view-targets` checked out on disk.
+    repo.switch_view(wc, "view-targets").unwrap();
+    write_vault(&repo, &instance_path("adr", K1), adr(K1, ""));
+    write_vault(&repo, INTENT_PATH, labelled_intent("storage"));
+    write_vault(&repo, MEMORY_PATH, labelled_memory("mem"));
+    record_paths(
+        &repo,
+        &[
+            instance_path("adr", K1),
+            INTENT_PATH.to_string(),
+            MEMORY_PATH.to_string(),
+        ],
+        "add targets on view-targets",
+    );
+    sync(&repo);
+
+    let rfc_id = concept(&repo, &format!("rfc.{K3}"));
+    let adr_id = concept(&repo, &format!("adr.{K1}"));
+    let intent_id = intent_iri(&repo);
+    let memory_id = iri::mint_memory(&repo.project_id().unwrap(), "notes");
+
+    let (nodes, edges) = repo
+        .kind_kg_graph(&KindSource::View("view-ref".into()), None)
+        .unwrap();
+    assert!(nodes.iter().any(|n| n.id == rfc_id), "rfc node projected");
+    assert!(
+        !edges.iter().any(|e| e.from_id == rfc_id && e.to_id == adr_id),
+        "must not resolve adr from another view / ambient index"
+    );
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.from_id == rfc_id && e.to_id == intent_id),
+        "must not resolve intent from another view / ambient index"
+    );
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.from_id == rfc_id && e.to_id == memory_id),
+        "must not resolve memory from another view / ambient index"
+    );
+    let finding = nodes
+        .iter()
+        .find(|n| {
+            n.has_type(Class::Finding)
+                && meta(n, "finding_code") == "KindViolation"
+                && meta(n, "derived_from_vault_path") == instance_path("rfc", K3).as_str()
+        })
+        .expect("unresolved cross-view refs produce a KindViolation finding");
+    assert_eq!(
+        meta(finding, "violation_codes"),
+        &serde_json::json!(["UNRESOLVED_REF"])
+    );
+}
+
+#[test]
+fn project_kind_instance_records_frontmatter_uid_undeclared_and_invalid_fields() {
+    let (_dir, repo) = kind_repo();
+    write_vault(&repo, &hub_path("adr"), ADR_SPEC);
+    // K1: frontmatter uid differs from filename, plus undeclared fields (and a null undeclared).
+    write_vault(
+        &repo,
+        &instance_path("adr", K1),
+        format!(
+            "---\nuid: {K2}\nstatus: accepted\nowner: alice\nz_extra: 42\nnull_extra: null\n---\nbody\n"
+        ),
+    );
+    // K2: null frontmatter uid (kind_uid omitted) + non-scalar declared field.
+    write_vault(
+        &repo,
+        &instance_path("adr", K2),
+        "---\nuid: null\nstatus: accepted\ntags:\n  - nested: 1\n---\nbody\n",
+    );
+    // K3: non-scalar uid + non-scalar declared field.
+    write_vault(
+        &repo,
+        &instance_path("adr", K3),
+        "---\nuid:\n  - 1\n  - 2\nstatus:\n  bad: true\n---\nbody\n",
+    );
+    sync(&repo);
+
+    let n1 = node(&repo, &concept(&repo, &format!("adr.{K1}"))).expect("K1");
+    assert_eq!(meta(&n1, "uid"), K1, "uid preserves filename stem");
+    assert_eq!(
+        meta(&n1, "kind_uid"),
+        K2,
+        "kind_uid comes from frontmatter uid, not filename"
+    );
+    assert_eq!(
+        meta(&n1, "kind_undeclared_fields"),
+        &serde_json::json!(["owner", "z_extra"])
+    );
+    assert!(meta(&n1, "field.owner").is_null());
+    assert!(meta(&n1, "field.z_extra").is_null());
+    assert!(meta(&n1, "kind_invalid_fields").is_null());
+
+    let n2 = node(&repo, &concept(&repo, &format!("adr.{K2}"))).expect("K2");
+    assert_eq!(meta(&n2, "uid"), K2);
+    assert!(
+        meta(&n2, "kind_uid").is_null(),
+        "null frontmatter uid omits kind_uid so SHACL triggers MinCount"
+    );
+    assert!(meta(&n2, "field.tags").is_null());
+    assert_eq!(
+        meta(&n2, "kind_invalid_fields"),
+        &serde_json::json!(["tags"])
+    );
+    assert!(meta(&n2, "kind_undeclared_fields").is_null());
+
+    let n3 = node(&repo, &concept(&repo, &format!("adr.{K3}"))).expect("K3");
+    assert_eq!(meta(&n3, "uid"), K3);
+    assert!(meta(&n3, "kind_uid").is_null());
+    assert_eq!(
+        meta(&n3, "kind_invalid_fields"),
+        &serde_json::json!(["status", "uid"])
+    );
+    assert!(meta(&n3, "kind_undeclared_fields").is_null());
 }
 
 // ── Plain repositories ──────────────────────────────────────────

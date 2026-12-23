@@ -1121,3 +1121,69 @@ fn the_skill_doc_intent_ref_example_resolves() {
         assert_eq!(created["written"], true, "{created}");
     }
 }
+
+/// Single-kind validation projects cross-kind ref targets so `vault kind validate adr`
+/// conforms when an ADR references an RFC; failing human output prints both
+/// `"do not conform"` and the real SHACL violation message.
+#[test]
+fn validate_single_kind_cross_ref_conforms_and_human_output_shows_shacl_messages() {
+    let f = Fixture::new();
+    f.write_definition(
+        "rfc",
+        "---\nname: rfc\nspecVersion: 1\ntitle: Request for Comments\nfields:\n  status:\n    type: enum\n    values: [draft, accepted]\n    default: draft\n    required: true\n---\n",
+    );
+    f.write_definition(
+        "adr",
+        "---\nname: adr\nspecVersion: 1\ntitle: Architecture Decision Record\nfields:\n  status:\n    type: enum\n    values: [proposed, accepted]\n    default: proposed\n    required: true\n  implements_rfc:\n    type: ref\n    target: [rfc]\n    edge: implements_rfc\n---\n",
+    );
+
+    let rfc: serde_json::Value =
+        serde_json::from_str(&f.ok(&["vault", "new", "rfc", "--title", "RFC 1", "--json"]))
+            .unwrap();
+    let rfc_uid = rfc["uid"].as_str().unwrap();
+    f.ok(&[
+        "vault",
+        "new",
+        "adr",
+        "--title",
+        "Adopt RFC 1",
+        "--set",
+        &format!("implements_rfc={rfc_uid}"),
+    ]);
+
+    // Single-kind filter: `adr` references `rfc`, and SHACL must still see the
+    // target `rfc` node's extension class so `vault kind validate adr` conforms.
+    let single_json: serde_json::Value =
+        serde_json::from_str(&f.ok(&["vault", "kind", "validate", "adr", "--json"])).unwrap();
+    assert_eq!(single_json["ok"], true, "{single_json:#}");
+    assert_eq!(single_json["shacl"]["conforms"], true, "{single_json:#}");
+    let single_text = f.ok(&["vault", "kind", "validate", "adr"]);
+    assert!(
+        single_text.contains("SHACL kind profile: conforms"),
+        "{single_text}"
+    );
+
+    // Introduce an ADR instance whose frontmatter uid mismatches its filename
+    // so both the field-level report and the SHACL SPARQL constraint fail.
+    let bad_uid = "01JD8ZK3M6W2Q4V7X9B5N1C3V1";
+    let wrong_uid = "01JD8ZK3M6W2Q4V7X9B5N1C3V2";
+    fs::write(
+        f.kind_dir("adr").join(format!("{bad_uid}.md")),
+        format!("---\nuid: {wrong_uid}\ntitle: Mismatched\nstatus: accepted\n---\nBody.\n"),
+    )
+    .unwrap();
+
+    let failed = f.fails(&["vault", "kind", "validate", "adr"], 2);
+    assert!(
+        failed.contains("1 of 2 instances do not conform"),
+        "{failed}"
+    );
+    assert!(
+        failed.contains("uid must equal the instance's concept suffix"),
+        "expected actual SHACL result_messages value, got:\n{failed}"
+    );
+    assert!(
+        !failed.contains(": does not conform"),
+        "should not fall back to generic 'does not conform' when result_messages is present:\n{failed}"
+    );
+}

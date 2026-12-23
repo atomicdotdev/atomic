@@ -76,13 +76,13 @@ pub(crate) fn kind_shapes(
 /// lists instances the source tracks but the projection cannot express (an
 /// unresolved name conflict, a definition that does not register): the gate
 /// fails closed rather than passing vacuously.
-pub(crate) struct KindDataset {
-    pub ntriples: String,
-    pub snapshot_identity: String,
-    pub missing: Vec<String>,
+struct KindDataset {
+    ntriples: String,
+    snapshot_identity: String,
+    missing: Vec<String>,
 }
 
-pub(crate) fn kind_dataset(repo: &Repository, shapes: &KindShapes) -> CliResult<KindDataset> {
+fn kind_dataset(repo: &Repository, shapes: &KindShapes) -> CliResult<KindDataset> {
     let (nodes, edges) = repo
         .kind_kg_graph(&shapes.source, shapes.only.as_deref())
         .map_err(CliError::Repository)?;
@@ -110,4 +110,35 @@ pub(crate) fn kind_dataset(repo: &Repository, shapes: &KindShapes) -> CliResult<
         snapshot_identity,
         missing,
     })
+}
+
+/// Project the selected kind source and validate it against `shapes`.
+///
+/// Any tracked instance that failed to project into the RDF dataset fails the
+/// report closed with a diagnostic naming the missing instances.
+pub(crate) fn validate_kind_shapes(
+    repo: &Repository,
+    shapes: KindShapes,
+    shape: Option<String>,
+    node: Option<String>,
+) -> CliResult<atomic_shacl::ValidationOutput> {
+    let dataset = kind_dataset(repo, &shapes)?;
+    let request = atomic_shacl::ValidationRequest {
+        profile: atomic_shacl::Profile::Kind,
+        shape,
+        node,
+        custom: shapes.bundles,
+    };
+    let mut report =
+        atomic_shacl::validate_ntriples(&dataset.ntriples, &dataset.snapshot_identity, &request)
+            .map_err(|error| CliError::ShaclError(error.to_string()))?;
+    if !dataset.missing.is_empty() {
+        report.conforms = false;
+        report.diagnostics.push(format!(
+            "{} kind instance(s) have no projected knowledge-graph node: {}",
+            dataset.missing.len(),
+            dataset.missing.join(", ")
+        ));
+    }
+    Ok(report)
 }

@@ -77,21 +77,28 @@ instances.
 
 | Spec construct | SHACL |
 |---|---|
-| `uid` | `sh:minCount 1`, `sh:pattern` ULID, SPARQL suffix check |
+| `uid` | `sh:minCount 1`, `sh:maxCount 1`, `sh:datatype xsd:string`, `sh:pattern` ULID, SPARQL suffix check |
 | scalar field | `sh:maxCount 1`, `sh:datatype` |
 | list field | no `sh:maxCount`, `sh:datatype` |
-| `enum` | `sh:in` |
+| `enum` | `sh:datatype xsd:string`, `sh:in` |
 | `required` | `sh:minCount 1` |
-| `ref` | `sh:nodeKind sh:IRI`, `sh:class` per target kind |
+| `ref` | `sh:nodeKind sh:IRI`, `sh:class` per target kind (`sh:or` for multiple targets) |
 | `body.required` | `sh:minCount 1` on `#body` |
-| conflict markers | SHACL-SPARQL `FILTER (CONTAINS(?body, "<<<<<<<"))` |
-| unknown field | `sh:closed true`, `sh:ignoredProperties (rdf:type)` |
+| conflict markers | line-anchored SHACL-SPARQL `FILTER (REGEX(STR(?body), "(^|\\n)(<<<<<<<|>>>>>>>)( |\\r?\\n|$)"))` on `#body`, paired with the pre-projection inert guard (files with conflict markers do not project, so the gate also fails closed on missing instances) |
+| unknown field | `sh:closed true`, `sh:ignoredProperties (rdf:type rdfs:label dcterms:description dcterms:created dcterms:modified atomic:references)` |
 | `default` | not emitted; defaults are write-time only |
 
-The five constructs PR #278 found RDF-invisible are closed as follows:
-cardinality (`sh:maxCount`), `uid == filename` (SPARQL), ULID validity
-(`sh:pattern`), conflict markers (SPARQL), and enum-on-non-string
-(`sh:datatype xsd:string` + `sh:in`).
+The constructs closed directly in the generated shapes
+(`atomic-shacl/tests/kind_shapes.rs` pins the `shape_for` contract, while
+`atomic-cli/tests/it/kind_shacl_mapping_test.rs` remains the historical
+SHACL-Core baseline comparison) are: multi-value cardinality (`sh:maxCount`),
+`uid == filename` (SPARQL suffix check), ULID validity (`sh:pattern`), conflict
+markers (line-anchored SPARQL `REGEX`, alongside the pre-projection inert
+guard), and enum-on-non-string (`sh:datatype xsd:string` + `sh:in`). One
+YAML-shape distinction remains invisible to RDF because single triples have no
+list wrapper: distinguishing a 1-element list from a scalar on a scalar or list
+field. `validate_instance` still complements SHACL for that syntax-level check
+during `vault new` and in the field-level report.
 
 ## Decision 3 — View semantics
 
@@ -146,8 +153,12 @@ per-path projection is the recommended fix and is not implemented here.
 - Custom kinds are queryable and validatable in RDF without new workflow
   ontology terms.
 - `kind validate` and `query validate --profile kind` share one validator.
-- The hand-written validator cannot drift from SHACL silently: the mapping
-  tests pin the five closed constructs and the gate runs SHACL.
+- The hand-written validator cannot drift from SHACL silently:
+  `atomic-shacl/tests/kind_shapes.rs` pins the generated `shape_for` contract
+  (while `atomic-cli/tests/it/kind_shacl_mapping_test.rs` preserves the
+  historical SHACL-Core baseline comparison), the gate runs SHACL, and
+  `validate_instance` complements SHACL for syntax-only checks such as
+  distinguishing a 1-element list from a scalar.
 - Extension IRIs are project-scoped; two repositories cannot collide.
 - The ambient KG remains repository-wide for vault rows. This is a known
   limitation of dev's vault projection, not a kind-specific one.

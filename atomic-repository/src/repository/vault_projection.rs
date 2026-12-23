@@ -4,7 +4,7 @@ use super::kinds::{KindDefinition, KindPath, KindStatus};
 use super::*;
 use atomic_canonical::kind_spec::{
     has_conflict_markers, is_valid_kind_name, is_valid_ulid, validate_instance, BaseType, KindSpec,
-    RefResolver,
+    RefResolver, ResolvedRef,
 };
 use atomic_core::pristine::{VaultEntry, VaultEntryType, VaultTxnT};
 use atomic_core::{
@@ -17,7 +17,9 @@ use atomic_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) struct VaultProjection {
+const SYSTEM_KEYS: [&str; 4] = ["entry_type", "content_hash", "created_at", "updated_at"];
+
+pub(super) struct VaultProjection {
     project: ProjectId,
     // Canonical IRIs are exact identities. Only historical aliases may fold
     // case, and a collision must stay unresolved rather than pick a winner.
@@ -278,43 +280,8 @@ impl VaultProjection {
         Ok(context)
     }
 
-    /// Add kind rows read from the validation source, so a row that has not
-    /// been ingested into the index yet still projects. The index projection
-    /// already covers ingested rows; this only fills the gaps a working-copy
-    /// or view read can have. See ADR 0001 decision 2.
-    pub(super) fn add_rows(&mut self, rows: &[(String, VaultEntry)]) {
-        // Definitions first, so an instance can resolve its spec in the same
-        // pass. A row that is not a kind definition or instance is ignored.
-        for (path, entry) in rows {
-            if let Some(KindPath::Definition { kind }) = KindPath::classify(path) {
-                self.kinds
-                    .insert(kind.clone(), KindDefinition::from_stored(&kind, entry));
-            }
-        }
-        for (path, entry) in rows {
-            let fm: serde_json::Value =
-                serde_json::from_str(&entry.frontmatter_json).unwrap_or_default();
-            let subject = match KindPath::classify(path) {
-                Some(KindPath::Definition { kind }) => {
-                    Some(iri::mint_concept(&self.project, &kind_hub_name(&kind)))
-                }
-                Some(KindPath::Instance { kind, uid })
-                    if self.kinds.get(&kind).is_some_and(|d| d.spec().is_some())
-                        && instance_is_projectable(entry, &fm) =>
-                {
-                    Some(iri::mint_concept(
-                        &self.project,
-                        &kind_instance_name(&kind, &uid),
-                    ))
-                }
-                _ => None,
-            };
-            let Some(subject) = subject else {
-                continue;
-            };
-            self.paths.insert(path.clone(), subject.clone());
-            self.subjects.insert(subject.clone(), (subject, C::Concept));
-        }
+    pub(super) fn subject_for_path(&self, path: &str) -> Option<&str> {
+        self.paths.get(path).map(String::as_str)
     }
 
     fn add_alias(&mut self, alias: String, target: (String, C)) {
@@ -825,7 +792,6 @@ impl VaultProjection {
         let mut metadata = serde_json::json!({
             "kind_name": spec.name,
             "kind_class": kind_class.clone(),
-            "kind_uid": uid,
             "uid": uid,
             "vault_path": path,
             "derived_from_vault_path": path,
@@ -835,19 +801,8 @@ impl VaultProjection {
         if !body.trim().is_empty() {
             metadata["kind_body"] = serde_json::json!(body.as_ref());
         }
-        for (name, field) in &spec.fields {
-            if field.field_type.base == BaseType::Ref {
-                continue;
-            }
-            let Some(value) = fm.get(name) else { continue };
-            let projectable = match value {
-                serde_json::Value::Array(items) => items.iter().all(is_scalar),
-                other => is_scalar(other),
-            };
-            if projectable {
-                metadata[format!("field.{name}")] = value.clone();
-            }
-        }
+        populate_kind_fields(&mut metadata, spec, &fm);
+
         let title = fm
             .get("title")
             .and_then(serde_json::Value::as_str)
@@ -863,48 +818,7 @@ impl VaultProjection {
             node = node.with_summary(title);
         }
 
-        // The hub's label is the definition's title when the definition is in
-        // this projection, so the label does not depend on which row was stored
-        // last. See ADR 0001 decision 3.
-        let hub_label = self
-            .kinds
-            .get(&spec.name)
-            .and_then(KindDefinition::spec)
-            .and_then(|definition| definition.title.as_deref())
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or(spec.name.as_str());
-        let hub = iri::mint_concept(&self.project, &kind_hub_name(&spec.name));
-        graph
-            .nodes
-            .push(KgNode::new(&hub, C::Concept, hub_label, "vault_reference"));
-        graph.edges.push(
-            KgEdge::new(subject, hub, P::References)
-                .with_metadata(serde_json::json!({"edges": ["@kind"]})),
-        );
-        for resolved in &report.resolved_refs {
-            let Some((target, class)) = self.subjects.get(&resolved.target_id) else {
-                continue;
-            };
-            // A ref field without an `edge` label is still a relation: the
-            // field name is the predicate the SHACL shape declares for it. The
-            // label only renames the KG edge. See ADR 0001 decision 1.
-            graph.nodes.push(KgNode::new(
-                target,
-                *class,
-                target.as_str(),
-                "vault_reference",
-            ));
-            graph
-                .edges
-                .push(KgEdge::new(subject, target, P::References).with_metadata(
-                    serde_json::json!({
-                        "fields": [resolved.field],
-                        "edges": [resolved.edge],
-                        "kind_edge": resolved.edge,
-                        "kind_field": resolved.field,
-                    }),
-                ));
-        }
+        self.project_kind_refs(graph, subject, spec, &report.resolved_refs);
 
         // A label that spells the instance's concept IRI collides with the
         // instance's own node. Record it rather than silently letting the label
@@ -955,6 +869,56 @@ impl VaultProjection {
             }
         }
         graph.nodes.push(node);
+    }
+
+    fn project_kind_refs(
+        &self,
+        graph: &mut KgSubgraph,
+        subject: &str,
+        spec: &KindSpec,
+        resolved_refs: &[ResolvedRef],
+    ) {
+        // The hub's label is the definition's title when the definition is in
+        // this projection, so the label does not depend on which row was stored
+        // last. See ADR 0001 decision 3.
+        let hub_label = self
+            .kinds
+            .get(&spec.name)
+            .and_then(KindDefinition::spec)
+            .and_then(|definition| definition.title.as_deref())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(spec.name.as_str());
+        let hub = iri::mint_concept(&self.project, &kind_hub_name(&spec.name));
+        graph
+            .nodes
+            .push(KgNode::new(&hub, C::Concept, hub_label, "vault_reference"));
+        graph.edges.push(
+            KgEdge::new(subject, hub, P::References)
+                .with_metadata(serde_json::json!({"edges": ["@kind"]})),
+        );
+        for resolved in resolved_refs {
+            let Some((target, class)) = self.subjects.get(&resolved.target_id) else {
+                continue;
+            };
+            // A ref field without an `edge` label is still a relation: the
+            // field name is the predicate the SHACL shape declares for it. The
+            // label only renames the KG edge. See ADR 0001 decision 1.
+            graph.nodes.push(KgNode::new(
+                target,
+                *class,
+                target.as_str(),
+                "vault_reference",
+            ));
+            graph
+                .edges
+                .push(KgEdge::new(subject, target, P::References).with_metadata(
+                    serde_json::json!({
+                        "fields": [resolved.field],
+                        "edges": [resolved.edge],
+                        "kind_edges": [resolved.edge],
+                    }),
+                ));
+        }
     }
 
     fn extract_signed_document(
@@ -1139,10 +1103,62 @@ fn is_scalar(value: &serde_json::Value) -> bool {
     )
 }
 
+/// Populate `kind_uid`, declared non-ref `field.<name>` entries, and
+/// `kind_undeclared_fields` / `kind_invalid_fields` diagnostics on an instance
+/// node's metadata object.
+fn populate_kind_fields(
+    metadata: &mut serde_json::Value,
+    spec: &KindSpec,
+    fm: &serde_json::Map<String, serde_json::Value>,
+) {
+    let mut invalid_fields = BTreeSet::<String>::new();
+    if let Some(uid_value) = fm.get("uid").filter(|value| !value.is_null()) {
+        if is_scalar(uid_value) {
+            metadata["kind_uid"] = uid_value.clone();
+        } else {
+            invalid_fields.insert("uid".to_owned());
+        }
+    }
+    for (name, field) in &spec.fields {
+        if field.field_type.base == BaseType::Ref {
+            continue;
+        }
+        let Some(value) = fm.get(name).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let projectable = match value {
+            serde_json::Value::Array(items) => items.iter().all(is_scalar),
+            other => is_scalar(other),
+        };
+        if projectable {
+            metadata[format!("field.{name}")] = value.clone();
+        } else {
+            invalid_fields.insert(name.clone());
+        }
+    }
+    let undeclared_fields: BTreeSet<String> = fm
+        .iter()
+        .filter(|(k, v)| {
+            !v.is_null()
+                && k.as_str() != "uid"
+                && k.as_str() != "title"
+                && !SYSTEM_KEYS.contains(&k.as_str())
+                && !spec.fields.contains_key(k.as_str())
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !undeclared_fields.is_empty() {
+        metadata["kind_undeclared_fields"] = serde_json::json!(undeclared_fields);
+    }
+    if !invalid_fields.is_empty() {
+        metadata["kind_invalid_fields"] = serde_json::json!(invalid_fields);
+    }
+}
+
 /// One edge per `(from, to, predicate)`, the identity the KG stores them under,
-/// with the `fields` and `edges` of every relation it stands for. Without this,
-/// two fields on one target would overwrite each other in write order. Stamps
-/// each edge's owner, as the built-in projections do.
+/// with the `fields`, `edges`, and `kind_edges` of every relation it stands
+/// for. Without this, two fields on one target would overwrite each other in
+/// write order. Stamps each edge's owner, as the built-in projections do.
 fn merge_kind_edges(edges: Vec<KgEdge>, path: &str) -> Vec<KgEdge> {
     let mut merged =
         BTreeMap::<(String, String, P), serde_json::Map<String, serde_json::Value>>::new();
@@ -1154,7 +1170,7 @@ fn merge_kind_edges(edges: Vec<KgEdge>, path: &str) -> Vec<KgEdge> {
             _ => serde_json::Map::new(),
         };
         for (name, value) in incoming {
-            if name == "fields" || name == "edges" {
+            if matches!(name.as_str(), "fields" | "edges" | "kind_edges") {
                 let mut labels = BTreeSet::new();
                 for list in [metadata.get(&name), Some(&value)].into_iter().flatten() {
                     labels.extend(
@@ -1184,7 +1200,7 @@ fn merge_kind_edges(edges: Vec<KgEdge>, path: &str) -> Vec<KgEdge> {
 /// row owns, or else the first stub, because a stub lands only while the id is
 /// free. A body that repeats a link pushes a node each time, and every vault write
 /// stores every row's nodes again, so copies would make one file tax every write.
-fn merge_kind_nodes(nodes: Vec<KgNode>) -> Vec<KgNode> {
+pub(super) fn merge_kind_nodes(nodes: Vec<KgNode>) -> Vec<KgNode> {
     let owned = |node: &KgNode| {
         node.metadata
             .as_ref()

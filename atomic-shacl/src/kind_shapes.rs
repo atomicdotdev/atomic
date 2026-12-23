@@ -12,6 +12,8 @@
 //! - relations are `<project>:kind:<kind>#<edge>`
 
 use atomic_canonical::kind_spec::{BaseType, FieldSpec, KindSpec};
+use atomic_core::kg::iri::{is_asserted_class, is_kind_class};
+use oxrdf::NamedNode;
 use std::fmt::Write as _;
 
 use crate::ValidationError;
@@ -31,10 +33,28 @@ fn target_class(project: &str, target: &str) -> String {
     }
 }
 
+fn validate_iri(iri: &str) -> Result<(), ValidationError> {
+    NamedNode::new(iri)
+        .map(|_| ())
+        .map_err(|error| ValidationError::Shapes(format!("invalid IRI `{iri}`: {error}")))
+}
+
 /// Turtle for one kind's shape. `project` is the base IRI
 /// `urn:atomic:project:<pid>` (no trailing `:`).
 pub fn shape_for(spec: &KindSpec, project: &str) -> Result<String, ValidationError> {
     let class = kind_class(project, &spec.name);
+    if !is_kind_class(&class) {
+        return Err(ValidationError::Shapes(format!(
+            "invalid kind class IRI `{class}`"
+        )));
+    }
+    validate_iri(&class)?;
+
+    let uid_predicate = format!("{class}#uid");
+    let body_predicate = format!("{class}#body");
+    validate_iri(&uid_predicate)?;
+    validate_iri(&body_predicate)?;
+
     let mut out = String::new();
     writeln!(out, "@prefix sh: <http://www.w3.org/ns/shacl#> .").unwrap();
     writeln!(out, "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .").unwrap();
@@ -59,7 +79,7 @@ pub fn shape_for(spec: &KindSpec, project: &str) -> Result<String, ValidationErr
     // uid: required, single-valued, ULID-shaped.
     writeln!(
         out,
-        "  sh:property [ sh:path <{class}#uid> ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern \"^[0-9A-HJKMNP-TV-Z]{{26}}$\" ] ;"
+        "  sh:property [ sh:path <{uid_predicate}> ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern \"^[0-9A-HJKMNP-TV-Z]{{26}}$\" ] ;"
     )
     .unwrap();
 
@@ -67,13 +87,13 @@ pub fn shape_for(spec: &KindSpec, project: &str) -> Result<String, ValidationErr
     if spec.body.required {
         writeln!(
             out,
-            "  sh:property [ sh:path <{class}#body> ; sh:minCount 1 ; sh:datatype xsd:string ] ;"
+            "  sh:property [ sh:path <{body_predicate}> ; sh:minCount 1 ; sh:datatype xsd:string ] ;"
         )
         .unwrap();
     } else {
         writeln!(
             out,
-            "  sh:property [ sh:path <{class}#body> ; sh:datatype xsd:string ] ;"
+            "  sh:property [ sh:path <{body_predicate}> ; sh:datatype xsd:string ] ;"
         )
         .unwrap();
     }
@@ -82,6 +102,7 @@ pub fn shape_for(spec: &KindSpec, project: &str) -> Result<String, ValidationErr
         // A ref's edge label is the predicate the projection emits; without one
         // the field name is the predicate. See ADR 0001 decision 1.
         let predicate = format!("{class}#{}", field.edge.as_deref().unwrap_or(name.as_str()));
+        validate_iri(&predicate)?;
         write_property(&mut out, &predicate, field, project)?;
     }
 
@@ -96,7 +117,7 @@ pub fn shape_for(spec: &KindSpec, project: &str) -> Result<String, ValidationErr
     writeln!(out, "    sh:select \"\"\"").unwrap();
     writeln!(
         out,
-        "      SELECT $this ?uid WHERE {{ $this <{class}#uid> ?uid . FILTER (STRAFTER(STR($this), \".\") != STR(?uid)) }}"
+        "      SELECT $this ?uid WHERE {{ $this <{uid_predicate}> ?uid . FILTER (STRAFTER(STR($this), \".\") != STR(?uid)) }}"
     )
     .unwrap();
     writeln!(out, "    \"\"\"").unwrap();
@@ -109,7 +130,7 @@ pub fn shape_for(spec: &KindSpec, project: &str) -> Result<String, ValidationErr
     writeln!(out, "    sh:select \"\"\"").unwrap();
     writeln!(
         out,
-        "      SELECT $this ?body WHERE {{ $this <{class}#body> ?body . FILTER (CONTAINS(STR(?body), \"<<<<<<<\")) }}"
+        "      SELECT $this ?body WHERE {{ $this <{body_predicate}> ?body . FILTER (REGEX(STR(?body), \"(^|\\\\n)(<<<<<<<|>>>>>>>)( |\\\\r?\\\\n|$)\")) }}"
     )
     .unwrap();
     writeln!(out, "    \"\"\"").unwrap();
@@ -137,8 +158,17 @@ fn write_property(
             let targets: Vec<String> = field
                 .target
                 .iter()
-                .map(|target| target_class(project, target))
-                .collect();
+                .map(|target| {
+                    let iri = target_class(project, target);
+                    validate_iri(&iri)?;
+                    if !is_asserted_class(&iri) {
+                        return Err(ValidationError::Shapes(format!(
+                            "invalid ref target class IRI `{iri}`"
+                        )));
+                    }
+                    Ok(iri)
+                })
+                .collect::<Result<_, ValidationError>>()?;
             match targets.as_slice() {
                 [] => {}
                 [one] => constraints.push(format!("sh:class <{one}>")),
@@ -171,5 +201,26 @@ fn write_property(
 }
 
 fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn escape_handles_turtle_control_and_quote_chars() {
+        assert_eq!(escape("a\\b\"c\nd\re\tf"), r#"a\\b\"c\nd\re\tf"#);
+    }
 }

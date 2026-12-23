@@ -63,7 +63,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(crate) fn vault_projection(&self) -> Result<VaultProjection, RepositoryError> {
+    fn vault_projection(&self) -> Result<VaultProjection, RepositoryError> {
         self.ensure_project_identity(MintReason::Upgrade)?;
         let hashes = self
             .change_store

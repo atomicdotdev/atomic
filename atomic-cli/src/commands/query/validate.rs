@@ -33,15 +33,21 @@ impl Command for Validate {
     fn run(&self) -> CliResult<()> {
         // Validation deliberately runs in the CLI process so neither the
         // daemon nor shared libraries acquire the SHACL engine's MSRV.
-        let root = find_repository_root()?;
-        let snapshot = crate::commands::rpc::workflow_snapshot(&root)?;
-        let dot_dir = Repository::canonical_dot_dir(&root).map_err(CliError::Repository)?;
-        let error = |error: atomic_shacl::ValidationError| CliError::ShaclError(error.to_string());
-
+        //
         // The kind profile is generated from the recorded kind registry, not
         // from `.atomic/shapes`. It shares the gate with `kind validate`.
         if self.profile == Profile::Kind {
             let repo = crate::commands::vault::kind::open_for_read()?;
+            if repo
+                .project_identity()
+                .map_err(CliError::Repository)?
+                .is_none()
+            {
+                return Err(CliError::InvalidArgument {
+                    message: "repository has no project identity; cannot validate custom kinds"
+                        .into(),
+                });
+            }
             let shapes = crate::commands::vault::kind::shapes::kind_shapes(
                 &repo,
                 &atomic_repository::KindSource::WorkingCopy,
@@ -52,29 +58,19 @@ impl Command for Validate {
                     message: "no registered kinds to validate".into(),
                 });
             }
-            let dataset = crate::commands::vault::kind::shapes::kind_dataset(&repo, &shapes)?;
-            let request = atomic_shacl::ValidationRequest {
-                profile: atomic_shacl::Profile::Kind,
-                shape: self.shape.clone(),
-                node: self.node.clone(),
-                custom: shapes.bundles,
-            };
-            let mut report = atomic_shacl::validate_ntriples(
-                &dataset.ntriples,
-                &dataset.snapshot_identity,
-                &request,
-            )
-            .map_err(error)?;
-            if !dataset.missing.is_empty() {
-                report.conforms = false;
-                report.diagnostics.push(format!(
-                    "{} kind instance(s) have no projected knowledge-graph node: {}",
-                    dataset.missing.len(),
-                    dataset.missing.join(", ")
-                ));
-            }
+            let report = crate::commands::vault::kind::shapes::validate_kind_shapes(
+                &repo,
+                shapes,
+                self.shape.clone(),
+                self.node.clone(),
+            )?;
             return self.print(report);
         }
+
+        let root = find_repository_root()?;
+        let snapshot = crate::commands::rpc::workflow_snapshot(&root)?;
+        let dot_dir = Repository::canonical_dot_dir(&root).map_err(CliError::Repository)?;
+        let error = |error: atomic_shacl::ValidationError| CliError::ShaclError(error.to_string());
 
         let data =
             atomic_shacl::snapshot_ntriples(&snapshot.nodes, &snapshot.edges).map_err(error)?;
@@ -143,7 +139,7 @@ impl Validate {
             Ok(())
         } else {
             Err(CliError::ShaclViolation {
-                count: report.results.len(),
+                count: report.results.len().max(1),
             })
         }
     }
