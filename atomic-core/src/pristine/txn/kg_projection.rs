@@ -36,6 +36,21 @@ fn serialization(error: impl std::fmt::Display) -> PristineError {
     }
 }
 
+/// Keep asserted classes identical across stored and in-memory projections.
+pub(super) fn validate_kg_node_classes(node: &KgNode) -> PristineResult<()> {
+    if node.types.is_empty()
+        || node.types.iter().any(|iri| {
+            crate::kg::ontology::Class::from_iri(iri).is_none()
+                && !crate::kg::iri::is_kind_class(iri)
+        })
+    {
+        return Err(serialization(
+            "node must have canonical or extension asserted classes",
+        ));
+    }
+    Ok(())
+}
+
 /// What a projection of the knowledge graph writes to and reads from.
 pub trait KgProjectionTxn: KgMutTxnT {
     /// Whether graph writes take effect here. A stale graph that is not being
@@ -252,16 +267,7 @@ impl KgTxnT for KgOverlay<'_> {
 
 impl KgMutTxnT for KgOverlay<'_> {
     fn upsert_kg_node(&mut self, node: &KgNode) -> PristineResult<()> {
-        if node.types.is_empty()
-            || node
-                .types
-                .iter()
-                .any(|iri| crate::kg::ontology::Class::from_iri(iri).is_none())
-        {
-            return Err(PristineError::Serialization {
-                message: "node must have canonical asserted classes".into(),
-            });
-        }
+        validate_kg_node_classes(node)?;
         self.nodes.insert(
             node.id.clone(),
             serde_json::to_vec(node).map_err(serialization)?,
