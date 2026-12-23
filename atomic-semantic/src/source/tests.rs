@@ -41,6 +41,27 @@ fn javascript_closure_bindings_only_shadow_in_their_lexical_scope() {
 }
 
 #[test]
+fn javascript_callback_var_shadows_outside_its_block() {
+    let source = "function load() { return 1; }\nexport function run() {\n  return () => {\n    if (true) { var load = () => 2; }\n    return load();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("scope.mjs", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["scope.mjs".into()], true);
+    assert!(graph.bind_calls(None).is_empty());
+}
+
+#[test]
+fn typescript_receiver_type_is_used_only_when_its_binding_is_visible() {
+    let source = "class Client { send() {} }\nexport function run(client: Client) {\n  return () => {\n    { const client = { send() {} }; client.send(); }\n    client.send();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("client.ts", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["client.ts".into()], true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].symbol.id, "client.ts#Client::send");
+    assert_eq!(calls[0].call.location.start_line, 5);
+}
+
+#[test]
 fn rust_module_candidates_use_repository_separators_on_every_host() {
     use crate::relationships::module_candidates;
     assert_eq!(
