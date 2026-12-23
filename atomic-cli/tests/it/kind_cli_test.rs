@@ -955,6 +955,33 @@ fn new_projects_against_the_definition_it_validated_with() {
     assert!(!neighbors.contains("Finding"), "{neighbors}");
 }
 
+/// Every form `vault new` prints reads the instance back, and one with no body
+/// still shows what it says.
+#[test]
+fn show_reads_an_instance_by_the_names_new_prints() {
+    let f = Fixture::new();
+    f.write_definition("adr", ADR_DEFINITION);
+    let created: serde_json::Value =
+        serde_json::from_str(&f.ok(&["vault", "new", "adr", "--title", "No body", "--json"]))
+            .unwrap();
+    let uid = created["uid"].as_str().unwrap();
+    let file = created["file"].as_str().unwrap();
+
+    let on_disk = fs::read_to_string(f.root().join(file)).unwrap();
+    for name in [&format!("adr:{uid}"), file, &format!("kinds/adr/{uid}.md")] {
+        assert_eq!(f.ok(&["vault", "show", name]), on_disk, "{name}");
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&f.ok(&["vault", "show", &format!("adr:{uid}"), "--json"])).unwrap();
+    assert_eq!(json["path"], format!("kinds/adr/{uid}.md"));
+    assert_eq!(json["frontmatter"]["title"], "No body");
+    f.fails(&["vault", "show", "adr:01JD8ZK3M6W2Q4V7X9B5N1C3TR"], 1);
+
+    // Other entries print as before.
+    let memory = f.ok(&["vault", "show", "memory/MEMORY.md"]);
+    assert!(!memory.starts_with("---"), "{memory}");
+}
+
 /// One unreadable instance is one row: `vault kind list` goes on, as `vault kind validate`
 /// does, and points there for the reason.
 #[test]

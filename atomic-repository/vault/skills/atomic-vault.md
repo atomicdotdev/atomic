@@ -128,6 +128,9 @@ atomic vault kind show adr --guidance
 # List one kind's instances
 atomic vault kind list adr
 
+# Read one instance, with its title and fields
+atomic vault show adr:01JD8ZK3M6W2Q4V7X9B5N1C3TR
+
 # Create an instance (validated before anything is written)
 atomic vault new adr --title "Sign changes with Ed25519" \
   --set status=accepted --set intent=1 --body-file decision.md

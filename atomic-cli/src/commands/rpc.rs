@@ -2093,10 +2093,7 @@ pub fn vault_show(args: &super::vault::show::Show) -> CliResult<bool> {
     let Some(session) = Service::open()? else {
         return Ok(false);
     };
-    // The raw argument names the entry exactly as the local body's
-    // vault_retrieve does (vault-relative; a `.vault/`-prefixed path
-    // fails the same lookup both ways).
-    let path = args.path.clone();
+    let path = super::vault::show::entry_path(&args.path);
     let request = pb::GetVaultEntryRequest {
         repository: Some(session.reference.clone()),
         kind: Kind::Unspecified as i32,
@@ -2116,24 +2113,7 @@ pub fn vault_show(args: &super::vault::show::Show) -> CliResult<bool> {
             "the service returned no entry bundle (include_bundle required)"
         )));
     };
-    let entry = &bundle.entry;
-    let revision_hash = (args.json || args.revision.is_some())
-        .then(|| super::vault::vault_entry_revision_hash(entry));
-    if let Some(actual) = revision_hash.as_deref() {
-        super::vault::show::require_revision(&path, args.revision.as_deref(), actual)?;
-    }
-    if args.json {
-        let json = super::vault::show::entry_json(
-            &path,
-            entry,
-            revision_hash
-                .as_deref()
-                .expect("JSON output always computes a revision"),
-        );
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
-    } else {
-        print!("{}", String::from_utf8_lossy(&entry.content_bytes));
-    }
+    args.print_entry(&path, &bundle.entry)?;
     Ok(true)
 }
 
