@@ -357,6 +357,21 @@ pub trait RemoteSandboxLink: Send + Sync {
         attestation: Vec<u8>,
         session_json: String,
     ) -> Result<Result<Hash, SubmitRejection>, String>;
+    /// `AllocateIntentKeys`: the serving repository reserves `count` next
+    /// human-key sequence numbers for `author` against its WHOLE state —
+    /// every view's intents and the counters that survive deletes — and
+    /// returns the composed `PROJECT::author::seq` keys, in order.
+    ///
+    /// A remote sandbox's cache sees only its own view's vault slice, so it
+    /// cannot mint a repository-unique key itself; without this it would
+    /// re-issue a key another view already used and silently orphan the new
+    /// intent.
+    fn allocate_intent_keys(
+        &self,
+        root: &Path,
+        author: &str,
+        count: u32,
+    ) -> Result<Vec<String>, String>;
 }
 
 static LINK: std::sync::OnceLock<Box<dyn RemoteSandboxLink>> = std::sync::OnceLock::new();
@@ -946,6 +961,26 @@ impl Repository {
                     "the repository refused the attestation: {rejection}"
                 ))
             })
+    }
+
+    /// In a remote sandbox, reserve the next human intent keys for `author`
+    /// from the serving repository: the owner assigns sequence numbers
+    /// against its whole state (every view, including keys only its counters
+    /// remember), so the key this sandbox mints is the same one a host
+    /// checkout would get next. Elsewhere, nothing — the local database
+    /// already holds the full history.
+    pub fn allocate_remote_intent_key(&self, author: &str) -> Result<String, RepositoryError> {
+        if !self.is_remote_sandbox() {
+            return Err(RepositoryError::InvalidOperation {
+                message: "only a remote sandbox allocates intent keys from an owner".to_string(),
+            });
+        }
+        let mut keys = link()?
+            .allocate_intent_keys(&self.root, author, 1)
+            .map_err(|message| RepositoryError::InvalidOperation { message })?;
+        keys.pop().ok_or_else(|| RepositoryError::InvalidOperation {
+            message: "the repository reserved no intent key".to_string(),
+        })
     }
 
     /// In a remote sandbox, what applying a recorded change means: hand it
