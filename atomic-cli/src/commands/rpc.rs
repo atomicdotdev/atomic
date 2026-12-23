@@ -665,9 +665,9 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
     // The message composes BEFORE any staging so a cancelled editor leaves
     // the working copy untouched (the same ordering the local body uses).
     let message = args.get_message()?;
-    // Authorship mirrors the local precedence: --identity wins over
-    // --author; the handler turns the named identity into an author and,
-    // for this in-process caller, signs as it host-side.
+    // Authorship mirrors the local precedence: --identity wins over --author,
+    // and --usage names the default identity for that context when neither
+    // is given. The handler resolves the identity on the host and signs as it.
     let (author, identity_name) = if let Some(name) = args.identity.clone() {
         (None, Some(name))
     } else {
@@ -724,6 +724,7 @@ pub fn record(args: &super::record::Record) -> CliResult<bool> {
         identity_name,
         skip_binary: args.skip_binary.then_some(true),
         max_file_size: args.max_size,
+        usage: args.usage.clone(),
     };
     let response = session.record(request)?;
     let Some(change) = response.change else {

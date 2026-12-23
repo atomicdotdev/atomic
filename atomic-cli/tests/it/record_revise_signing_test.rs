@@ -1,6 +1,7 @@
 //! `atomic record` and `atomic revise` sign the change they write on their
-//! default path, which runs through the service layer: as the identity
-//! behind the change's author, and never silently unsigned.
+//! default path, which runs through the service layer — in-process, or in
+//! reactor mode through the daemon's socket: as the identity behind the
+//! change's author, and never silently unsigned.
 //!
 //! The global config (identity store included) is isolated with
 //! `ATOMIC_CONFIG_DIR`, the relocation every platform honors.
@@ -8,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use atomic_canonical::did::did_for_public_key;
 use atomic_core::change::signing::verify_change_signature;
@@ -45,20 +47,35 @@ impl Fixture {
         self.repo.path()
     }
 
-    fn atomic(&self, args: &[&str]) -> Output {
-        Command::new(ATOMIC_BIN)
+    /// Run `atomic` in the repository: in the default in-process mode, or,
+    /// with a socket, in reactor mode over that daemon — never starting a
+    /// daemon of its own.
+    fn atomic_over(&self, socket: Option<&Path>, args: &[&str]) -> Output {
+        let mut command = Command::new(ATOMIC_BIN);
+        command
             .args(args)
             .current_dir(self.root())
             .env("HOME", self.home.path())
             .env("ATOMIC_CONFIG_DIR", self.home.path().join(".atomic"))
             .env("ATOMIC_LOG_DIR", self.home.path().join("logs"))
             .env("NO_COLOR", "1")
-            .env_remove("ATOMIC_SERVICE")
             .env_remove("ATOMIC_RPC")
             .env_remove("ATOMIC_AGENT_IDENTITY")
-            .env_remove("ATOMIC_DELEGATION")
-            .output()
-            .expect("run atomic")
+            .env_remove("ATOMIC_DELEGATION");
+        match socket {
+            None => command
+                .env_remove("ATOMIC_SERVICE")
+                .env_remove("ATOMIC_DAEMON_SOCKET"),
+            Some(socket) => command
+                .env("ATOMIC_SERVICE", "reactor")
+                .env("ATOMIC_DAEMON_SOCKET", socket)
+                .env("ATOMIC_DAEMON_BIN", self.home.path().join("no-daemon")),
+        };
+        command.output().expect("run atomic")
+    }
+
+    fn atomic(&self, args: &[&str]) -> Output {
+        self.atomic_over(None, args)
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -330,4 +347,238 @@ fn revise_reword_with_a_bare_author_is_signed_by_the_host_default() {
     let (hash, change) = change_written_by(fixture.root(), &before);
     assert_signed_by(&change, &hash, &alice.key());
     assert_eq!(change.hashed.header.authors[0].name, "dan");
+}
+
+static DAEMON_ENV: Mutex<()> = Mutex::new(());
+
+/// The daemon serves from this test process and resolves identities through
+/// the process's own identity store, so for as long as it serves that store
+/// is the fixture's. Held under one lock: the variable is process-wide.
+struct DaemonEnv {
+    _lock: MutexGuard<'static, ()>,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl DaemonEnv {
+    fn is_fixture(fixture: &Fixture) -> Self {
+        let lock = DAEMON_ENV
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("ATOMIC_CONFIG_DIR");
+        std::env::set_var("ATOMIC_CONFIG_DIR", fixture.home.path().join(".atomic"));
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+impl Drop for DaemonEnv {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var("ATOMIC_CONFIG_DIR", value),
+            None => std::env::remove_var("ATOMIC_CONFIG_DIR"),
+        }
+    }
+}
+
+/// The daemon as the CLI's reactor mode reaches it: the same handlers behind
+/// a tonic server on a Unix socket, as `atomicd` serves them.
+struct Reactor {
+    _dir: TempDir,
+    _stop: tokio::sync::oneshot::Sender<()>,
+    _env: DaemonEnv,
+    socket: PathBuf,
+}
+
+async fn reactor(fixture: &Fixture) -> Reactor {
+    use libatomic::atomic::{
+        daemon_service_server::DaemonServiceServer,
+        repository_mutation_service_server::RepositoryMutationServiceServer,
+        repository_query_service_server::RepositoryQueryServiceServer,
+    };
+    use libatomic::daemon::{
+        services::{DaemonImpl, MutationImpl, QueryImpl},
+        state::DaemonState,
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("atomicd-cli-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = dir.path().join("atomicd.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let env = DaemonEnv::is_fixture(fixture);
+    let state = Arc::new(DaemonState::new());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(DaemonServiceServer::new(DaemonImpl {
+                state: state.clone(),
+            }))
+            .add_service(RepositoryQueryServiceServer::new(QueryImpl {
+                state: state.clone(),
+            }))
+            .add_service(RepositoryMutationServiceServer::new(MutationImpl { state }))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::UnixListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+    );
+    while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Reactor {
+        _dir: dir,
+        _stop: stop,
+        _env: env,
+        socket,
+    }
+}
+
+/// Run `atomic` in reactor mode, through the daemon on `socket`.
+fn over_daemon(fixture: &Fixture, socket: &Path, args: &[&str]) -> Output {
+    let output = fixture.atomic_over(Some(socket), args);
+    assert!(
+        output.status.success(),
+        "{args:?} over the daemon failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reactor_record_and_revise_sign_with_the_hosts_identity() {
+    let fixture = Fixture::new();
+    fixture.identity("alice", true);
+    fixture.track("a.txt", "one\n");
+    let alice = fixture.member("alice");
+    let reactor = reactor(&fixture).await;
+
+    // The CLI reaches the very same handlers, now through the daemon's own
+    // socket. That is still the host's caller, so every change is signed and
+    // nothing is reported unsigned.
+    let before = change_files(fixture.root());
+    let output = over_daemon(
+        &fixture,
+        &reactor.socket,
+        &["record", "-m", "through the daemon"],
+    );
+    assert!(
+        !warned_unsigned(&output),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (hash, change) = change_written_by(fixture.root(), &before);
+    assert_signed_by(&change, &hash, &alice.key());
+
+    std::fs::write(fixture.root().join("a.txt"), "edited\n").unwrap();
+    let before = change_files(fixture.root());
+    let output = over_daemon(
+        &fixture,
+        &reactor.socket,
+        &["revise", "-m", "through the daemon, edited"],
+    );
+    assert!(!warned_unsigned(&output));
+    let (hash, change) = change_written_by(fixture.root(), &before);
+    assert_signed_by(&change, &hash, &alice.key());
+
+    let before = change_files(fixture.root());
+    let output = over_daemon(
+        &fixture,
+        &reactor.socket,
+        &["revise", "--reword", "-m", "through the daemon, reworded"],
+    );
+    assert!(!warned_unsigned(&output));
+    let (hash, change) = change_written_by(fixture.root(), &before);
+    assert_signed_by(&change, &hash, &alice.key());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn record_with_a_usage_context_means_the_same_author_and_signer_in_both_modes() {
+    let fixture = Fixture::new();
+    fixture.identity("alice", true);
+    // The default identity for the `work` usage context.
+    fixture.run(&[
+        "identity",
+        "new",
+        "alice-work",
+        "--email",
+        "alice-work@example.com",
+        "--usage",
+        "work",
+        "--set-default-for-usage",
+    ]);
+    fixture.track("a.txt", "one\n");
+    let work = fixture.member("alice-work");
+    let reactor = reactor(&fixture).await;
+
+    // `--usage work` names the identity for that context as the author, and
+    // that same identity signs: in the default in-process mode and in reactor
+    // mode, which reaches the handlers through the daemon's socket.
+    let modes: [(&str, Option<&Path>); 2] =
+        [("local", None), ("reactor", Some(reactor.socket.as_path()))];
+    for (mode, socket) in modes {
+        std::fs::write(
+            fixture.root().join("a.txt"),
+            format!("recorded in {mode}\n"),
+        )
+        .unwrap();
+        let before = change_files(fixture.root());
+        let output = fixture.atomic_over(socket, &["record", "-m", mode, "--usage", "work"]);
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !warned_unsigned(&output),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (hash, change) = change_written_by(fixture.root(), &before);
+        assert_eq!(
+            change.hashed.header.authors,
+            vec![work.author()],
+            "{mode}: the usage default is the author"
+        );
+        assert_signed_by(&change, &hash, &work.key());
+
+        // A bare `--author` keeps its name; the usage default still signs.
+        std::fs::write(fixture.root().join("a.txt"), format!("edited in {mode}\n")).unwrap();
+        let before = change_files(fixture.root());
+        let output = fixture.atomic_over(
+            socket,
+            &[
+                "record",
+                "-m",
+                "authored",
+                "--author",
+                "dan <dan@example.com>",
+                "--usage",
+                "work",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !warned_unsigned(&output),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (hash, change) = change_written_by(fixture.root(), &before);
+        assert_eq!(
+            change.hashed.header.authors,
+            vec![Author::new("dan", Some("dan@example.com"))],
+            "{mode}: the named author is kept"
+        );
+        assert_signed_by(&change, &hash, &work.key());
+    }
 }

@@ -9,7 +9,7 @@ use atomic_core::diff::Algorithm;
 use atomic_core::record::workflow::{
     AssemblyOptions, GlobalizeOptions, RecordingOptions as CoreRecordingOptions,
 };
-use atomic_identity::IdentityStore;
+use atomic_identity::{IdentityStore, IdentityUsage};
 
 /// Options for recording changes.
 ///
@@ -217,6 +217,18 @@ impl ChangeSigner {
     /// # }
     /// ```
     pub fn for_author(&self, author: Option<&Author>) -> Option<SigningIdentity> {
+        self.for_author_in(author, None)
+    }
+
+    /// The signer for a change authored by `author`, where an author with no
+    /// key claim is signed by the default identity for `usage` when one is
+    /// given, as `atomic record --author --usage` does. See
+    /// [`Self::for_author`], which is this without a usage context.
+    pub fn for_author_in(
+        &self,
+        author: Option<&Author>,
+        usage: Option<&IdentityUsage>,
+    ) -> Option<SigningIdentity> {
         let store = match self {
             Self::Unsigned => return None,
             Self::Local(store) => store,
@@ -227,7 +239,10 @@ impl ChangeSigner {
                 .ok()?
                 .into_iter()
                 .find(|identity| identity.public_key_base32() == key)?,
-            None => store.get_default().ok()??,
+            None => match usage {
+                Some(usage) => store.get_default_for_usage(usage).ok()??,
+                None => store.get_default().ok()??,
+            },
         };
         // A verification-only identity has no secret key on disk: it cannot sign.
         let keypair = store.load_keypair(&identity.id, None).ok()?;
@@ -785,6 +800,42 @@ mod change_signer_tests {
             UnsignedReason::NoSigningIdentity
         );
         assert!(signer.for_author(None).is_none());
+    }
+
+    #[test]
+    fn a_bare_author_is_signed_by_the_usage_contexts_default_when_one_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = IdentityStore::open(&dir.path().join("identities")).unwrap();
+        let alice = member("alice");
+        let work = member("alice-work");
+        let bob = member("bob");
+        for keyed in [&alice, &work, &bob] {
+            store
+                .save_with_keypair(&keyed.identity, &keyed.keypair, None)
+                .unwrap();
+        }
+        store.set_default(&alice.identity.id).unwrap();
+        store
+            .set_default_for_usage(&IdentityUsage::Work, &work.identity.id)
+            .unwrap();
+        let signer = ChangeSigner::Local(store);
+        let dan = bare("dan");
+
+        let signing = signer
+            .for_author_in(Some(&dan), Some(&IdentityUsage::Work))
+            .unwrap();
+        assert_eq!(signing.secret_key, seed_of(&work));
+        // Without a context, or with one that has no default of its own, the
+        // global default signs.
+        for usage in [None, Some(&IdentityUsage::Community)] {
+            let signing = signer.for_author_in(Some(&dan), usage).unwrap();
+            assert_eq!(signing.secret_key, seed_of(&alice));
+        }
+        // An author's own key claim still decides, whatever the context.
+        let signing = signer
+            .for_author_in(Some(&claiming(&bob.identity)), Some(&IdentityUsage::Work))
+            .unwrap();
+        assert_eq!(signing.secret_key, seed_of(&bob));
     }
 
     #[test]

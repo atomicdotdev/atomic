@@ -15,7 +15,7 @@ use atomic_core::change::ChangeHeader;
 use atomic_core::change::Provenance;
 use atomic_core::pristine::ViewTxnT;
 use atomic_core::types::Base32;
-use atomic_identity::IdentityStore;
+use atomic_identity::{IdentityStore, IdentityUsage};
 use atomic_repository::apply::{CrossViewInsertOptions, InsertOptions};
 use atomic_repository::record::{ChangeSigner, RecordOptions, UnsignedReason};
 use atomic_repository::status::StatusOptions;
@@ -1390,18 +1390,6 @@ pub struct MutationImpl {
     pub state: Arc<DaemonState>,
 }
 
-fn resolve_author() -> Result<Option<Author>, String> {
-    let store = IdentityStore::open_default().map_err(|e| e.to_string())?;
-    let Some(identity) = store.get_default().map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    Ok(Some(Author::with_identity(
-        identity.name.clone(),
-        identity.email.clone(),
-        identity.public_key_base32(),
-    )))
-}
-
 /// Refuse unless the workspace's current view is at the state the caller
 /// last saw: `expected` names the view's merkle root (or the view snapshot
 /// carrying it), and the record response's `view_merkle` is the next call's
@@ -1618,11 +1606,23 @@ fn matches_canonical_entry(
     Ok(content == entry.content)
 }
 
-/// Authorship for a record: an explicit wire author wins; else a named
-/// identity from the serving host's store; else the default identity.
+/// An author as the host's store names the identity behind it.
+fn author_of(identity: &atomic_identity::Identity) -> Author {
+    Author::with_identity(
+        identity.name.clone(),
+        identity.email.clone(),
+        identity.public_key_base32(),
+    )
+}
+
+/// Authorship for a record, with the precedence the CLI's own path uses: an
+/// explicit wire author wins; else a named identity from the serving host's
+/// store; else that store's default identity for the usage context; else its
+/// default identity.
 fn resolve_author_for(
     author: Option<&crate::atomic::Author>,
     identity_name: Option<&str>,
+    usage: Option<&str>,
 ) -> Result<Option<Author>, String> {
     if let Some(author) = author {
         return Ok(Some(Author {
@@ -1631,16 +1631,21 @@ fn resolve_author_for(
             identity: None,
         }));
     }
+    let store = IdentityStore::open_default().map_err(|e| e.to_string())?;
     if let Some(name) = identity_name {
-        let store = IdentityStore::open_default().map_err(|e| e.to_string())?;
         let identity = store.load_by_name(name).map_err(|e| e.to_string())?;
-        return Ok(Some(Author::with_identity(
-            identity.name.clone(),
-            identity.email.clone(),
-            identity.public_key_base32(),
-        )));
+        return Ok(Some(author_of(&identity)));
     }
-    resolve_author()
+    if let Some(usage) = usage {
+        if let Ok(Some(identity)) = store.get_default_for_usage(&IdentityUsage::parse(usage)) {
+            return Ok(Some(author_of(&identity)));
+        }
+    }
+    Ok(store
+        .get_default()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(author_of))
 }
 
 /// The identities the host signs with for a caller: its own for a trusted
@@ -1767,6 +1772,7 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
         let meta = request.meta.unwrap_or_default();
         let author = request.author;
         let identity_name = request.identity_name;
+        let usage = request.usage;
         let expected = request.expected;
         let ai = request.ai_authorship;
         let skip_binary = request.skip_binary.unwrap_or(false);
@@ -1791,16 +1797,18 @@ impl repository_mutation_service_server::RepositoryMutationService for MutationI
                 check_record_fence(&repo, &view, expected)?;
             }
             let author =
-                resolve_author_for(author.as_ref(), identity_name.as_deref()).map_err(|error| {
-                    domain_status(
-                        ErrorCode::Internal,
-                        format!("identity resolution failed: {error}"),
-                    )
-                })?;
+                resolve_author_for(author.as_ref(), identity_name.as_deref(), usage.as_deref())
+                    .map_err(|error| {
+                        domain_status(
+                            ErrorCode::Internal,
+                            format!("identity resolution failed: {error}"),
+                        )
+                    })?;
             // The change is signed as the identity that supplied its author.
             // When that identity has no usable key here the change records
             // unsigned, and the response's `has_signature` says so.
-            let signing = signer.for_author(author.as_ref());
+            let usage_context = usage.as_deref().map(IdentityUsage::parse);
+            let signing = signer.for_author_in(author.as_ref(), usage_context.as_ref());
             let mut header = ChangeHeader::builder().message(message.clone());
             if let Some(author) = author {
                 header = header.author(author);

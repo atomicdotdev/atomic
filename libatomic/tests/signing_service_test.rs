@@ -18,7 +18,7 @@ use atomic_canonical::did::did_for_public_key;
 use atomic_core::change::signing::verify_change_signature;
 use atomic_core::change::{Author, ChangeHeader};
 use atomic_core::types::Hash;
-use atomic_identity::{Identity, IdentityStore, KeyPair};
+use atomic_identity::{Identity, IdentityStore, IdentityUsage, KeyPair};
 use atomic_repository::record::SigningIdentity;
 use atomic_repository::{RecordOptions, Repository, TrackingOptions};
 use libatomic::atomic::repository_mutation_service_server::RepositoryMutationService;
@@ -685,4 +685,289 @@ async fn a_record_as_an_identity_without_a_key_here_is_unsigned() {
     assert_eq!(change.authors[0].name, "carol");
     assert!(!change.has_signature, "a public key alone cannot sign");
     assert_unsigned(&root, &hash_of(&change));
+}
+
+/// The daemon's transport, as `atomicd` serves it: the handlers behind a
+/// tonic server on a Unix socket.
+struct Daemon {
+    _dir: tempfile::TempDir,
+    _stop: tokio::sync::oneshot::Sender<()>,
+    socket: PathBuf,
+}
+
+async fn daemon(state: Arc<DaemonState>) -> Daemon {
+    use libatomic::atomic::{
+        daemon_service_server::DaemonServiceServer,
+        repository_mutation_service_server::RepositoryMutationServiceServer,
+        repository_query_service_server::RepositoryQueryServiceServer,
+    };
+    use libatomic::daemon::services::{DaemonImpl, MutationImpl, QueryImpl};
+
+    // A short path: macOS limits the length of a Unix socket's name.
+    let dir = tempfile::Builder::new()
+        .prefix("atomicd-signing-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = dir.path().join("atomicd.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(DaemonServiceServer::new(DaemonImpl {
+                state: state.clone(),
+            }))
+            .add_service(RepositoryQueryServiceServer::new(QueryImpl {
+                state: state.clone(),
+            }))
+            .add_service(RepositoryMutationServiceServer::new(MutationImpl { state }))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::UnixListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+    );
+    while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    Daemon {
+        _dir: dir,
+        _stop: stop,
+        socket,
+    }
+}
+
+/// A client channel to a Unix socket, the way `atomic-client` connects.
+async fn unix_channel(socket: &Path) -> tonic::transport::Channel {
+    use hyper_util::rt::TokioIo;
+    use tower::service_fn;
+    let socket = socket.to_path_buf();
+    let connect = move |_: tonic::transport::Uri| {
+        let socket = socket.clone();
+        async move {
+            tokio::net::UnixStream::connect(socket)
+                .await
+                .map(TokioIo::new)
+        }
+    };
+    tonic::transport::Endpoint::from_static("http://localhost")
+        .connect_with_connector(service_fn(connect))
+        .await
+        .unwrap()
+}
+
+/// Give a request sent over a transport the credential a restricted caller
+/// carries: a bearer header, or a sandbox token.
+fn credentialed<T>(request: &mut Request<T>, credential: &'static str) {
+    if credential == "authorization" {
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer fixture".parse().unwrap());
+    } else {
+        request.metadata_mut().insert_bin(
+            credential,
+            tonic::metadata::MetadataValue::from_bytes(b"fixture"),
+        );
+    }
+}
+
+async fn record_over(
+    mutation: &mut libatomic::atomic::repository_mutation_service_client::RepositoryMutationServiceClient<
+        tonic::transport::Channel,
+    >,
+    reference: &RepositoryRef,
+    root: &Path,
+    credential: Option<&'static str>,
+) -> ChangeInfo {
+    write(root, &format!("recorded with {credential:?}\n"));
+    let mut request = Request::new(RecordRequest {
+        repository: Some(reference.clone()),
+        message: format!("recorded with {credential:?}"),
+        ..Default::default()
+    });
+    if let Some(credential) = credential {
+        credentialed(&mut request, credential);
+    }
+    mutation
+        .record(request)
+        .await
+        .expect("the record succeeds")
+        .into_inner()
+        .change
+        .expect("the recorded change")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_daemon_accepted_on_its_socket_is_signed_unless_credentialed() {
+    use libatomic::atomic::repository_mutation_service_client::RepositoryMutationServiceClient;
+    use libatomic::daemon::sandbox_grants::SANDBOX_TOKEN_METADATA;
+
+    let (_host, members) = host(&["alice"]);
+    let alice = &members[0];
+    let (_dir, root) = repository();
+    let state = Arc::new(DaemonState::new());
+    let daemon = daemon(state.clone()).await;
+    let reference = state.register(root.clone()).repository_ref();
+    let mut client = RepositoryMutationServiceClient::new(unix_channel(&daemon.socket).await);
+
+    // No credential: the host's own caller, which is what the CLI is in
+    // reactor mode. The daemon accepted the connection on its own socket.
+    let change = record_over(&mut client, &reference, &root, None).await;
+    assert!(
+        change.has_signature,
+        "a request on the daemon's socket is signed"
+    );
+    let mut current = hash_of(&change);
+    assert_signed_by(&root, &current, &alice.key());
+
+    // The same socket with a bearer credential or a sandbox token is not the
+    // host's caller, for a record and for a reword alike.
+    for credential in ["authorization", SANDBOX_TOKEN_METADATA] {
+        let change = record_over(&mut client, &reference, &root, Some(credential)).await;
+        assert!(!change.has_signature, "{credential}: the host did not sign");
+        assert_unsigned(&root, &hash_of(&change));
+
+        let mut request = Request::new(ReviseRequest {
+            repository: Some(reference.clone()),
+            target: change_ref(&current),
+            reword_message: Some(format!("reworded with {credential}")),
+            ..Default::default()
+        });
+        credentialed(&mut request, credential);
+        let change = client
+            .revise(request)
+            .await
+            .expect("the revise succeeds")
+            .into_inner()
+            .change
+            .expect("the revised change");
+        assert!(!change.has_signature, "{credential}: the host did not sign");
+        current = hash_of(&change);
+        assert_unsigned(&root, &current);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_over_tcp_is_never_signed() {
+    use libatomic::atomic::{
+        daemon_service_server::DaemonServiceServer,
+        repository_mutation_service_client::RepositoryMutationServiceClient,
+        repository_mutation_service_server::RepositoryMutationServiceServer,
+        repository_query_service_server::RepositoryQueryServiceServer,
+    };
+    use libatomic::daemon::services::{DaemonImpl, MutationImpl, QueryImpl};
+
+    let (_host, _members) = host(&["alice"]);
+    let (_dir, root) = repository();
+    let state = Arc::new(DaemonState::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(DaemonServiceServer::new(DaemonImpl {
+                state: state.clone(),
+            }))
+            .add_service(RepositoryQueryServiceServer::new(QueryImpl {
+                state: state.clone(),
+            }))
+            .add_service(RepositoryMutationServiceServer::new(MutationImpl {
+                state: state.clone(),
+            }))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+    );
+    let reference = state.register(root.clone()).repository_ref();
+    let mut client = RepositoryMutationServiceClient::connect(format!("http://{address}"))
+        .await
+        .unwrap();
+
+    // The same handlers, reached over a network transport without any
+    // credential: that is not the host's own caller, so nothing is signed.
+    let change = record_over(&mut client, &reference, &root, None).await;
+    assert!(
+        !change.has_signature,
+        "a request over TCP is not a local caller"
+    );
+    assert_unsigned(&root, &hash_of(&change));
+}
+
+#[tokio::test]
+async fn a_record_with_a_usage_context_is_authored_and_signed_by_that_contexts_default() {
+    // `atomic record --usage work` on the CLI's own path names the default
+    // identity for that context. The service path carries the context, and
+    // the host resolves the same identity with the same precedence.
+    let (host, members) = host(&["alice"]);
+    let alice = &members[0];
+    let work = Member::new("alice-work");
+    let mut store = host.store();
+    store
+        .save_with_keypair(&work.identity, &work.keypair, None)
+        .unwrap();
+    store
+        .set_default_for_usage(&IdentityUsage::Work, &work.identity.id)
+        .unwrap();
+    drop(store);
+    let (_dir, root) = repository();
+    let served = Served::new(&root);
+
+    write(&root, "two\n");
+    let change = served
+        .record(RecordRequest {
+            message: "for work".into(),
+            usage: Some("work".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.authors[0].name, "alice-work");
+    assert_signed_by(&root, &hash_of(&change), &work.key());
+
+    // Without the context, the global default identity.
+    write(&root, "three\n");
+    let change = served
+        .record(RecordRequest {
+            message: "plain".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.authors[0].name, "alice");
+    assert_signed_by(&root, &hash_of(&change), &alice.key());
+
+    // A bare author keeps its name and the usage default signs, as on the
+    // CLI's own path.
+    write(&root, "four\n");
+    let change = served
+        .record(RecordRequest {
+            message: "authored".into(),
+            author: Some(WireAuthor {
+                name: "dan".into(),
+                email: Some("dan@example.com".into()),
+            }),
+            usage: Some("work".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.authors[0].name, "dan");
+    assert_signed_by(&root, &hash_of(&change), &work.key());
+
+    // A named identity wins over the usage context.
+    write(&root, "five\n");
+    let change = served
+        .record(RecordRequest {
+            message: "named".into(),
+            identity_name: Some("alice".into()),
+            usage: Some("work".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(change.authors[0].name, "alice");
+    assert_signed_by(&root, &hash_of(&change), &alice.key());
 }

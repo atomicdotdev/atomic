@@ -123,6 +123,10 @@ message RecordRequest {
   optional RecordAiAuthorship ai_authorship = 8;
   optional bool skip_binary = 9;
   optional uint64 max_file_size = 10;
+  // The usage context whose default identity authors and signs the change
+  // when neither an author nor an identity is named (`--usage`, add-only).
+  // Resolved on the serving host with the CLI's own precedence.
+  optional string usage = 11;
 }
 
 // One record's AI authorship (add-only): the string vocabularies

@@ -1033,11 +1033,19 @@ identity behind each change's author (`atomic_repository::record::ChangeSigner`)
   silently.
 
 The repository layer never opens the identity store on its own: the caller
-passes the signer. The service boundary decides who gets one
-(`libatomic::daemon::trusted_local`): an in-process dispatcher stamps its
-requests as trusted-local, and only those may use the host's keys. A request
-that arrived over a transport, or that carries a bearer or sandbox credential,
-is served unsigned. The review handlers' local-only gate uses the same check.
+passes the signer. The service boundary decides who gets one, in one place
+(`libatomic::daemon::trusted_local::is_trusted_local`): a request may use the
+host's keys when it is one of the host's own callers — an in-process request a
+dispatcher stamped (`trusted_local::request`), or one the daemon's transport
+accepted on its Unix-domain socket, which is reactor mode — and it carries no
+bearer credential and no sandbox token or grant. Anything else, including every
+network transport, is served unsigned. The review handlers keep their stricter
+rule: the in-process stamp only.
+
+So `atomic record` and `atomic revise` give the same author and signature in
+local and in reactor mode. The `Record` handler resolves `--identity`,
+`--author` and `--usage` with the CLI's own precedence, on the host's identity
+store.
 
 ### Semantic Layer (in progress)
 

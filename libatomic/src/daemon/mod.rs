@@ -28,8 +28,8 @@
 //!   sides: the handlers and a host's cache-side link).
 //! - [`services_tag`] — TagService (tag create/delete/list/show).
 //! - [`services_sync`] — SyncService (remote registry, push/pull).
-//! - [`trusted_local`] — the trusted-local caller class: which requests may
-//!   use the host's signing keys.
+//! - [`trusted_local`] — the trusted-local caller class: which requests (the
+//!   host's own, in process or on the daemon's socket) may use its signing keys.
 //! - [`provenance_core`] — the shared provenance journal core.
 //! - [`journal_sink`] — the in-process provenance sink (DirectJournalSink).
 //! - [`convert`] — domain ↔ protobuf converters.
