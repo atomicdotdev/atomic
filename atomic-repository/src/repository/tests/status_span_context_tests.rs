@@ -69,6 +69,7 @@ fn status_builds_one_span_context_for_a_scan_of_graph_origin_files() {
     // No lease may spare a file the render of its recorded bytes.
     let tracked: Vec<&str> = paths.iter().map(String::as_str).collect();
     repo.del_file_index_batch(&tracked).unwrap();
+    repo.delete_file_index_v2_paths(&tracked).unwrap();
 
     let store = ObservedStore::new(repo.change_store());
     let status = repo
