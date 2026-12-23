@@ -249,11 +249,21 @@ impl KindList {
                 def.name, def.name
             );
         } else {
+            // Only a registered kind's instances were checked. For an invalid
+            // one, the problems above say why nothing conforms.
+            let failing = match spec {
+                Some(_) => rows.iter().filter(|row| !row.conforms).count(),
+                None => 0,
+            };
             let mut table = Table::new();
-            let mut cols = vec![
+            let mut cols = Vec::new();
+            if failing > 0 {
+                cols.push(Column::new(""));
+            }
+            cols.extend([
                 Column::new("UID"),
                 Column::new("TITLE").max_width(TITLE_COLUMN_WIDTH),
-            ];
+            ]);
             cols.extend(
                 columns
                     .iter()
@@ -261,16 +271,31 @@ impl KindList {
             );
             table.set_columns(cols);
             for row in &rows {
-                let mut cells = vec![
+                let mut cells = Vec::new();
+                if failing > 0 {
+                    cells.push(if row.conforms { "" } else { "✗" }.to_string());
+                }
+                cells.extend([
                     row.uid.clone(),
                     row.title
                         .as_deref()
                         .map_or_else(|| "-".to_string(), display_text),
-                ];
+                ]);
                 cells.extend(columns.iter().map(|c| cell(row.fields.get(c))));
                 table.add_row(cells);
             }
             println!("{table}");
+            if failing > 0 {
+                println!();
+                println!(
+                    "{}",
+                    warning(format!(
+                        "✗ {failing} of {} do not conform; see `atomic vault kind validate {}`",
+                        rows.len(),
+                        def.name
+                    ))
+                );
+            }
         }
 
         if self.guidance {

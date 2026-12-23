@@ -982,6 +982,41 @@ fn show_reads_an_instance_by_the_names_new_prints() {
     assert!(!memory.starts_with("---"), "{memory}");
 }
 
+/// `vault kind list <k>` marks the rows that do not conform, and only when there
+/// are any. A broken definition is one problem, not one per row.
+#[test]
+fn list_marks_instances_that_do_not_conform() {
+    let f = Fixture::new();
+    f.write_definition("adr", ADR_DEFINITION);
+    f.ok(&["vault", "new", "adr", "--title", "Good"]);
+    f.ok(&["vault", "new", "adr", "--title", "Broken"]);
+    let clean = f.ok(&["vault", "kind", "list", "adr"]);
+    assert!(!clean.contains('✗'), "{clean}");
+
+    let broken = f
+        .instances("adr")
+        .into_iter()
+        .find(|p| fs::read_to_string(p).unwrap().contains("Broken"))
+        .unwrap();
+    let text = fs::read_to_string(&broken).unwrap();
+    fs::write(&broken, text.replace("status: proposed", "status: bogus")).unwrap();
+    let listed = f.ok(&["vault", "kind", "list", "adr"]);
+    let row = |title: &str| listed.lines().find(|l| l.contains(title)).unwrap();
+    assert!(row("Broken").starts_with('✗'), "{listed}");
+    assert!(row("Good").starts_with(' '), "{listed}");
+    assert!(
+        listed.contains("✗ 1 of 2 do not conform; see `atomic vault kind validate adr`"),
+        "{listed}"
+    );
+
+    f.write_definition(
+        "adr",
+        &ADR_DEFINITION.replace("specVersion: 1", "specVersion: 9"),
+    );
+    let invalid = f.ok(&["vault", "kind", "list", "adr"]);
+    assert!(!invalid.contains('✗'), "{invalid}");
+}
+
 /// One unreadable instance is one row: `vault kind list` goes on, as `vault kind validate`
 /// does, and points there for the reason.
 #[test]
