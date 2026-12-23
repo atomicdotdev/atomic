@@ -38,7 +38,7 @@ use super::vault_entry_revision_hash;
 #[command(name = "show")]
 pub struct Show {
     /// Path to the entry (e.g., "memory/architecture.md"; a leading ".vault/"
-    /// is allowed), or "<kind>:<ULID>" for an instance of a user-defined kind.
+    /// is allowed), or `<kind>:<ULID>` for an instance of a user-defined kind.
     pub path: String,
 
     /// Output as JSON instead of markdown.
