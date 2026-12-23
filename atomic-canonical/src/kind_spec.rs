@@ -99,17 +99,23 @@ pub const RESERVED_KIND_NAMES: &[&str] = &[
     "did",
 ];
 
-/// Field names a definition may not declare. `uid` and `title` have fixed
-/// meaning on every instance, and `entry_type` and the timestamps are owned by
-/// the vault index.
+/// Field names a definition may not declare. `uid`, `title` and `body` have
+/// fixed meaning on every instance, and `entry_type` and the timestamps are
+/// owned by the vault index.
 pub const RESERVED_FIELD_NAMES: &[&str] = &[
     "uid",
     "title",
+    "body",
     "entry_type",
     "content_hash",
     "created_at",
     "updated_at",
 ];
+
+/// Edge labels a definition may not declare: every instance has a uid and a
+/// body of its own, and a relation must not read as either. A default label
+/// cannot be one of these, since [`RESERVED_FIELD_NAMES`] holds both.
+pub const RESERVED_EDGE_LABELS: &[&str] = &["uid", "body"];
 
 /// The most characters a spec string (a title, a field description, an enum
 /// value, a ref target or a string default) may hold.
@@ -588,11 +594,68 @@ fn check_spec(dir_name: &str, fm: &Map<String, Value>, p: &mut Problems) {
             for (name, spec) in fields {
                 check_field(name, spec, p);
             }
+            check_edge_labels(fields, p);
         }
         Some(v) => p.at(
             "fields",
             format_args!("expected a mapping, got {}", type_name(v)),
         ),
+    }
+}
+
+/// Check that no two fields of the kind claim one name in the graph.
+///
+/// A non-ref field is known there by its name and a ref by its edge label, so
+/// the two share one set of names. Each ref's label must differ from the name
+/// of every non-ref field and from the label of every other ref. A ref's own
+/// field name is free for another ref to use as a label when the ref declares a
+/// different `edge`.
+fn check_edge_labels(fields: &Map<String, Value>, p: &mut Problems) {
+    let is_ref = |spec: &Value| {
+        spec.get("type")
+            .and_then(Value::as_str)
+            .and_then(FieldType::parse)
+            .map(|ft| ft.base == BaseType::Ref)
+    };
+    // Sorted, so the reported field does not depend on the map's key order.
+    let fields: BTreeMap<&String, &Value> = fields.iter().collect();
+    let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, spec) in &fields {
+        if is_ref(spec) != Some(true) {
+            continue;
+        }
+        let (at, label) = match spec.get("edge") {
+            None => (format!("fields.{name}"), name.as_str()),
+            // A malformed edge was reported by check_field.
+            Some(edge) => match edge.as_str().filter(|e| is_valid_edge_name(e)) {
+                Some(edge) => (format!("fields.{name}.edge"), edge),
+                None => continue,
+            },
+        };
+        if RESERVED_EDGE_LABELS.contains(&label) {
+            // Without an `edge`, the field name itself was reported.
+            if spec.get("edge").is_some() {
+                p.at(&at, format_args!("{label:?} is a reserved edge label"));
+            }
+            continue;
+        }
+        if fields
+            .get_key_value(&label.to_string())
+            .is_some_and(|(_, other)| is_ref(other) == Some(false))
+        {
+            p.at(
+                &at,
+                format_args!("edge label {label:?} is also the name of a non-ref field"),
+            );
+        }
+        if let Some(other) = labels.get(label) {
+            p.at(
+                &at,
+                format_args!("edge label {label:?} is already used by ref field {other:?}"),
+            );
+        } else {
+            labels.insert(label, name);
+        }
     }
 }
 
@@ -1545,6 +1608,7 @@ mod tests {
             [
                 "uid",
                 "title",
+                "body",
                 "entry_type",
                 "content_hash",
                 "created_at",
@@ -1778,6 +1842,65 @@ mod tests {
         }
         let spec = one_field(json!({"type": "ref[]", "target": ["adr"], "edge": "hasTask_2"}));
         assert_eq!(spec.unwrap().edges(), ["hasTask_2"]);
+    }
+
+    #[test]
+    fn edge_labels_and_field_names_share_one_set_of_names() {
+        let spec = |fields: Value| {
+            KindSpec::from_frontmatter(
+                "thing",
+                &obj(json!({"name": "thing", "specVersion": 1, "fields": fields})),
+            )
+        };
+        let edge = |label: &str| json!({"type": "ref", "target": ["adr"], "edge": label});
+        let bare = || json!({"type": "ref", "target": ["adr"]});
+        let text = || json!({"type": "string"});
+
+        for (fields, expected) in [
+            (
+                json!({"follows": edge("status"), "status": text()}),
+                r#"fields.follows.edge: edge label "status" is also the name of a non-ref field"#,
+            ),
+            (
+                json!({"a": edge("sees"), "b": edge("sees")}),
+                r#"fields.b.edge: edge label "sees" is already used by ref field "a""#,
+            ),
+            // A label may collide with one another ref has by default.
+            (
+                json!({"a": edge("b"), "b": bare()}),
+                r#"fields.b: edge label "b" is already used by ref field "a""#,
+            ),
+            (
+                json!({"a": edge("body")}),
+                r#"fields.a.edge: "body" is a reserved edge label"#,
+            ),
+            (
+                json!({"a": edge("uid")}),
+                r#"fields.a.edge: "uid" is a reserved edge label"#,
+            ),
+            // Reported once, as a field name.
+            (
+                json!({"body": bare()}),
+                r#"fields.body: "body" is a reserved field name"#,
+            ),
+        ] {
+            assert_eq!(problems(spec(fields.clone())), [expected], "{fields}");
+        }
+
+        for ok in [
+            json!({"a": bare(), "b": bare(), "s": text()}),
+            // The usual spelling: the label repeats the ref's own name.
+            json!({"supersedes": edge("supersedes")}),
+            // `b` is labelled `c`, so the label `b` is free.
+            json!({"a": edge("b"), "b": edge("c")}),
+        ] {
+            assert!(spec(ok.clone()).is_ok(), "{ok}");
+        }
+
+        // A field whose type did not parse is reported for that alone.
+        let ps = problems(spec(json!({"a": edge("s"), "s": {"type": "float"}})));
+        assert_eq!(ps.len(), 1, "{ps:?}");
+        assert!(ps[0].starts_with("fields.s.type: "), "{ps:?}");
     }
 
     #[test]
