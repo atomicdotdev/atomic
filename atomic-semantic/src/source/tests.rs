@@ -75,6 +75,26 @@ fn rust_module_candidates_use_repository_separators_on_every_host() {
 }
 
 #[test]
+fn rust_context_paths_find_module_roots_and_imports_in_repository_inventory() {
+    use crate::relationships::context_paths;
+    use std::collections::BTreeSet;
+
+    let file = ParserRegistry::new()
+        .analyze_source(
+            "src/cli.rs",
+            "use crate::api::fetch as load;\nfn run() { load(); }",
+        )
+        .unwrap();
+    let inventory = ["src/lib.rs", "src/api.rs", "src/cli.rs", "src/unrelated.rs"]
+        .map(str::to_owned)
+        .into();
+    assert_eq!(
+        context_paths(&file, &inventory),
+        BTreeSet::from(["src/api.rs".into(), "src/lib.rs".into()]),
+    );
+}
+
+#[test]
 fn rust_imports_keep_terminal_symbols_in_plain_grouped_and_aliased_paths() {
     let source = "use crate::foundation::foundation;\nuse crate::foundation::foundation as aliased;\nuse crate::foundation::{foundation as grouped, helper};\nuse crate::{foundation::foundation as nested, service::service};\n";
     let mut parser = ParserRegistry::new();
