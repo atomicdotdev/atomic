@@ -648,3 +648,18 @@ fn real_extractor_source_runs_without_repository_materialization() {
         start.elapsed()
     );
 }
+
+#[test]
+fn jsx_in_a_plain_js_file_is_measured_like_a_jsx_file() {
+    let source = "import { Badge } from './Badge.js';\nexport const Card = ({ title }) => <section><Badge text={title} /></section>;\n";
+    let result = run(vec![added("src/Card.js", source)]);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        value(&result, Metric::DependencyFanOut, "src/Card.js"),
+        measured(1)
+    );
+    assert_eq!(
+        value(&result, Metric::PublicSurface, "src/Card.js"),
+        measured(1)
+    );
+}
