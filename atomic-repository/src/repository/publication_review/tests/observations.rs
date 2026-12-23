@@ -333,16 +333,7 @@ fn feedback_updates_the_original_review_instead_of_creating_replacement_intents(
             },
         )
         .unwrap();
-    f.repo
-        .vault_intent_update(
-            &f.review,
-            IntentUpdateOptions {
-                status: Some("done".into()),
-                force: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    mark_fixture_done(&f.repo, &f.review);
     sign_intent(&f.repo, &f.review, &f.reviewer, &f.reviewer_key);
     let after = f.signed();
     assert_eq!(before.subject.review.id, after.subject.review.id);
@@ -502,16 +493,7 @@ fn extend_fixture_review(f: &Fixture, id: &str) {
             },
         )
         .unwrap();
-    f.repo
-        .vault_intent_update(
-            &f.review,
-            IntentUpdateOptions {
-                status: Some("done".into()),
-                force: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    mark_fixture_done(&f.repo, &f.review);
     sign_intent(&f.repo, &f.review, &f.reviewer, &f.reviewer_key);
 }
 
