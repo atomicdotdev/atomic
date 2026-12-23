@@ -688,13 +688,16 @@ async fn a_record_as_an_identity_without_a_key_here_is_unsigned() {
 }
 
 /// The daemon's transport, as `atomicd` serves it: the handlers behind a
-/// tonic server on a Unix socket.
+/// tonic server on a Unix socket. The daemon listens on a Unix socket, so
+/// this is Unix-only.
+#[cfg(unix)]
 struct Daemon {
     _dir: tempfile::TempDir,
     _stop: tokio::sync::oneshot::Sender<()>,
     socket: PathBuf,
 }
 
+#[cfg(unix)]
 async fn daemon(state: Arc<DaemonState>) -> Daemon {
     use libatomic::atomic::{
         daemon_service_server::DaemonServiceServer,
@@ -738,6 +741,7 @@ async fn daemon(state: Arc<DaemonState>) -> Daemon {
 }
 
 /// A client channel to a Unix socket, the way `atomic-client` connects.
+#[cfg(unix)]
 async fn unix_channel(socket: &Path) -> tonic::transport::Channel {
     use hyper_util::rt::TokioIo;
     use tower::service_fn;
@@ -797,6 +801,7 @@ async fn record_over(
         .expect("the recorded change")
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_the_daemon_accepted_on_its_socket_is_signed_unless_credentialed() {
     use libatomic::atomic::repository_mutation_service_client::RepositoryMutationServiceClient;

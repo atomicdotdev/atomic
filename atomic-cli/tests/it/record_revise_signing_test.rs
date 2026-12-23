@@ -9,7 +9,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex, MutexGuard};
 
 use atomic_canonical::did::did_for_public_key;
 use atomic_core::change::signing::verify_change_signature;
@@ -349,49 +348,13 @@ fn revise_reword_with_a_bare_author_is_signed_by_the_host_default() {
     assert_eq!(change.hashed.header.authors[0].name, "dan");
 }
 
-static DAEMON_ENV: Mutex<()> = Mutex::new(());
-
-/// The daemon serves from this test process and resolves identities through
-/// the process's own identity store, so for as long as it serves that store
-/// is the fixture's. Held under one lock: the variable is process-wide.
-struct DaemonEnv {
-    _lock: MutexGuard<'static, ()>,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl DaemonEnv {
-    fn is_fixture(fixture: &Fixture) -> Self {
-        let lock = DAEMON_ENV
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var_os("ATOMIC_CONFIG_DIR");
-        std::env::set_var("ATOMIC_CONFIG_DIR", fixture.home.path().join(".atomic"));
-        Self {
-            _lock: lock,
-            previous,
-        }
-    }
-}
-
-impl Drop for DaemonEnv {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var("ATOMIC_CONFIG_DIR", value),
-            None => std::env::remove_var("ATOMIC_CONFIG_DIR"),
-        }
-    }
-}
-
 /// The daemon as the CLI's reactor mode reaches it: the same handlers behind
-/// a tonic server on a Unix socket, as `atomicd` serves them.
-struct Reactor {
-    _dir: TempDir,
-    _stop: tokio::sync::oneshot::Sender<()>,
-    _env: DaemonEnv,
-    socket: PathBuf,
-}
+/// a tonic server on a Unix socket, as `atomicd` serves them. Reactor mode
+/// listens on a Unix socket, so everything here is Unix-only.
+#[cfg(unix)]
+mod daemon {
+    use std::sync::{Arc, Mutex, MutexGuard};
 
-async fn reactor(fixture: &Fixture) -> Reactor {
     use libatomic::atomic::{
         daemon_service_server::DaemonServiceServer,
         repository_mutation_service_server::RepositoryMutationServiceServer,
@@ -401,53 +364,103 @@ async fn reactor(fixture: &Fixture) -> Reactor {
         services::{DaemonImpl, MutationImpl, QueryImpl},
         state::DaemonState,
     };
+    use tempfile::TempDir;
 
-    let dir = tempfile::Builder::new()
-        .prefix("atomicd-cli-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let socket = dir.path().join("atomicd.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let env = DaemonEnv::is_fixture(fixture);
-    let state = Arc::new(DaemonState::new());
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(DaemonServiceServer::new(DaemonImpl {
-                state: state.clone(),
-            }))
-            .add_service(RepositoryQueryServiceServer::new(QueryImpl {
-                state: state.clone(),
-            }))
-            .add_service(RepositoryMutationServiceServer::new(MutationImpl { state }))
-            .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::UnixListenerStream::new(listener),
-                async {
-                    let _ = stopped.await;
-                },
-            ),
-    );
-    while tokio::net::UnixStream::connect(&socket).await.is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    use super::{Fixture, Output};
+
+    static DAEMON_ENV: Mutex<()> = Mutex::new(());
+
+    /// The daemon serves from this test process and resolves identities
+    /// through the process's own identity store, so for as long as it serves
+    /// that store is the fixture's. Held under one lock: the variable is
+    /// process-wide.
+    struct DaemonEnv {
+        _lock: MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
     }
-    Reactor {
-        _dir: dir,
-        _stop: stop,
-        _env: env,
-        socket,
+
+    impl DaemonEnv {
+        fn is_fixture(fixture: &Fixture) -> Self {
+            let lock = DAEMON_ENV
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::env::var_os("ATOMIC_CONFIG_DIR");
+            std::env::set_var("ATOMIC_CONFIG_DIR", fixture.home.path().join(".atomic"));
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for DaemonEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("ATOMIC_CONFIG_DIR", value),
+                None => std::env::remove_var("ATOMIC_CONFIG_DIR"),
+            }
+        }
+    }
+
+    pub(super) struct Daemon {
+        _dir: TempDir,
+        _stop: tokio::sync::oneshot::Sender<()>,
+        _env: DaemonEnv,
+        pub(super) socket: std::path::PathBuf,
+    }
+
+    /// Serve the handlers for `fixture`, on a Unix socket.
+    pub(super) async fn serve(fixture: &Fixture) -> Daemon {
+        let dir = tempfile::Builder::new()
+            .prefix("atomicd-cli-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let socket = dir.path().join("atomicd.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let env = DaemonEnv::is_fixture(fixture);
+        let state = Arc::new(DaemonState::new());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(DaemonServiceServer::new(DaemonImpl {
+                    state: state.clone(),
+                }))
+                .add_service(RepositoryQueryServiceServer::new(QueryImpl {
+                    state: state.clone(),
+                }))
+                .add_service(RepositoryMutationServiceServer::new(MutationImpl { state }))
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::UnixListenerStream::new(listener),
+                    async {
+                        let _ = stopped.await;
+                    },
+                ),
+        );
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Daemon {
+            _dir: dir,
+            _stop: stop,
+            _env: env,
+            socket,
+        }
+    }
+
+    /// Run `atomic` in reactor mode, through the daemon on `socket`.
+    pub(super) fn run_over(fixture: &Fixture, socket: &std::path::Path, args: &[&str]) -> Output {
+        let output = fixture.atomic_over(Some(socket), args);
+        assert!(
+            output.status.success(),
+            "{args:?} over the daemon failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
     }
 }
 
-/// Run `atomic` in reactor mode, through the daemon on `socket`.
-fn over_daemon(fixture: &Fixture, socket: &Path, args: &[&str]) -> Output {
-    let output = fixture.atomic_over(Some(socket), args);
-    assert!(
-        output.status.success(),
-        "{args:?} over the daemon failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
+#[cfg(unix)]
+use daemon::{run_over, serve};
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -456,15 +469,15 @@ async fn reactor_record_and_revise_sign_with_the_hosts_identity() {
     fixture.identity("alice", true);
     fixture.track("a.txt", "one\n");
     let alice = fixture.member("alice");
-    let reactor = reactor(&fixture).await;
+    let daemon = serve(&fixture).await;
 
     // The CLI reaches the very same handlers, now through the daemon's own
     // socket. That is still the host's caller, so every change is signed and
     // nothing is reported unsigned.
     let before = change_files(fixture.root());
-    let output = over_daemon(
+    let output = run_over(
         &fixture,
-        &reactor.socket,
+        &daemon.socket,
         &["record", "-m", "through the daemon"],
     );
     assert!(
@@ -477,9 +490,9 @@ async fn reactor_record_and_revise_sign_with_the_hosts_identity() {
 
     std::fs::write(fixture.root().join("a.txt"), "edited\n").unwrap();
     let before = change_files(fixture.root());
-    let output = over_daemon(
+    let output = run_over(
         &fixture,
-        &reactor.socket,
+        &daemon.socket,
         &["revise", "-m", "through the daemon, edited"],
     );
     assert!(!warned_unsigned(&output));
@@ -487,9 +500,9 @@ async fn reactor_record_and_revise_sign_with_the_hosts_identity() {
     assert_signed_by(&change, &hash, &alice.key());
 
     let before = change_files(fixture.root());
-    let output = over_daemon(
+    let output = run_over(
         &fixture,
-        &reactor.socket,
+        &daemon.socket,
         &["revise", "--reword", "-m", "through the daemon, reworded"],
     );
     assert!(!warned_unsigned(&output));
@@ -515,13 +528,13 @@ async fn record_with_a_usage_context_means_the_same_author_and_signer_in_both_mo
     ]);
     fixture.track("a.txt", "one\n");
     let work = fixture.member("alice-work");
-    let reactor = reactor(&fixture).await;
+    let daemon = serve(&fixture).await;
 
     // `--usage work` names the identity for that context as the author, and
     // that same identity signs: in the default in-process mode and in reactor
     // mode, which reaches the handlers through the daemon's socket.
     let modes: [(&str, Option<&Path>); 2] =
-        [("local", None), ("reactor", Some(reactor.socket.as_path()))];
+        [("local", None), ("reactor", Some(daemon.socket.as_path()))];
     for (mode, socket) in modes {
         std::fs::write(
             fixture.root().join("a.txt"),
