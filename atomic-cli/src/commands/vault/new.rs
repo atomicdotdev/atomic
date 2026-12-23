@@ -163,6 +163,9 @@ impl Command for New {
 
 impl New {
     fn create(&self) -> CliResult<()> {
+        // Before the repository is opened: the body may come from a pipe, and
+        // an `atomic` command writing to it needs the database this would hold.
+        let body = self.read_body()?;
         let repo = open_for_write()?;
         let registry = repo
             .kind_registry(&KindSource::WorkingCopy)
@@ -261,7 +264,6 @@ impl New {
         if let Some(title) = &self.title {
             fm.insert("title".into(), Value::String(title.clone()));
         }
-        let body = self.read_body()?;
         let document = render_frontmatter_document(&fm, &body);
 
         // Validate the exact bytes that would be written (fail closed).

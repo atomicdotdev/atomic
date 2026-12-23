@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
@@ -60,8 +60,9 @@ impl Fixture {
         self.repo.path()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(ATOMIC_BIN)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(ATOMIC_BIN);
+        command
             .args(args)
             .current_dir(self.root())
             .env("HOME", self.home.path())
@@ -69,9 +70,12 @@ impl Fixture {
             .env("ATOMIC_SERVICE", "local")
             .env_remove("ATOMIC_RPC")
             .env("ATOMIC_NONINTERACTIVE", "1")
-            .env("NO_COLOR", "1")
-            .output()
-            .expect("run atomic")
+            .env("NO_COLOR", "1");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("run atomic")
     }
 
     /// Run, assert success, return stdout.
@@ -340,6 +344,36 @@ fn new_validates_before_writing() {
 
     let valid = f.ok(&["vault", "kind", "validate"]);
     assert!(valid.contains("2 instances conform"), "{valid}");
+}
+
+/// The body can be piped from another `atomic` command, so `vault new` must not
+/// hold the repository while it waits for stdin: the other command would give up
+/// on the lock, and the end of its output would read as an empty body.
+#[test]
+fn new_does_not_hold_the_repository_while_reading_stdin() {
+    use std::io::Write;
+
+    let f = Fixture::new();
+    f.write_definition("adr", ADR_DEFINITION);
+    let mut new = f
+        .command(&["vault", "new", "adr", "--title", "Piped", "--body-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough for it to reach the read.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let other = f.run(&["vault", "list"]);
+    let mut stdin = new.stdin.take().unwrap();
+    stdin.write_all(b"From the pipe.").unwrap();
+    drop(stdin);
+    let out = new.wait_with_output().unwrap();
+
+    assert!(other.status.success(), "{other:?}");
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&f.instances("adr")[0]).unwrap();
+    assert!(text.ends_with("---\nFrom the pipe.\n"), "{text}");
 }
 
 #[test]
