@@ -283,10 +283,9 @@ pub(super) fn parameters(node: Node<'_>, source: &str, language: Language) -> Me
             && !(matches!(
                 language,
                 Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
-            )
-                && parameter
-                    .child_by_field_name("pattern")
-                    .is_some_and(|pattern| text(pattern, source) == "this"))
+            ) && parameter
+                .child_by_field_name("pattern")
+                .is_some_and(|pattern| text(pattern, source) == "this"))
     });
     if language == Language::Python && method(node, language) {
         let is_static = node

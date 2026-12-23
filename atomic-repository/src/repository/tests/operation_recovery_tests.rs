@@ -1023,7 +1023,11 @@ fn symlink_mode_0777_inside_directory_passes_backup_and_o1_shelf_switch_and_undo
     let base_view = repo.current_view().to_string();
 
     // Track `.atomicignore` ignoring `node_modules/` and `dist/`, plus a tracked file.
-    std::fs::write(repo.root().join(".atomicignore"), ".atomic\nnode_modules/\ndist/\n").unwrap();
+    std::fs::write(
+        repo.root().join(".atomicignore"),
+        ".atomic\nnode_modules/\ndist/\n",
+    )
+    .unwrap();
     std::fs::write(repo.root().join("index.js"), "console.log('base');\n").unwrap();
     repo.add(".atomicignore", crate::TrackingOptions::default())
         .unwrap();
@@ -1048,7 +1052,11 @@ fn symlink_mode_0777_inside_directory_passes_backup_and_o1_shelf_switch_and_undo
     let bin_dir = repo.root().join("node_modules/.bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     std::fs::create_dir_all(repo.root().join("node_modules/pkg")).unwrap();
-    std::fs::write(repo.root().join("node_modules/pkg/cli.js"), "#!/usr/bin/env node\n").unwrap();
+    std::fs::write(
+        repo.root().join("node_modules/pkg/cli.js"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
     let link_path = bin_dir.join("pkg");
     std::os::unix::fs::symlink("../pkg/cli.js", &link_path).unwrap();
     #[cfg(target_os = "macos")]
@@ -1107,7 +1115,10 @@ fn symlink_mode_0777_inside_directory_passes_backup_and_o1_shelf_switch_and_undo
             90,
         )
         .unwrap();
-    assert!(prepared.backup_root().join("entries/0000000000/value").is_dir());
+    assert!(prepared
+        .backup_root()
+        .join("entries/0000000000/value")
+        .is_dir());
     // Roll back the standalone prepared op before testing real view switch.
     repo.recover_incomplete_operation(&lock).unwrap();
     drop(lock);
@@ -1134,7 +1145,9 @@ fn symlink_mode_0777_inside_directory_passes_backup_and_o1_shelf_switch_and_undo
     let switch_op_id = {
         let txn = repo.pristine.read_txn().unwrap();
         let heads = txn
-            .get_operation_heads(atomic_core::operation::OperationScope::WorkingCopy(working_copy))
+            .get_operation_heads(atomic_core::operation::OperationScope::WorkingCopy(
+                working_copy,
+            ))
             .unwrap();
         heads.as_slice()[0]
     };
@@ -1245,8 +1258,14 @@ fn paired_shelf_transfer_crash_recovery_moves_directory_back_without_deep_copy()
     let prepared = repo
         .prepare_switch_operation(&lock, state.clone(), state, effects, actor(), 91)
         .unwrap();
-    assert!(prepared.backup_root().join("entries/0000000000/moved").is_file());
-    assert!(!prepared.backup_root().join("entries/0000000000/value").exists());
+    assert!(prepared
+        .backup_root()
+        .join("entries/0000000000/moved")
+        .is_file());
+    assert!(!prepared
+        .backup_root()
+        .join("entries/0000000000/value")
+        .exists());
 
     // Simulate crash right after `rename(workspace_dir, shelf_dir)` before receipts commit.
     std::fs::create_dir_all(shelf_dir.parent().unwrap()).unwrap();

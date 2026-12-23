@@ -304,11 +304,9 @@ impl Repository {
     /// Whether this repository has opted into the review workflow (any retained
     /// approval, review subject, or review intent).
     pub(crate) fn has_published_review_workflow(&self) -> Result<bool, RepositoryError> {
-        if self
-            .vault_list(PREFIX, None)?
-            .iter()
-            .any(|entry| entry.path.ends_with("/subject.md") || entry.path.ends_with("/approval.md"))
-        {
+        if self.vault_list(PREFIX, None)?.iter().any(|entry| {
+            entry.path.ends_with("/subject.md") || entry.path.ends_with("/approval.md")
+        }) {
             return Ok(true);
         }
         Ok(self

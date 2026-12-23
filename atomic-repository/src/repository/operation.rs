@@ -3221,10 +3221,7 @@ impl Repository {
                             .map_err(pristine_error)?;
                         shelf_txn.commit()?;
                     }
-                    (
-                        LeaseClassification::AlreadyApplied,
-                        LeaseClassification::AlreadyApplied,
-                    ) => {
+                    (LeaseClassification::AlreadyApplied, LeaseClassification::AlreadyApplied) => {
                         let mut wrote = false;
                         if !completed.contains(&src_effect.ordinal) {
                             let receipt = deterministic_effect_receipt(

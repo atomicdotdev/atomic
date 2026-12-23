@@ -1680,10 +1680,7 @@ fn unsigned_done_transitions_are_refused_by_update_and_vault_sync() {
     let original_rev = std::fs::read_to_string(&rev_disk).unwrap();
     let edited_rev = original_rev.replacen("status: in_progress", "status: done", 1);
     std::fs::write(&rev_disk, &edited_rev).unwrap();
-    let err = repo
-        .vault_record_working_copy()
-        .unwrap_err()
-        .to_string();
+    let err = repo.vault_record_working_copy().unwrap_err().to_string();
     assert!(
         err.contains("--approve"),
         "manual disk edit of review intent to done must be refused by vault sync: {err}"
@@ -1699,10 +1696,7 @@ fn unsigned_done_transitions_are_refused_by_update_and_vault_sync() {
     let original_src = std::fs::read_to_string(&src_disk).unwrap();
     let edited_src = original_src.replacen("status: needs-review", "status: done", 1);
     std::fs::write(&src_disk, &edited_src).unwrap();
-    let err = repo
-        .vault_record_working_copy()
-        .unwrap_err()
-        .to_string();
+    let err = repo.vault_record_working_copy().unwrap_err().to_string();
     assert!(
         err.contains("--approve"),
         "manual disk edit of source intent to done must be refused by vault sync: {err}"
@@ -1817,7 +1811,8 @@ fn reopen_recovers_unsigned_done_review_and_source_and_unblocks_approve_and_inse
 }
 
 #[test]
-fn sequential_intent_modifying_same_file_after_insertion_is_not_blocked_by_historical_done_intent() {
+fn sequential_intent_modifying_same_file_after_insertion_is_not_blocked_by_historical_done_intent()
+{
     // Round 1: approve and insert source intent 1 (which created/modified lib.rs) into target.
     let (repo, dir, identity, pair, first_subject) = setup_fixture(1, false, true);
     let target = repo
@@ -1911,7 +1906,9 @@ fn sequential_intent_modifying_same_file_after_insertion_is_not_blocked_by_histo
     report["graph"]["scope"]["intent_sources"] = json!({
         signed.id.as_str(): bridge::source_content_hash(&second_inputs)
     });
-    let second_subject = repo.prepare_source_review_subject(&second.id, report).unwrap();
+    let second_subject = repo
+        .prepare_source_review_subject(&second.id, report)
+        .unwrap();
     let second_review = repo.open_review_intent(&second_subject).unwrap();
     finish_agent_checks(&repo, &second_review);
     let second_approval = repo

@@ -2712,7 +2712,9 @@ fn large(x:i32) {
                 .unwrap(),
         )
         .unwrap();
-        assert!(mjs_doc["visuals"]["hero"].get("unsupported_languages").is_none());
+        assert!(mjs_doc["visuals"]["hero"]
+            .get("unsupported_languages")
+            .is_none());
         assert!(
             !mjs_doc["visuals"]["call_flow"]["changed"]
                 .as_array()

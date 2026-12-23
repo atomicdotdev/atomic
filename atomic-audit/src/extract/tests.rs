@@ -572,7 +572,11 @@ const helper = (a, b) => a + b;
         measured(2)
     );
     assert_eq!(
-        value(&result, Metric::CyclomaticComplexity, "function:buildRoute:1"),
+        value(
+            &result,
+            Metric::CyclomaticComplexity,
+            "function:buildRoute:1"
+        ),
         measured(3)
     );
     assert_eq!(
@@ -580,7 +584,11 @@ const helper = (a, b) => a + b;
         measured(1)
     );
     assert_eq!(
-        value(&result, Metric::CyclomaticComplexity, "function:formatStep:1"),
+        value(
+            &result,
+            Metric::CyclomaticComplexity,
+            "function:formatStep:1"
+        ),
         measured(2)
     );
     assert_eq!(
@@ -601,7 +609,11 @@ const helper = (a, b) => a + b;
 
     let jsx = "import { Badge } from './Badge.jsx';\nexport const Card = ({ title }) => <section><Badge text={title} /></section>;\n";
     let jsx_result = run(vec![added("src/Card.jsx", jsx)]);
-    assert!(jsx_result.diagnostics.is_empty(), "{:?}", jsx_result.diagnostics);
+    assert!(
+        jsx_result.diagnostics.is_empty(),
+        "{:?}",
+        jsx_result.diagnostics
+    );
     assert_eq!(
         value(&jsx_result, Metric::DependencyFanOut, "src/Card.jsx"),
         measured(1)

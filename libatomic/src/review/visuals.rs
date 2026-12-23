@@ -769,7 +769,11 @@ fn build_verify_items(
             .unwrap_or_else(|| item.finding.requirement_or_rule.id.clone());
         let tone = if sev >= 3 { "danger" } else { "amber" };
         let badge = match &item.comparison {
-            Some(c) => format!("{} · {}", title_case(severity_name(&item.finding.severity)), c.status),
+            Some(c) => format!(
+                "{} · {}",
+                title_case(severity_name(&item.finding.severity)),
+                c.status
+            ),
             None => title_case(severity_name(&item.finding.severity)),
         };
         candidates.push((
@@ -932,7 +936,10 @@ fn build_risk_gauges(graph: &ReviewGraph) -> Vec<RiskGauge> {
             Some(1),
             Some(profile.api_growth as usize),
             if public_churn.is_some() {
-                format!("{} modified production signature(s)", facts.signature_changes)
+                format!(
+                    "{} modified production signature(s)",
+                    facts.signature_changes
+                )
             } else {
                 "Surface measurements unavailable for part of scope".into()
             },
@@ -1031,7 +1038,9 @@ fn build_metric_deltas(
         rows.sort_by(|a, b| {
             let score = |r: &MetricDeltaRow| -> (u8, i64, i64) {
                 match r.status.as_str() {
-                    "delta" if r.delta.is_some_and(|d| d != 0) => (0, -r.delta.unwrap().abs(), -r.after.unwrap_or(0)),
+                    "delta" if r.delta.is_some_and(|d| d != 0) => {
+                        (0, -r.delta.unwrap().abs(), -r.after.unwrap_or(0))
+                    }
                     "new" => (1, -r.after.unwrap_or(0), 0),
                     "removed" => (2, -r.before.unwrap_or(0), 0),
                     "snapshot" => (3, -r.after.unwrap_or(0), 0),
@@ -1145,7 +1154,9 @@ fn build_treemap(
                 .or_else(|| {
                     node.properties["observation"]["before"]["value"]
                         .as_u64()
-                        .filter(|_| node.properties["observation"]["before"]["status"] == "measured")
+                        .filter(|_| {
+                            node.properties["observation"]["before"]["status"] == "measured"
+                        })
                 })
                 .unwrap_or(0);
             files.entry(path.to_string()).or_default().code_lines += value;
@@ -1268,63 +1279,66 @@ fn build_call_flow(
             _ => u32::MAX,
         }
     };
-    let region_for_symbol =
-        |path: &str, side_hint: Option<&str>, line: u32, symbol_id: Option<&str>| -> Option<String> {
-            // 1. Exact changed_function match by symbol id and preferred side
-            if let Some(sym) = symbol_id {
-                if let Some(found) = regions
-                    .iter()
-                    .filter(|r| {
-                        r.path == path
-                            && side_hint.is_none_or(|s| r.side == s)
-                            && r.impact.iter().any(|item| {
-                                item["kind"] == "changed_function" && item["function"]["id"] == sym
-                            })
-                    })
-                    .min_by_key(|r| span_of(r))
-                {
-                    return Some(found.id.clone());
-                }
-            }
-            // 2. Tightest risk-eligible region on the preferred side covering `line`
+    let region_for_symbol = |path: &str,
+                             side_hint: Option<&str>,
+                             line: u32,
+                             symbol_id: Option<&str>|
+     -> Option<String> {
+        // 1. Exact changed_function match by symbol id and preferred side
+        if let Some(sym) = symbol_id {
             if let Some(found) = regions
                 .iter()
                 .filter(|r| {
                     r.path == path
-                        && !r.impact.is_empty()
                         && side_hint.is_none_or(|s| r.side == s)
-                        && r.start_line.is_some_and(|s| s <= line)
-                        && r.end_line.is_some_and(|e| e >= line)
+                        && r.impact.iter().any(|item| {
+                            item["kind"] == "changed_function" && item["function"]["id"] == sym
+                        })
                 })
-                .min_by_key(|r| (u8::from(r.start_line != Some(line)), span_of(r)))
+                .min_by_key(|r| span_of(r))
             {
                 return Some(found.id.clone());
             }
-            // 3. Any risk-eligible region on `path` covering `line` (either side)
-            if let Some(found) = regions
-                .iter()
-                .filter(|r| {
-                    r.path == path
-                        && !r.impact.is_empty()
-                        && r.start_line.is_some_and(|s| s <= line)
-                        && r.end_line.is_some_and(|e| e >= line)
-                })
-                .min_by_key(|r| (u8::from(r.start_line != Some(line)), span_of(r)))
-            {
-                return Some(found.id.clone());
-            }
-            // 4. Tightest enclosing region on `path` covering `line`
-            regions
-                .iter()
-                .filter(|r| {
-                    r.path == path
-                        && r.start_line.is_some_and(|s| s <= line)
-                        && r.end_line.is_some_and(|e| e >= line)
-                })
-                .min_by_key(|r| (u8::from(r.start_line != Some(line)), span_of(r)))
-                .map(|r| r.id.clone())
-                .or_else(|| path_regions.get(path).cloned())
-        };
+        }
+        // 2. Tightest risk-eligible region on the preferred side covering `line`
+        if let Some(found) = regions
+            .iter()
+            .filter(|r| {
+                r.path == path
+                    && !r.impact.is_empty()
+                    && side_hint.is_none_or(|s| r.side == s)
+                    && r.start_line.is_some_and(|s| s <= line)
+                    && r.end_line.is_some_and(|e| e >= line)
+            })
+            .min_by_key(|r| (u8::from(r.start_line != Some(line)), span_of(r)))
+        {
+            return Some(found.id.clone());
+        }
+        // 3. Any risk-eligible region on `path` covering `line` (either side)
+        if let Some(found) = regions
+            .iter()
+            .filter(|r| {
+                r.path == path
+                    && !r.impact.is_empty()
+                    && r.start_line.is_some_and(|s| s <= line)
+                    && r.end_line.is_some_and(|e| e >= line)
+            })
+            .min_by_key(|r| (u8::from(r.start_line != Some(line)), span_of(r)))
+        {
+            return Some(found.id.clone());
+        }
+        // 4. Tightest enclosing region on `path` covering `line`
+        regions
+            .iter()
+            .filter(|r| {
+                r.path == path
+                    && r.start_line.is_some_and(|s| s <= line)
+                    && r.end_line.is_some_and(|e| e >= line)
+            })
+            .min_by_key(|r| (u8::from(r.start_line != Some(line)), span_of(r)))
+            .map(|r| r.id.clone())
+            .or_else(|| path_regions.get(path).cloned())
+    };
 
     let mut issue_symbols = BTreeSet::<String>::new();
     let mut issue_pairs = BTreeSet::<(String, String)>::new();
@@ -1362,20 +1376,22 @@ fn build_call_flow(
             let reg = loc.and_then(|l| {
                 region_for_symbol(&l.path, side_hint, l.start_line, Some(func.id.as_str()))
             });
-            changed_map.entry(func.id.clone()).or_insert_with(|| CallFlowNode {
-                id: func.id.clone(),
-                label: presentation::subject_label(&func.id).into(),
-                component: component(&path),
-                test_support: test_support(&path, &func.id),
-                change: func.change.clone(),
-                signature_changed: func.signature_changed,
-                has_issue: issue_symbols.contains(&func.id),
-                sides,
-                region_id: reg,
-                start_line: loc.map(|l| l.start_line),
-                end_line: loc.map(|l| l.end_line),
-                path,
-            });
+            changed_map
+                .entry(func.id.clone())
+                .or_insert_with(|| CallFlowNode {
+                    id: func.id.clone(),
+                    label: presentation::subject_label(&func.id).into(),
+                    component: component(&path),
+                    test_support: test_support(&path, &func.id),
+                    change: func.change.clone(),
+                    signature_changed: func.signature_changed,
+                    has_issue: issue_symbols.contains(&func.id),
+                    sides,
+                    region_id: reg,
+                    start_line: loc.map(|l| l.start_line),
+                    end_line: loc.map(|l| l.end_line),
+                    path,
+                });
         }
     }
 
@@ -1401,29 +1417,30 @@ fn build_call_flow(
         ] {
             for call in calls {
                 if !changed_map.contains_key(&call.caller) {
-                    let entry = caller_map.entry(call.caller.clone()).or_insert_with(|| {
-                        CallFlowNode {
-                            id: call.caller.clone(),
-                            label: presentation::subject_label(&call.caller).into(),
-                            path: call.location.path.clone(),
-                            component: component(&call.location.path),
-                            test_support: test_support(&call.location.path, &call.caller),
-                            change: "caller".into(),
-                            signature_changed: false,
-                            has_issue: issue_symbols.contains(&call.caller)
-                                || !call.target_present
-                                || !call.visibility_compatible,
-                            sides: Vec::new(),
-                            region_id: region_for_symbol(
-                                &call.location.path,
-                                Some(side),
-                                call.location.start_line,
-                                None,
-                            ),
-                            start_line: Some(call.location.start_line),
-                            end_line: Some(call.location.end_line),
-                        }
-                    });
+                    let entry =
+                        caller_map
+                            .entry(call.caller.clone())
+                            .or_insert_with(|| CallFlowNode {
+                                id: call.caller.clone(),
+                                label: presentation::subject_label(&call.caller).into(),
+                                path: call.location.path.clone(),
+                                component: component(&call.location.path),
+                                test_support: test_support(&call.location.path, &call.caller),
+                                change: "caller".into(),
+                                signature_changed: false,
+                                has_issue: issue_symbols.contains(&call.caller)
+                                    || !call.target_present
+                                    || !call.visibility_compatible,
+                                sides: Vec::new(),
+                                region_id: region_for_symbol(
+                                    &call.location.path,
+                                    Some(side),
+                                    call.location.start_line,
+                                    None,
+                                ),
+                                start_line: Some(call.location.start_line),
+                                end_line: Some(call.location.end_line),
+                            });
                     if !entry.sides.iter().any(|s| s == side) {
                         entry.sides.push(side.into());
                     }
@@ -1639,10 +1656,7 @@ fn build_conformance_trace(
         let human_key = if !node.human_key.is_empty() {
             node.human_key.clone()
         } else {
-            document["id"]
-                .as_str()
-                .unwrap_or(&node.id)
-                .to_string()
+            document["id"].as_str().unwrap_or(&node.id).to_string()
         };
         let description = node
             .why
@@ -1828,14 +1842,16 @@ fn build_conformance_trace(
                 .iter()
                 .filter_map(|sat| resolve_satisfies(&node.id, sat))
                 .collect();
-            let entry = tasks_map.entry(task.id.clone()).or_insert_with(|| TraceTask {
-                id: task.id.clone(),
-                label: task_label(&task.id, idx + 1),
-                text: task.text.clone(),
-                status: task.task_status.clone(),
-                intent_id: node.id.clone(),
-                criterion_id: matching_cids.first().cloned(),
-            });
+            let entry = tasks_map
+                .entry(task.id.clone())
+                .or_insert_with(|| TraceTask {
+                    id: task.id.clone(),
+                    label: task_label(&task.id, idx + 1),
+                    text: task.text.clone(),
+                    status: task.task_status.clone(),
+                    intent_id: node.id.clone(),
+                    criterion_id: matching_cids.first().cloned(),
+                });
             if entry.criterion_id.is_none() {
                 entry.criterion_id = matching_cids.first().cloned();
             }
@@ -2038,7 +2054,9 @@ fn title_case(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atomic_audit::impact::{ChangedFunction, ContractAssessment, DirectCall, ImpactReport, SourceLocation};
+    use atomic_audit::impact::{
+        ChangedFunction, ContractAssessment, DirectCall, ImpactReport, SourceLocation,
+    };
     use atomic_audit::risk::{RiskEvaluation, RiskFacts, RiskLevel, RiskProfile};
     use atomic_canonical::review_finding::{
         Confidence, CriterionAssessment, Introduction, IntroductionStatus, Location, ReviewFinding,
@@ -2584,9 +2602,10 @@ mod tests {
         assert_eq!(trace.tasks[0].id, "task-1");
         let paths: Vec<&str> = trace.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["src/tracks.mjs"]);
-        assert!(trace.edges.iter().any(|e| {
-            e.from == "ac-1" && e.to == "task-1" && e.kind == "satisfied_by"
-        }));
+        assert!(trace
+            .edges
+            .iter()
+            .any(|e| { e.from == "ac-1" && e.to == "task-1" && e.kind == "satisfied_by" }));
         assert!(trace.edges.iter().any(|e| {
             e.from == "task-1" && e.to == "trace-file:src/tracks.mjs" && e.kind == "task_file"
         }));
