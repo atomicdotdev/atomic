@@ -43,6 +43,7 @@ use crate::error::{CliError, CliResult};
 
 pub mod init;
 pub mod list;
+pub(crate) mod shapes;
 pub mod show;
 pub mod validate;
 

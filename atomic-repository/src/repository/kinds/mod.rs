@@ -313,6 +313,26 @@ impl<'r> KindFiles<'r> {
         Ok(out)
     }
 
+    /// Every `.md` file under `dir/`, vault-relative and sorted.
+    pub(crate) fn list_files_under(&self, dir: &str) -> Result<Vec<String>, RepositoryError> {
+        let prefix = format!("{dir}/");
+        let mut out: Vec<String> = match &self.inner {
+            FilesInner::WorkingCopy { vault_dir } => {
+                let mut files = Vec::new();
+                walk_files(&vault_dir.join(dir), dir, &mut files)?;
+                files.into_iter().filter(|p| p.ends_with(".md")).collect()
+            }
+            FilesInner::View { paths, .. } => paths
+                .iter()
+                .filter(|p| p.starts_with(&prefix) && p.ends_with(".md"))
+                .cloned()
+                .collect(),
+        };
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     fn cache_key(&self) -> Option<Merkle> {
         match &self.inner {
             FilesInner::WorkingCopy { .. } => None,
@@ -356,6 +376,27 @@ fn safe_relative(path: &str) -> bool {
         && path
             .split('/')
             .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+fn read_source_entry(
+    files: &KindFiles<'_>,
+    path: &str,
+    entry_type: atomic_core::pristine::VaultEntryType,
+) -> Result<Option<atomic_core::pristine::VaultEntry>, RepositoryError> {
+    let Some(bytes) = files.read(path)? else {
+        return Ok(None);
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+    let (frontmatter_json, body) =
+        super::vault_frontmatter::parse_vault_frontmatter_at(Some(path), text);
+    Ok(Some(atomic_core::pristine::VaultEntry::new(
+        entry_type,
+        body.into_bytes(),
+        frontmatter_json,
+        String::new(),
+    )))
 }
 
 fn walk_files(dir: &Path, rel: &str, out: &mut Vec<String>) -> Result<(), RepositoryError> {
@@ -501,6 +542,100 @@ impl Repository {
             }
         };
         Ok(KindFiles { repo: self, inner })
+    }
+
+    /// Project the kind rows of `source` to KG nodes and edges strictly from
+    /// `source`'s own file set, without reading or mutating the ambient
+    /// projection.
+    ///
+    /// The SHACL gate validates the rows the source actually has — a working
+    /// copy that has not been ingested, or a view whose rows are not the last
+    /// deflate — so all kind definitions, kind instances, intents, and memories
+    /// are loaded from `source` into an in-memory vault before projecting.
+    /// When `only` selects one kind, target nodes referenced across kinds are
+    /// included with their full extension classes so SHACL `sh:class` checks
+    /// pass without widening validation to unrelated kinds.
+    ///
+    /// Completely read-only: requires an existing project identity and never
+    /// starts a write transaction. See ADR 0001 decisions 2 and 3.
+    pub fn kind_kg_graph(
+        &self,
+        source: &KindSource,
+        only: Option<&str>,
+    ) -> Result<(Vec<atomic_core::KgNode>, Vec<atomic_core::KgEdge>), RepositoryError> {
+        let project = self.project_id()?;
+        let files = self.kind_files(source)?;
+        let registry = self.kind_registry_for(&files)?;
+
+        let mut all_rows: Vec<(String, atomic_core::pristine::VaultEntry)> = Vec::new();
+        let mut selected_kind_indices: Vec<usize> = Vec::new();
+        let mut other_kind_indices: Vec<usize> = Vec::new();
+
+        for entry in registry.kinds() {
+            let is_selected = only.is_none_or(|name| name == entry.name());
+            let paths = std::iter::once(&entry.definition.def_path).chain(&entry.instances);
+            for path in paths {
+                let Some(row) = read_source_entry(
+                    &files,
+                    path,
+                    atomic_core::pristine::VaultEntryType::Scratch,
+                )?
+                else {
+                    continue;
+                };
+                let idx = all_rows.len();
+                all_rows.push((path.clone(), row));
+                if is_selected {
+                    selected_kind_indices.push(idx);
+                } else {
+                    other_kind_indices.push(idx);
+                }
+            }
+        }
+
+        for (dir, entry_type) in [
+            ("intents", atomic_core::pristine::VaultEntryType::Intent),
+            ("memory", atomic_core::pristine::VaultEntryType::Memory),
+        ] {
+            for path in files.list_files_under(dir)? {
+                if let Some(row) = read_source_entry(&files, &path, entry_type)? {
+                    all_rows.push((path, row));
+                }
+            }
+        }
+
+        let stored_manifest = self.vault_manifest()?;
+        let vault = super::kg_rebuild::SuppliedVault::new(&all_rows)?
+            .with_manifest_for_present_paths(&stored_manifest);
+        let projection =
+            super::vault_projection::VaultProjection::new(&vault, project, Vec::new())?;
+
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        for &idx in &selected_kind_indices {
+            let (path, entry) = &all_rows[idx];
+            let graph = projection.extract(path, entry)?;
+            nodes.extend(graph.nodes);
+            edges.extend(graph.edges);
+        }
+
+        if only.is_some() {
+            let referenced: HashSet<String> = edges.iter().map(|e| e.to_id.clone()).collect();
+            for &idx in &other_kind_indices {
+                let (path, entry) = &all_rows[idx];
+                let Some(subject) = projection.subject_for_path(path) else {
+                    continue;
+                };
+                if !referenced.contains(subject) {
+                    continue;
+                }
+                let graph = projection.extract(path, entry)?;
+                nodes.extend(graph.nodes.into_iter().filter(|n| n.id == subject));
+            }
+        }
+
+        let nodes = super::vault_projection::merge_kind_nodes(nodes);
+        Ok((nodes, edges))
     }
 
     /// The kind registry of `source`.

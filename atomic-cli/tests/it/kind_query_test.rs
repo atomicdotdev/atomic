@@ -431,9 +431,17 @@ fn neighbors_show_kind_instances_and_their_relations() {
         "{graph:#}"
     );
 
-    // One class for every kind node; membership is metadata and a real triple.
+    // The hub carries the workflow Concept class; an instance also carries its
+    // project-scoped custom-kind class in `types`.
     for node in graph["nodes"].as_array().unwrap() {
-        assert_eq!(node["types"], serde_json::json!([CONCEPT]), "{node:#}");
+        match node["metadata"]["kind_class"].as_str() {
+            Some(kind_class) => assert_eq!(
+                node["types"],
+                serde_json::json!([CONCEPT, kind_class]),
+                "{node:#}"
+            ),
+            None => assert_eq!(node["types"], serde_json::json!([CONCEPT]), "{node:#}"),
+        }
         assert_eq!(node["source"], "vault", "{node:#}");
     }
     let node = node_named(&graph, second_id);
@@ -811,4 +819,126 @@ fn the_hub_answers_for_the_last_deflate_and_not_for_every_view() {
     assert_eq!(instances(&f), 0, "switching back does not deflate");
     f.ok(&["vault", "sync"]);
     assert_eq!(instances(&f), 1);
+}
+
+/// `query validate --profile kind` runs the same generated-shape gate as
+/// `kind validate`, so a server-side caller can validate kinds without the
+/// CLI-only command. See ADR 0001 decision 5.
+#[test]
+fn query_validate_kind_profile_runs_the_generated_shapes() {
+    let (f, _first, _second) = adr_fixture();
+    let report = f.json(&["query", "validate", "--profile", "kind", "--format", "json"]);
+    assert_eq!(report["profile"], "kind", "{report:#}");
+    assert_eq!(report["conforms"], true, "{report:#}");
+    let coverage = report["target_coverage"]
+        .as_array()
+        .expect("target_coverage array");
+    assert_eq!(
+        coverage.len(),
+        1,
+        "only the generated adr shape should run (no leaked projection shapes): {report:#}"
+    );
+    assert!(
+        coverage[0]["shape"]
+            .as_str()
+            .is_some_and(|shape| shape.ends_with(":kind:adr")),
+        "{report:#}"
+    );
+    assert!(
+        coverage[0]["evaluated"]
+            .as_u64()
+            .is_some_and(|evaluated| evaluated >= 2),
+        "{report:#}"
+    );
+}
+
+fn constraint_components(report: &Value) -> Vec<String> {
+    report["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .filter_map(|r| r["source_constraint_component"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The kind profile is the same closed gate as `kind validate`: an instance
+/// with an undeclared field and an out-of-enum status does not conform.
+#[test]
+fn query_validate_kind_profile_rejects_a_broken_instance() {
+    let (f, _first, _second) = adr_fixture();
+    let broken = f
+        .root()
+        .join(".vault/kinds/adr/01M85C09EPAVHNW5WW5A56K0CD.md");
+    fs::write(
+        &broken,
+        "---\nuid: 01M85C09EPAVHNW5WW5A56K0CD\ntitle: Broken\nstatus: draft\nbogus: x\n---\n",
+    )
+    .unwrap();
+    let out = f.run(&["query", "validate", "--profile", "kind", "--format", "json"]);
+    assert!(!out.status.success(), "a broken kind must fail the gate");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["profile"], "kind", "{report:#}");
+    assert_eq!(report["conforms"], false, "{report:#}");
+    let components = constraint_components(&report);
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#ClosedConstraintComponent")),
+        "expected ClosedConstraintComponent for bogus field: {report:#}"
+    );
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#InConstraintComponent")),
+        "expected InConstraintComponent for out-of-enum status: {report:#}"
+    );
+}
+
+/// An instance with only an undeclared field fails with `ClosedConstraintComponent`,
+/// and an instance whose frontmatter `uid` differs from its filename fails with
+/// `SPARQLConstraintComponent`.
+#[test]
+fn query_validate_kind_profile_catches_undeclared_field_only_and_uid_mismatch() {
+    let (f, _first, _second) = adr_fixture();
+    let undeclared = f
+        .root()
+        .join(".vault/kinds/adr/01M85C09EPAVHNW5WW5A56K0CE.md");
+    fs::write(
+        &undeclared,
+        "---\nuid: 01M85C09EPAVHNW5WW5A56K0CE\ntitle: Extra only\nstatus: accepted\nextra: surprise\n---\nValid body.\n",
+    )
+    .unwrap();
+    let out = f.run(&["query", "validate", "--profile", "kind", "--format", "json"]);
+    assert!(!out.status.success(), "undeclared field must fail the gate");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["conforms"], false, "{report:#}");
+    let components = constraint_components(&report);
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#ClosedConstraintComponent")),
+        "expected ClosedConstraintComponent: {report:#}"
+    );
+    fs::remove_file(&undeclared).unwrap();
+
+    let mismatched = f
+        .root()
+        .join(".vault/kinds/adr/01M85C09EPAVHNW5WW5A56K0CF.md");
+    fs::write(
+        &mismatched,
+        "---\nuid: 01M85C09EPAVHNW5WW5A56K0CG\ntitle: Wrong uid\nstatus: accepted\n---\nValid body.\n",
+    )
+    .unwrap();
+    let out = f.run(&["query", "validate", "--profile", "kind", "--format", "json"]);
+    assert!(!out.status.success(), "uid mismatch must fail the gate");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["conforms"], false, "{report:#}");
+    let components = constraint_components(&report);
+    assert!(
+        components
+            .iter()
+            .any(|c| c.ends_with("#SPARQLConstraintComponent")),
+        "expected SPARQLConstraintComponent for uid mismatch: {report:#}"
+    );
 }

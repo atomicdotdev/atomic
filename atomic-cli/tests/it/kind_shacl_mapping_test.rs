@@ -1,10 +1,13 @@
-//! What the kind spec language means in SHACL, run instead of read.
+//! What the kind spec language means in SHACL-Core, run instead of read.
 //!
-//! One ADR spec goes through `validate_instance`; the same rules, written by hand
-//! as a shape, go through `atomic_shacl::validate_ntriples`. Each row edits one
-//! good instance, derives its triples, and pins both outcomes exactly. `witness`
-//! is the mapping's projection rule, and the shape is the spec's translation: no
-//! production code does either, and the spec language does not compile to SHACL.
+//! This file is the historical SHACL-Core baseline comparison: one ADR spec
+//! goes through `validate_instance`; the same rules, written by hand as a
+//! SHACL-Core shape, go through `atomic_shacl::validate_ntriples`. Each row
+//! edits one good instance, derives its triples via the local `witness` helper,
+//! and pins both outcomes to document where pure SHACL-Core agrees or diverges.
+//! Production code compiles shapes via `atomic_shacl::kind_shapes::shape_for`
+//! (adding SPARQL constraints and adapter bookkeeping ignore-lists), which is
+//! pinned in `atomic-shacl/tests/kind_shapes.rs`.
 //!
 //! The rows split three ways:
 //! - [`AGREE`]: both reject, value for value, and a code pairs with one component.

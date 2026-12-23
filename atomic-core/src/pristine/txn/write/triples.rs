@@ -7,6 +7,7 @@ use crate::pristine::tables::*;
 use crate::pristine::traits::{KgMutTxnT, KgTxnT};
 use crate::pristine::vault::{KgEdge, KgNode};
 
+use super::super::kg_projection::validate_kg_node_classes;
 use super::WriteTxn;
 
 const KG_FTS_REVERSE_SCHEMA_KEY: &str = "fts_reverse_schema";
@@ -341,16 +342,7 @@ impl<'a> KgMutTxnT for WriteTxn<'a> {
         if !self.kg_writes_enabled()? {
             return Ok(());
         }
-        if node.types.is_empty()
-            || node
-                .types
-                .iter()
-                .any(|iri| crate::kg::ontology::Class::from_iri(iri).is_none())
-        {
-            return Err(PristineError::Serialization {
-                message: "node must have canonical asserted classes".into(),
-            });
-        }
+        validate_kg_node_classes(node)?;
         let old_types: Vec<String> = self
             .txn
             .open_multimap_table(KG_TYPES)?
