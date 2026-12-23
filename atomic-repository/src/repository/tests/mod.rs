@@ -50,6 +50,7 @@ mod shadow_lock_tests;
 mod shim_git_journal_tests;
 mod snapshot_tests;
 mod stale_conflict_reconcile_tests;
+mod status_span_context_tests;
 mod status_tests;
 mod switch_file_loss_tests;
 mod switch_lease_render_tests;
