@@ -2,7 +2,9 @@
 
 use clap::Parser;
 
+use atomic_canonical::kind_spec::{is_reserved_kind_name, is_valid_kind_name, is_valid_ulid};
 use atomic_core::pristine::vault::VaultEntry;
+use atomic_repository::{kind_instance_path, render_frontmatter_document, KindPath};
 
 use crate::commands::{find_repository_root, Command};
 use crate::error::{CliError, CliResult};
@@ -12,14 +14,19 @@ use super::vault_entry_revision_hash;
 /// Print a vault entry's content.
 ///
 /// Retrieves and displays the content of a single vault entry by its
-/// vault-relative path. By default, outputs the raw markdown content.
-/// Use `--json` for structured output including frontmatter and metadata.
+/// vault-relative path. By default, outputs the raw markdown content; an entry
+/// of a user-defined kind is printed with its title and fields, which hold
+/// most of what it says. Use `--json` for structured output including
+/// frontmatter and metadata.
 ///
 /// # Examples
 ///
 /// ```text
 /// # Show a memory file
 /// atomic vault show memory/architecture.md
+///
+/// # Show an instance of a user-defined kind, as `atomic vault new` names it
+/// atomic vault show adr:01JD8ZK3M6W2Q4V7X9B5N1C3TR
 ///
 /// # Show a goal file as JSON
 /// atomic vault show goals/swift-meadow-a3f2/_goal.md --json
@@ -30,7 +37,8 @@ use super::vault_entry_revision_hash;
 #[derive(Parser, Debug)]
 #[command(name = "show")]
 pub struct Show {
-    /// Vault-relative path to the entry (e.g., "memory/architecture.md").
+    /// Path to the entry (e.g., "memory/architecture.md"; a leading ".vault/"
+    /// is allowed), or `<kind>:<ULID>` for an instance of a user-defined kind.
     pub path: String,
 
     /// Output as JSON instead of markdown.
@@ -59,34 +67,67 @@ impl Command for Show {
         let repo =
             crate::commands::open_readonly_repository(&root).map_err(CliError::Repository)?;
 
+        let path = entry_path(&self.path);
         let entry = repo
-            .vault_retrieve(&self.path)
+            .vault_retrieve(&path)
             .map_err(CliError::Repository)?
             .ok_or_else(|| CliError::VaultEntityNotFound {
                 kind: "vault entry",
                 id: self.path.clone(),
                 hint: None,
             })?;
+        self.print_entry(&path, &entry)
+    }
+}
+
+impl Show {
+    /// Print `entry`, stored at the vault-relative `path`: the output of both
+    /// the local and the routed command.
+    pub(crate) fn print_entry(&self, path: &str, entry: &VaultEntry) -> CliResult<()> {
         let revision_hash =
-            (self.json || self.revision.is_some()).then(|| vault_entry_revision_hash(&entry));
+            (self.json || self.revision.is_some()).then(|| vault_entry_revision_hash(entry));
         if let Some(actual) = revision_hash.as_deref() {
-            require_revision(&self.path, self.revision.as_deref(), actual)?;
+            require_revision(path, self.revision.as_deref(), actual)?;
         }
 
         if self.json {
             let json = entry_json(
-                &self.path,
-                &entry,
+                path,
+                entry,
                 revision_hash
                     .as_deref()
                     .expect("JSON output always computes a revision"),
             );
             println!("{}", serde_json::to_string_pretty(&json).unwrap());
         } else {
-            print!("{}", String::from_utf8_lossy(&entry.content_bytes));
+            print!("{}", entry_text(path, entry));
         }
-
         Ok(())
+    }
+}
+
+/// The vault-relative path `raw` names: a path, with or without its leading
+/// `.vault/`, or `<kind>:<ULID>` for an instance of a user-defined kind. These
+/// are the forms `atomic vault new` prints.
+pub(crate) fn entry_path(raw: &str) -> String {
+    if let Some((kind, uid)) = raw.split_once(':') {
+        if is_valid_kind_name(kind) && !is_reserved_kind_name(kind) && is_valid_ulid(uid) {
+            return kind_instance_path(kind, uid);
+        }
+    }
+    raw.strip_prefix(".vault/").unwrap_or(raw).to_string()
+}
+
+/// The entry for people: its body, preceded by its frontmatter for a file of a
+/// user-defined kind. No other command prints one of those, and one with no
+/// body would otherwise print nothing at all.
+fn entry_text(path: &str, entry: &VaultEntry) -> String {
+    let body = String::from_utf8_lossy(&entry.content_bytes);
+    let frontmatter = KindPath::classify(path)
+        .and_then(|_| serde_json::from_str::<serde_json::Map<_, _>>(&entry.frontmatter_json).ok());
+    match frontmatter {
+        Some(frontmatter) => render_frontmatter_document(&frontmatter, &body),
+        None => body.into_owned(),
     }
 }
 
@@ -146,6 +187,32 @@ mod tests {
         assert_eq!(json["path"], "memory/auth.md");
         assert_eq!(json["revision_hash"], revision);
         assert_eq!(json["content"], "Use RS256 signing.");
+    }
+
+    #[test]
+    fn entry_paths_accept_what_vault_new_prints() {
+        const UID: &str = "01JD8ZK3M6W2Q4V7X9B5N1C3TR";
+        let instance = format!("kinds/adr/{UID}.md");
+        assert_eq!(entry_path(&format!("adr:{UID}")), instance);
+        assert_eq!(entry_path(&format!(".vault/{instance}")), instance);
+        assert_eq!(entry_path(&instance), instance);
+        assert_eq!(entry_path("memory/auth.md"), "memory/auth.md");
+        // Neither a ULID nor a user-defined kind: left as a path.
+        assert_eq!(entry_path("adr:first"), "adr:first");
+        assert_eq!(
+            entry_path(&format!("memory:{UID}")),
+            format!("memory:{UID}")
+        );
+    }
+
+    #[test]
+    fn only_kind_entries_print_their_frontmatter() {
+        let entry = entry();
+        assert_eq!(entry_text("memory/auth.md", &entry), "Use RS256 signing.");
+        assert_eq!(
+            entry_text("kinds/adr/_kind.md", &entry),
+            "---\nname: auth\nstatus: active\n---\nUse RS256 signing."
+        );
     }
 
     #[test]
