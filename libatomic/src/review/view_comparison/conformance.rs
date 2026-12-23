@@ -504,11 +504,7 @@ fn collect_sources(
             source_hash: definition.hash.clone(),
             definition_error: None,
             task_files,
-            description: definition
-                .node
-                .why
-                .clone()
-                .filter(|s| !s.trim().is_empty()),
+            description: definition.node.why.clone().filter(|s| !s.trim().is_empty()),
             priority: definition
                 .node
                 .priority

@@ -300,9 +300,8 @@ impl Repository {
                                     &node,
                                     Some(&source.hash),
                                 )?;
-                            let unchanged_in_target = target_vault_files
-                                .get(&source.path)
-                                .is_some_and(|hash| {
+                            let unchanged_in_target =
+                                target_vault_files.get(&source.path).is_some_and(|hash| {
                                     prospective_vault_files.get(&source.path) == Some(hash)
                                 });
                             if signed_done && unchanged_in_target {

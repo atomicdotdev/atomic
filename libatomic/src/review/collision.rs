@@ -263,7 +263,11 @@ fn build_view_profile(
     for path in &touched_paths {
         let base = base_bytes_cache
             .entry(path.clone())
-            .or_insert_with(|| repo.get_file_content_on_view(path, target_view).ok().flatten())
+            .or_insert_with(|| {
+                repo.get_file_content_on_view(path, target_view)
+                    .ok()
+                    .flatten()
+            })
             .clone();
         let head = repo
             .get_file_content_on_view(path, view_name)
@@ -302,7 +306,9 @@ fn build_view_profile(
     let mut calls = Vec::new();
 
     if !supported.is_empty() {
-        if let (Some(base_sem), Ok(head_sem)) = (target_semantic, repo.semantic_view_on_view(view_name)) {
+        if let (Some(base_sem), Ok(head_sem)) =
+            (target_semantic, repo.semantic_view_on_view(view_name))
+        {
             let base_set = base_sem.changed_sources(&supported, parser);
             let head_set = head_sem.changed_sources(&supported, parser);
 
@@ -515,7 +521,10 @@ fn merge_lines(mut lines: Vec<usize>) -> Vec<(usize, usize)> {
     out
 }
 
-fn intervals_overlap(a: &[(usize, usize)], b: &[(usize, usize)]) -> Option<((usize, usize), (usize, usize))> {
+fn intervals_overlap(
+    a: &[(usize, usize)],
+    b: &[(usize, usize)],
+) -> Option<((usize, usize), (usize, usize))> {
     for &(a_lo, a_hi) in a {
         for &(b_lo, b_hi) in b {
             // Treat directly adjacent lines (within 1 line) as overlapping hunk conflicts.
@@ -552,7 +561,10 @@ fn compare_pair(a: &ViewProfile, b: &ViewProfile) -> RadarPair {
                     }
                 };
                 if broken {
-                    let key = format!("{}:{}:{}:{}", breaker.name, sym.id, caller_view.name, call.path);
+                    let key = format!(
+                        "{}:{}:{}:{}",
+                        breaker.name, sym.id, caller_view.name, call.path
+                    );
                     if seen_sem.insert(key) {
                         semantic.push(PairEvidence {
                             kind: "semantic".into(),
@@ -675,7 +687,10 @@ fn compare_pair(a: &ViewProfile, b: &ViewProfile) -> RadarPair {
                 conflicts.push(PairEvidence {
                     kind: "conflict".into(),
                     path: path.clone(),
-                    detail: format!("Conflicting file lifecycle on {} between {} and {}", path, a.name, b.name),
+                    detail: format!(
+                        "Conflicting file lifecycle on {} between {} and {}",
+                        path, a.name, b.name
+                    ),
                 });
             }
         }
@@ -873,7 +888,13 @@ mod tests {
             "pub fn alone() -> i32 { 0 }\n",
         )
         .unwrap();
-        for p in ["src/lib.rs", "src/api.rs", "src/cli.rs", "src/shared.rs", "src/isolated.rs"] {
+        for p in [
+            "src/lib.rs",
+            "src/api.rs",
+            "src/cli.rs",
+            "src/shared.rs",
+            "src/isolated.rs",
+        ] {
             repo.add(wc, p, TrackingOptions::default()).unwrap();
         }
         let rec = |repo: &Repository, msg: &str| {

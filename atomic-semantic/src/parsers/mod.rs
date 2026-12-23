@@ -596,14 +596,8 @@ mod tests {
 
     #[test]
     fn test_detect_jsx() {
-        assert_eq!(
-            Language::detect("components/Card.jsx"),
-            Some(Language::Jsx)
-        );
-        assert_eq!(
-            Language::detect("components/CARD.JSX"),
-            Some(Language::Jsx)
-        );
+        assert_eq!(Language::detect("components/Card.jsx"), Some(Language::Jsx));
+        assert_eq!(Language::detect("components/CARD.JSX"), Some(Language::Jsx));
     }
 
     #[test]

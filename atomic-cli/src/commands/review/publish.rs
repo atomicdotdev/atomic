@@ -111,7 +111,11 @@ pub(super) fn run(args: &PublishArgs) -> CliResult<()> {
         } else {
             println!(
                 "Reopened {} ({}) from {} to {}\nFile: .vault/{}",
-                reopened.intent, reopened.kind, reopened.previous_status, reopened.status, reopened.path
+                reopened.intent,
+                reopened.kind,
+                reopened.previous_status,
+                reopened.status,
+                reopened.path
             );
             if !reopened.next_steps.is_empty() {
                 println!("Next step(s):");

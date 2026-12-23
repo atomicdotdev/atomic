@@ -200,9 +200,9 @@ export const singleParamArrow = item => item.id;
         assert!(entities
             .iter()
             .any(|e| e.name == "./format.mjs" && e.kind == EntityKind::Import));
-        assert!(entities.iter().any(|e| {
-            e.name == "buildRoute" && e.kind == EntityKind::Function && e.exported
-        }));
+        assert!(entities
+            .iter()
+            .any(|e| { e.name == "buildRoute" && e.kind == EntityKind::Function && e.exported }));
         assert!(entities.iter().any(|e| {
             e.name == "normalizeTrack" && e.kind == EntityKind::Function && !e.exported
         }));
@@ -231,12 +231,12 @@ export const CompactCard = ({ name }) => <div>{name}</div>;
         assert!(entities
             .iter()
             .any(|e| e.name == "./Badge.jsx" && e.kind == EntityKind::Import));
-        assert!(entities.iter().any(|e| {
-            e.name == "StationCard" && e.kind == EntityKind::Function && e.exported
-        }));
-        assert!(entities.iter().any(|e| {
-            e.name == "CompactCard" && e.kind == EntityKind::Function && e.exported
-        }));
+        assert!(entities
+            .iter()
+            .any(|e| { e.name == "StationCard" && e.kind == EntityKind::Function && e.exported }));
+        assert!(entities
+            .iter()
+            .any(|e| { e.name == "CompactCard" && e.kind == EntityKind::Function && e.exported }));
     }
 
     #[test]

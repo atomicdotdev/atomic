@@ -294,7 +294,9 @@ fn reopen_cli_recovers_unsigned_done_deadlock_end_to_end() {
                 updated.push_str(&line.replace("status=open", "status=done"));
             } else if line.trim_start().starts_with("::review-card{") {
                 updated.push_str(line.strip_suffix('}').unwrap());
-                updated.push_str(" outcome=met rationale=\"Verified end-to-end\" evidence=\"src/lib.rs:1\"}");
+                updated.push_str(
+                    " outcome=met rationale=\"Verified end-to-end\" evidence=\"src/lib.rs:1\"}",
+                );
             } else {
                 updated.push_str(line);
             }
@@ -317,9 +319,15 @@ fn reopen_cli_recovers_unsigned_done_deadlock_end_to_end() {
         .env("ATOMIC_CONFIG_DIR", global.path())
         .args(["intent", "update", &review, "--status", "done"]);
     let out = cmd.output().unwrap();
-    assert!(!out.status.success(), "intent update --status done on review must fail");
+    assert!(
+        !out.status.success(),
+        "intent update --status done on review must fail"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--approve"), "expected --approve guidance: {stderr}");
+    assert!(
+        stderr.contains("--approve"),
+        "expected --approve guidance: {stderr}"
+    );
 
     // Simulate a legacy deadlocked repo where the review intent was marked `done` unsigned.
     {
