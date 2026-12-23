@@ -277,7 +277,12 @@ fn valid_instance_projected_through_the_adapter_conforms() {
 fn profile_kind_target_coverage_contains_only_generated_kind_shapes() {
     let fixture = Fixture::new();
     let report = fixture.assert_conforms(|_, _| {});
-    assert_eq!(report.target_coverage.len(), 1, "{:?}", report.target_coverage);
+    assert_eq!(
+        report.target_coverage.len(),
+        1,
+        "{:?}",
+        report.target_coverage
+    );
     assert_eq!(report.target_coverage[0].shape, fixture.class);
 }
 
@@ -338,7 +343,12 @@ fn kind_edge_and_edge_less_ref_project_custom_relation_predicates() {
     let data = snapshot_ntriples(&nodes, &edges).unwrap();
 
     for (field, target) in [("supersedes", &fixture.rfc), ("intent", &fixture.intent)] {
-        let triple = format!("<{}> <{}> <{}>", fixture.instance, fixture.pred(field), target);
+        let triple = format!(
+            "<{}> <{}> <{}>",
+            fixture.instance,
+            fixture.pred(field),
+            target
+        );
         assert!(data.contains(&triple), "missing {triple}\n{data}");
     }
     fixture.assert_conforms(|_, _| {});
@@ -434,7 +444,11 @@ fn ignored_properties_cover_the_adapter_bookkeeping() {
     let end = shape[start..].find(')').expect("ignoredProperties closed");
     let ignored: Vec<String> = shape[start..start + end]
         .split_whitespace()
-        .map(|term| term.trim_start_matches('<').trim_end_matches('>').to_string())
+        .map(|term| {
+            term.trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string()
+        })
         .collect();
 
     assert_eq!(
@@ -633,8 +647,10 @@ fn multi_target_ref_accepts_either_class_and_rejects_a_third() {
 
     for target_node in [&rfc, &intent] {
         let nodes = vec![minimal_instance(&fixture, json!({})), target_node.clone()];
-        let edges = vec![KgEdge::new(&fixture.instance, &target_node.id, P::References)
-            .with_metadata(json!({"kind_edge": "target"}))];
+        let edges = vec![
+            KgEdge::new(&fixture.instance, &target_node.id, P::References)
+                .with_metadata(json!({"kind_edge": "target"})),
+        ];
         let report = fixture.run(&nodes, &edges);
         assert!(report.conforms, "{}", report.report_ntriples);
     }
@@ -662,7 +678,9 @@ fn builtin_memory_ref_target_uses_memory_class() {
         }),
     );
     let fixture = Fixture::with_spec(spec);
-    assert!(fixture.shape().contains(&format!("sh:class <{MEMORY_CLASS}>")));
+    assert!(fixture
+        .shape()
+        .contains(&format!("sh:class <{MEMORY_CLASS}>")));
 
     let mem_id = iri::mint_memory(&fixture.project, "mem-1");
     let edge = vec![KgEdge::new(&fixture.instance, &mem_id, P::References)
@@ -743,8 +761,10 @@ fn multiple_kind_edges_on_single_edge_emit_all_predicates() {
 fn kind_undeclared_fields_triggers_closed_including_iri_unsafe_keys() {
     Fixture::new().assert_violations(
         |nodes, _| {
-            metadata_of(&mut nodes[0])
-                .insert("kind_undeclared_fields".into(), json!(["extra", "bad key >"]));
+            metadata_of(&mut nodes[0]).insert(
+                "kind_undeclared_fields".into(),
+                json!(["extra", "bad key >"]),
+            );
         },
         &[("Closed", "extra"), ("Closed", "bad%20key%20%3E")],
     );

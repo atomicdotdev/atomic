@@ -1974,7 +1974,9 @@ fn kind_kg_graph_enforces_strict_view_closure() {
         .unwrap();
     assert!(nodes.iter().any(|n| n.id == rfc_id), "rfc node projected");
     assert!(
-        !edges.iter().any(|e| e.from_id == rfc_id && e.to_id == adr_id),
+        !edges
+            .iter()
+            .any(|e| e.from_id == rfc_id && e.to_id == adr_id),
         "must not resolve adr from another view / ambient index"
     );
     assert!(

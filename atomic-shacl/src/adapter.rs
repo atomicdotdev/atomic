@@ -116,7 +116,13 @@ pub fn snapshot_ntriples(nodes: &[KgNode], edges: &[KgEdge]) -> Result<String, V
             }
             triples.insert(format!("{subject} <{RDF_TYPE}> {} .\n", named(class)?));
         }
-        insert_literal(&mut triples, &subject, Predicate::RdfsLabel, &node.label, None);
+        insert_literal(
+            &mut triples,
+            &subject,
+            Predicate::RdfsLabel,
+            &node.label,
+            None,
+        );
         if let Some(summary) = &node.summary {
             insert_literal(
                 &mut triples,
@@ -310,13 +316,11 @@ fn emit_kind_invalid_fields(
     else {
         return Ok(());
     };
-    let fields = fields.as_array().ok_or_else(|| {
-        ValidationError::Snapshot("kind_invalid_fields must be an array".into())
-    })?;
-    let non_scalar = Literal::new_typed_literal(
-        "non-scalar",
-        NamedNode::new_unchecked(NON_SCALAR_DATATYPE),
-    );
+    let fields = fields
+        .as_array()
+        .ok_or_else(|| ValidationError::Snapshot("kind_invalid_fields must be an array".into()))?;
+    let non_scalar =
+        Literal::new_typed_literal("non-scalar", NamedNode::new_unchecked(NON_SCALAR_DATATYPE));
     for field in fields {
         let field = field.as_str().ok_or_else(|| {
             ValidationError::Snapshot("kind_invalid_fields entry must be a string".into())
