@@ -1152,6 +1152,30 @@ impl Repository {
             self.replay_filesystem_recovery(&operation_lock, target, &operation)?;
         }
         self.finalize_operation_verified(&operation_lock, operation.id())?;
+        // Undoing or restoring an operation changes the canonical bytes of the
+        // paths its evidence changes name without rewriting them on disk (a
+        // record undo keeps the working bytes). Their leases must go, or
+        // status would report the retained bytes as clean.
+        let changes: Vec<_> = target
+            .payload()
+            .evidence
+            .iter()
+            .filter_map(|hash| self.load_change(hash).ok())
+            .collect();
+        let stale_paths: Vec<&str> = changes
+            .iter()
+            .flat_map(|change| change.hunks().iter().filter_map(|op| op.path()))
+            .collect();
+        if let Err(error) = self.delete_file_index_v2_paths(&stale_paths) {
+            log::warn!(
+                "{}: unable to drop FILE_INDEX_V2 leases: {error}",
+                if inverse {
+                    "operation-undo"
+                } else {
+                    "operation-restore"
+                }
+            );
+        }
         let operation_id = operation.id();
         drop(operation_lock);
         if !inverse {

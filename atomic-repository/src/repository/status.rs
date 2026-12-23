@@ -1320,7 +1320,7 @@ fn map_change_source_error(error: crate::change_source::ChangeSourceError) -> Re
 
 /// Normalize a tracked path from the TREE table to a relative PathBuf
 /// with forward slashes, handling absolute paths and platform differences.
-fn normalize_tracked_path(path: &str, repo_root: &Path) -> PathBuf {
+pub(super) fn normalize_tracked_path(path: &str, repo_root: &Path) -> PathBuf {
     let path_buf = PathBuf::from(path);
 
     let stripped = if path_buf.is_absolute() {
@@ -1349,7 +1349,7 @@ fn normalize_tracked_path(path: &str, repo_root: &Path) -> PathBuf {
 
 // Decode only at the filesystem boundary; callers retain stored keys for
 // graph lookup and status entries. Reject decoded traversal/absolute paths.
-fn tracked_worktree_path(path: &Path) -> PathBuf {
+pub(super) fn tracked_worktree_path(path: &Path) -> PathBuf {
     path.to_str()
         .and_then(|text| super::project_tree::unescape_repo_path(text).ok())
         .and_then(|bytes| super::RepoPath::new(bytes).ok())
