@@ -5,7 +5,7 @@ use atomic_core::pristine::GitShaIndexTxnT;
 use super::*;
 
 #[derive(Debug, Clone, Copy)]
-enum UntrackedScanPolicy {
+pub(super) enum UntrackedScanPolicy {
     Always,
     Never,
     WhenRegularFileDeleted,
@@ -74,6 +74,27 @@ impl Repository {
         untracked_policy: UntrackedScanPolicy,
         hash_untracked: bool,
         change_source_override: Option<&dyn crate::change_source::ChangeSource>,
+    ) -> Result<RepositoryStatus, RepositoryError> {
+        self.status_with_store(
+            working_copy,
+            options,
+            untracked_policy,
+            hash_untracked,
+            change_source_override,
+            &self.change_store,
+        )
+    }
+
+    /// The scan behind [`Self::status_inner`], reading changes through
+    /// `store` so that a test can observe what one scan loads.
+    pub(super) fn status_with_store<C: atomic_core::change::ChangeStore>(
+        &self,
+        working_copy: WorkingCopyId,
+        options: StatusOptions,
+        untracked_policy: UntrackedScanPolicy,
+        hash_untracked: bool,
+        change_source_override: Option<&dyn crate::change_source::ChangeSource>,
+        store: &C,
     ) -> Result<RepositoryStatus, RepositoryError> {
         let view_name = self.desired_view_name(working_copy)?;
         let overall_start = std::time::Instant::now();
@@ -455,23 +476,11 @@ impl Repository {
                 })?;
             external_hashes.insert(id, hash);
         }
-        use atomic_core::pristine::{CapabilityTxnT, SPAN_RANGE_CAPABILITY};
-        let span_context = if txn
-            .required_capability_version(SPAN_RANGE_CAPABILITY.id())
-            .map_err(|error| RepositoryError::Database(error.to_string()))?
-            .is_some()
-        {
-            Some(
-                atomic_core::pristine::span_patch_storage::SpanRenderContext::new(
-                    &txn,
-                    &self.change_store,
-                    &visibility,
-                )
-                .map_err(|error| RepositoryError::Database(error.to_string()))?,
-            )
-        } else {
-            None
-        };
+        // One span context per scan: per-file contexts each decode and
+        // verify the whole visible closure. Asked on its own, the render
+        // below builds one for every graph-origin file once the legacy span
+        // context capability is required.
+        let shared_spans = super::content::SharedSpanContext::new(&txn, store, &visibility);
         let index_write_time = now_timestamp();
         let verified_scan = verify_candidates(
             source_result,
@@ -489,25 +498,13 @@ impl Repository {
                 })?;
                 // Status must compare against the bytes materialize actually
                 // renders, including semantic resolution of live-parent forks.
-                if let Some(context) = &span_context {
-                    match context.render_if_visible(item.inode) {
-                        Ok(Some(bytes)) => return Ok(Hash::of(&bytes)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            return Err(ChangeSourceError::CanonicalContent {
-                                path: path.escaped(),
-                                message: error.to_string(),
-                            })
-                        }
-                    }
-                }
                 super::materialize::render_name_conflict_side(
                     &txn,
-                    &self.change_store,
+                    store,
                     &inode_graph_table,
                     &visibility,
                     &external_hashes,
-                    None,
+                    Some(&shared_spans),
                     &item.path,
                     item.inode,
                     item.position,
@@ -1320,7 +1317,7 @@ fn map_change_source_error(error: crate::change_source::ChangeSourceError) -> Re
 
 /// Normalize a tracked path from the TREE table to a relative PathBuf
 /// with forward slashes, handling absolute paths and platform differences.
-fn normalize_tracked_path(path: &str, repo_root: &Path) -> PathBuf {
+pub(super) fn normalize_tracked_path(path: &str, repo_root: &Path) -> PathBuf {
     let path_buf = PathBuf::from(path);
 
     let stripped = if path_buf.is_absolute() {
@@ -1349,7 +1346,7 @@ fn normalize_tracked_path(path: &str, repo_root: &Path) -> PathBuf {
 
 // Decode only at the filesystem boundary; callers retain stored keys for
 // graph lookup and status entries. Reject decoded traversal/absolute paths.
-fn tracked_worktree_path(path: &Path) -> PathBuf {
+pub(super) fn tracked_worktree_path(path: &Path) -> PathBuf {
     path.to_str()
         .and_then(|text| super::project_tree::unescape_repo_path(text).ok())
         .and_then(|bytes| super::RepoPath::new(bytes).ok())

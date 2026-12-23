@@ -387,7 +387,8 @@ impl Repository {
         }
         let (body, frontmatter_json) = if disk_path.exists() {
             let file_content = std::fs::read_to_string(&disk_path)?;
-            let (fm_json, body) = super::vault::parse_vault_frontmatter(&file_content);
+            let (fm_json, body) =
+                super::vault::parse_vault_frontmatter_at(Some(&intent_file), &file_content);
             (body, fm_json)
         } else {
             let entry = self.vault_intent_show(&key)?;

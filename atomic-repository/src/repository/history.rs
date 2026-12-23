@@ -518,11 +518,12 @@ impl Repository {
         // the user's disk changes). Instead, we just delete FILE_INDEX
         // entries for affected paths so that the next `status` call does
         // a full content comparison against the graph.
+        let change = self.load_change(hash).ok();
         if let Ok(mut idx_txn) = self.pristine.write_txn() {
             for path in &affected_tree_paths {
                 let _ = idx_txn.del_file_index(path);
             }
-            if let Ok(change) = self.load_change(hash) {
+            if let Some(change) = &change {
                 for op in change.hunks() {
                     if let Some(path) = op.path() {
                         let _ = idx_txn.del_file_index(path);
@@ -530,6 +531,16 @@ impl Repository {
                 }
             }
             let _ = idx_txn.commit();
+        }
+        // The FILE_INDEX_V2 leases status trusts go stale the same way: the
+        // retained on-disk bytes no longer match the graph, and a lease whose
+        // metadata still matches would report them as clean.
+        let mut stale_paths: Vec<&str> = affected_tree_paths.iter().map(String::as_str).collect();
+        if let Some(change) = &change {
+            stale_paths.extend(change.hunks().iter().filter_map(|op| op.path()));
+        }
+        if let Err(error) = self.delete_file_index_v2_paths(&stale_paths) {
+            log::warn!("unrecord: unable to drop FILE_INDEX_V2 leases: {error}");
         }
 
         self.apply_operation_metadata_locked(&operation_lock, operation.id())?;
@@ -757,10 +768,20 @@ impl Repository {
             .map_err(|e| RepositoryError::Database(e.to_string()))?;
 
         if let Ok(mut idx_txn) = self.pristine.write_txn() {
-            for path in affected_tree_paths {
-                let _ = idx_txn.del_file_index(&path);
+            for path in &affected_tree_paths {
+                let _ = idx_txn.del_file_index(path);
             }
             let _ = idx_txn.commit();
+        }
+        // A reinserted change also restores the canonical bytes of the files
+        // its hunks name without rewriting them; their V2 leases must go too.
+        let change = self.load_change(hash).ok();
+        let mut stale_paths: Vec<&str> = affected_tree_paths.iter().map(String::as_str).collect();
+        if let Some(change) = &change {
+            stale_paths.extend(change.hunks().iter().filter_map(|op| op.path()));
+        }
+        if let Err(error) = self.delete_file_index_v2_paths(&stale_paths) {
+            log::warn!("reinsert: unable to drop FILE_INDEX_V2 leases: {error}");
         }
 
         Ok((view.state, view.change_count))
@@ -874,6 +895,12 @@ impl Repository {
                         }
                     }
                     let _ = idx_txn.commit();
+                }
+                // The V2 leases go stale the same way (see `unrecord`).
+                let stale_paths: Vec<&str> =
+                    change.hunks().iter().filter_map(|op| op.path()).collect();
+                if let Err(error) = self.delete_file_index_v2_paths(&stale_paths) {
+                    log::warn!("unrecord: unable to drop FILE_INDEX_V2 leases: {error}");
                 }
             }
         }

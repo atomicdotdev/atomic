@@ -867,6 +867,11 @@ impl Repository {
         // dependency-validated. The manifest still carries this view's own log;
         // parent manifests carry inherited membership during root-to-leaf sync.
         let projection = effective_projection_closure(&txn, &view)?;
+        // One set for the whole closure. It is dependency-first, so by the
+        // time a change is reached everything below it has been read; a
+        // fresh set per change would re-read a line of n changes n·(n+1)/2
+        // times, once per dependent above each one.
+        let mut checked = HashSet::with_capacity(projection.len());
         for change_id in projection.iter_dependency_first().copied() {
             let hash = txn
                 .get_external(change_id)
@@ -878,7 +883,7 @@ impl Repository {
                         name
                     ))
                 })?;
-            self.ensure_exchangeable_change(&hash)?;
+            self.ensure_exchangeable_change(&hash, &mut checked)?;
         }
 
         let parent = match view.parent {

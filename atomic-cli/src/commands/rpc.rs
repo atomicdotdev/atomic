@@ -871,6 +871,8 @@ pub fn intent_new(args: &super::intent::new::IntentNew) -> CliResult<bool> {
         memory_status: None,
         view: None,
         expected_snapshot: None,
+        // Service-side assignment: the CLI never chooses the sequence.
+        explicit_id: None,
     };
     let response = session.create_vault_entity(request)?;
     let entry = response.entry.expect("created entry");
@@ -1539,6 +1541,7 @@ pub fn memory_new(args: &super::memory::new::MemoryNew) -> CliResult<bool> {
         memory_status: (args.status != "active").then_some(args.status.clone()),
         view: None,
         expected_snapshot: None,
+        explicit_id: None,
     };
     let response = session.create_vault_entity(request)?;
     let entry = response.entry.expect("created entry");
@@ -2093,10 +2096,7 @@ pub fn vault_show(args: &super::vault::show::Show) -> CliResult<bool> {
     let Some(session) = Service::open()? else {
         return Ok(false);
     };
-    // The raw argument names the entry exactly as the local body's
-    // vault_retrieve does (vault-relative; a `.vault/`-prefixed path
-    // fails the same lookup both ways).
-    let path = args.path.clone();
+    let path = super::vault::show::entry_path(&args.path);
     let request = pb::GetVaultEntryRequest {
         repository: Some(session.reference.clone()),
         kind: Kind::Unspecified as i32,
@@ -2116,24 +2116,7 @@ pub fn vault_show(args: &super::vault::show::Show) -> CliResult<bool> {
             "the service returned no entry bundle (include_bundle required)"
         )));
     };
-    let entry = &bundle.entry;
-    let revision_hash = (args.json || args.revision.is_some())
-        .then(|| super::vault::vault_entry_revision_hash(entry));
-    if let Some(actual) = revision_hash.as_deref() {
-        super::vault::show::require_revision(&path, args.revision.as_deref(), actual)?;
-    }
-    if args.json {
-        let json = super::vault::show::entry_json(
-            &path,
-            entry,
-            revision_hash
-                .as_deref()
-                .expect("JSON output always computes a revision"),
-        );
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
-    } else {
-        print!("{}", String::from_utf8_lossy(&entry.content_bytes));
-    }
+    args.print_entry(&path, &bundle.entry)?;
     Ok(true)
 }
 
@@ -3196,7 +3179,9 @@ pub fn query_neighbors(args: &super::query::QueryNeighbors) -> CliResult<bool> {
     for edge in &edges {
         println!(
             "  {} \u{2192}[{}]\u{2192} {}",
-            edge.from_id, edge.kind, edge.to_id
+            edge.from_id,
+            super::query::edge_relation(edge),
+            edge.to_id
         );
     }
     Ok(true)
@@ -6474,6 +6459,7 @@ pub fn vault_goal_start(args: &super::vault::goal::GoalStart) -> CliResult<bool>
         memory_status: None,
         view: None,
         expected_snapshot: None,
+        explicit_id: None,
     };
     let response = session.create_vault_entity(request)?;
     let entry = response.entry.expect("created goal entry");
@@ -6977,10 +6963,13 @@ pub fn query_plan(args: &super::query::PlanExec) -> CliResult<bool> {
                 print!(
                     "  [{}] {}",
                     atomic_core::kg::ontology::compact(node.primary_type()),
-                    node.label
+                    super::vault::kind::display_text(&node.label)
                 );
                 if let Some(summary) = &node.summary {
-                    let short: String = summary.chars().take(60).collect();
+                    let short: String = super::vault::kind::display_text(summary)
+                        .chars()
+                        .take(60)
+                        .collect();
                     print!(": {}", short);
                 }
                 println!();
@@ -6998,8 +6987,15 @@ pub fn query_plan(args: &super::query::PlanExec) -> CliResult<bool> {
         if !result.content.is_empty() {
             println!("\nContent ({} entries):", result.content.len());
             for (path, text) in &result.content {
-                let preview: String = text.chars().take(100).collect();
-                println!("  {}: {}...", path, preview.replace('\n', " "));
+                let preview: String = super::vault::kind::display_text(text)
+                    .chars()
+                    .take(100)
+                    .collect();
+                println!(
+                    "  {}: {}...",
+                    super::vault::kind::display_text(path),
+                    preview
+                );
             }
         }
     }

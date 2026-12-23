@@ -1027,11 +1027,23 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) fn ensure_exchangeable_change(&self, root: &Hash) -> Result<(), RepositoryError> {
+    /// Refuse to export `root` when it, or anything it transitively depends
+    /// on, is a private snapshot.
+    ///
+    /// `checked` carries the changes that earlier roots of the same export
+    /// already cleared, so a history shared by several roots is read once
+    /// rather than once per dependent above it. A change only enters
+    /// `checked` together with its first read, and that read either returned
+    /// this error or proved the change exchangeable, so skipping a checked
+    /// change cannot let a snapshot through.
+    pub(super) fn ensure_exchangeable_change(
+        &self,
+        root: &Hash,
+        checked: &mut HashSet<Hash>,
+    ) -> Result<(), RepositoryError> {
         let mut pending = vec![*root];
-        let mut seen = std::collections::HashSet::new();
         while let Some(hash) = pending.pop() {
-            if !seen.insert(hash) {
+            if !checked.insert(hash) {
                 continue;
             }
             let change = self.load_change(&hash)?;
