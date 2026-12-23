@@ -9,7 +9,6 @@ members = [
     "atomic-core",
     "atomic-config",
     "atomic-identity",
-    "atomic-insights",
     "atomic-objects",
     "atomic-remote",
     "atomic-repository",
@@ -44,7 +43,6 @@ atomic-repository = { path = "atomic-repository" }
 atomic-semantic = { path = "atomic-semantic" }
 atomic-shacl = { path = "atomic-shacl" }
 atomic-teams = { path = "atomic-teams" }
-atomic-insights = { path = "atomic-insights" }
 libatomic = { path = "libatomic" }
 
 # gRPC (one contract, many transports)
