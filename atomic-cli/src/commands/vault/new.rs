@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use clap::Parser;
 use serde_json::{Map, Value};
 
-use atomic_canonical::kind_spec::{apply_defaults, parse_set_value};
+use atomic_canonical::kind_spec::{
+    apply_defaults, parse_set_value, BaseType, KindViolation, KindViolationCode,
+};
 use atomic_repository::{
     check_instance, kind_definition_path, kind_instance_path, mint_kind_uid,
     render_frontmatter_document, InstanceCheck, KindRefResolver, KindSource, KindStatus,
@@ -59,7 +61,8 @@ pub struct New {
     /// `{"written": true, "uid", "kind", "kg_id", "file"}`, where `kg_id` is
     /// null while this clone has no project identity; on failure
     /// `{"written": false, "kind", ...}` with either `violations` (the
-    /// instance does not conform) or `error` (anything else).
+    /// instance does not conform; each has the `code`, `field` and `message`
+    /// that `atomic vault kind validate --json` gives) or `error` (anything else).
     #[arg(long)]
     pub json: bool,
 
@@ -80,9 +83,20 @@ struct JsonProgress {
 /// One reason the instance cannot be written.
 #[derive(Debug, serde::Serialize)]
 struct Rejection {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// A `KindViolationCode` or `KindProblemCode`.
+    code: &'static str,
     field: Option<String>,
     message: String,
+}
+
+impl From<KindViolation> for Rejection {
+    fn from(v: KindViolation) -> Self {
+        Rejection {
+            code: v.code.as_str(),
+            field: v.field,
+            message: v.message,
+        }
+    }
 }
 
 impl New {
@@ -229,6 +243,7 @@ impl New {
                     ),
                 };
                 rejections.push(Rejection {
+                    code: KindViolationCode::UndeclaredField.as_str(),
                     field: Some(name.to_string()),
                     message,
                 });
@@ -239,6 +254,11 @@ impl New {
                     fm.insert(name.to_string(), v);
                 }
                 Err(e) => rejections.push(Rejection {
+                    code: match field.field_type.base {
+                        BaseType::Enum => KindViolationCode::NotInEnum,
+                        _ => KindViolationCode::WrongType,
+                    }
+                    .as_str(),
                     field: Some(name.to_string()),
                     message: e.to_string(),
                 }),
@@ -250,13 +270,7 @@ impl New {
 
         apply_defaults(spec, &mut fm);
         if let Err(violations) = repo.canonicalize_kind_refs(spec, &mut fm) {
-            let rejections: Vec<Rejection> = violations
-                .into_iter()
-                .map(|v| Rejection {
-                    field: v.field,
-                    message: v.message,
-                })
-                .collect();
+            let rejections: Vec<Rejection> = violations.into_iter().map(Into::into).collect();
             return Err(self.reject(&rejections));
         }
         let uid = mint_kind_uid();
@@ -274,18 +288,13 @@ impl New {
         match check_instance(spec, &uid, document.as_bytes(), &resolver) {
             InstanceCheck::Checked { report, .. } if report.conforms => {}
             InstanceCheck::Checked { report, .. } => {
-                let rejections: Vec<Rejection> = report
-                    .violations
-                    .into_iter()
-                    .map(|v| Rejection {
-                        field: v.field,
-                        message: v.message,
-                    })
-                    .collect();
+                let rejections: Vec<Rejection> =
+                    report.violations.into_iter().map(Into::into).collect();
                 return Err(self.reject(&rejections));
             }
-            InstanceCheck::Problem { message, .. } => {
+            InstanceCheck::Problem { code, message } => {
                 return Err(self.reject(&[Rejection {
+                    code: code.as_str(),
                     field: None,
                     message,
                 }]));

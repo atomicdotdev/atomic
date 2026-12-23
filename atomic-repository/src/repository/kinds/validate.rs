@@ -257,7 +257,20 @@ pub struct KindProblem {
 #[serde(rename_all = "lowercase")]
 pub enum KindReportStatus {
     Registered,
+    /// The definition does not register; its problems say why.
     Invalid,
+    /// Invalid because of an unresolved merge or name conflict.
+    Conflicted,
+}
+
+impl KindReportStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            KindReportStatus::Registered => "registered",
+            KindReportStatus::Invalid => "invalid",
+            KindReportStatus::Conflicted => "conflicted",
+        }
+    }
 }
 
 /// One instance's result.
@@ -280,7 +293,10 @@ pub struct InstanceResult {
 /// One declared kind's result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindReport {
+    /// The kind's name, serialized under the key every kind command uses.
+    #[serde(rename = "kind")]
     pub name: String,
+    /// Vault-relative: `kinds/<k>/_kind.md`.
     pub def_path: String,
     pub status: KindReportStatus,
     /// Why the definition did not register; empty when it did.
@@ -352,7 +368,7 @@ impl Repository {
             let mut report = KindReport {
                 name: def.name.clone(),
                 def_path: def.def_path.clone(),
-                status: KindReportStatus::Registered,
+                status: def.report_status(),
                 spec_problems: Vec::new(),
                 field_count: 0,
                 edges: Vec::new(),
@@ -370,7 +386,6 @@ impl Repository {
                     }
                 }
                 KindStatus::Invalid(spec_problems) => {
-                    report.status = KindReportStatus::Invalid;
                     report.spec_problems = spec_problems.clone();
                     problems.push(KindProblem {
                         code: KindProblemCode::KindInvalid,

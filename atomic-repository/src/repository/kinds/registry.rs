@@ -6,7 +6,7 @@ use atomic_canonical::kind_spec::{has_conflict_markers, is_valid_kind_name, Kind
 use atomic_core::pristine::VaultEntry;
 use serde_json::{Map, Value};
 
-use super::{kind_definition_path, KindFiles, KindPath};
+use super::{kind_definition_path, KindFiles, KindPath, KindReportStatus};
 use crate::repository::vault_frontmatter::{parse_frontmatter_strict, split_frontmatter};
 use crate::RepositoryError;
 
@@ -30,6 +30,9 @@ pub struct KindDefinition {
     /// agents. It is never validated, and is empty when the file has no
     /// frontmatter block to split it from.
     pub guidance: String,
+    /// The kind is invalid because of an unresolved conflict: merge-conflict
+    /// markers in the file or, in a view, a name conflict at its path.
+    pub conflicted: bool,
 }
 
 impl KindDefinition {
@@ -41,6 +44,15 @@ impl KindDefinition {
         }
     }
 
+    /// The status every report gives this definition.
+    pub fn report_status(&self) -> KindReportStatus {
+        match self.status {
+            KindStatus::Registered(_) => KindReportStatus::Registered,
+            KindStatus::Invalid(_) if self.conflicted => KindReportStatus::Conflicted,
+            KindStatus::Invalid(_) => KindReportStatus::Invalid,
+        }
+    }
+
     /// A definition whose file is there but could not be read.
     fn unreadable(name: &str, problem: &str) -> KindDefinition {
         KindDefinition {
@@ -48,6 +60,7 @@ impl KindDefinition {
             def_path: kind_definition_path(name),
             status: KindStatus::Invalid(vec![problem.to_string()]),
             guidance: String::new(),
+            conflicted: false,
         }
     }
 
@@ -63,6 +76,7 @@ impl KindDefinition {
             def_path: def_path.clone(),
             status: KindStatus::Invalid(problems),
             guidance: guidance.to_string(),
+            conflicted: false,
         };
         let Ok(text) = std::str::from_utf8(bytes) else {
             return invalid(vec!["the file is not valid UTF-8".into()], "");
@@ -70,10 +84,13 @@ impl KindDefinition {
         let split = split_frontmatter(text);
         let guidance = split.map_or("", |(_, body)| body);
         if has_conflict_markers(text) {
-            return invalid(
-                vec!["the file contains unresolved merge-conflict markers".into()],
-                guidance,
-            );
+            return KindDefinition {
+                conflicted: true,
+                ..invalid(
+                    vec!["the file contains unresolved merge-conflict markers".into()],
+                    guidance,
+                )
+            };
         }
         let Some((yaml, body)) = split else {
             return invalid(
@@ -95,6 +112,7 @@ impl KindDefinition {
                 def_path,
                 status: KindStatus::Registered(spec),
                 guidance: body.to_string(),
+                conflicted: false,
             },
             Err(e) => invalid(e.problems, body),
         }
@@ -117,6 +135,7 @@ impl KindDefinition {
             def_path: def_path.clone(),
             status: KindStatus::Invalid(problems),
             guidance: guidance.to_string(),
+            conflicted: false,
         };
         let Ok(body) = std::str::from_utf8(&entry.content_bytes) else {
             return invalid(vec!["the body is not valid UTF-8".into()], "");
@@ -130,10 +149,13 @@ impl KindDefinition {
                 .iter()
                 .any(|(k, v)| has_conflict_markers(k) || value_has_conflict_markers(v))
         {
-            return invalid(
-                vec!["the file contains unresolved merge-conflict markers".into()],
-                body,
-            );
+            return KindDefinition {
+                conflicted: true,
+                ..invalid(
+                    vec!["the file contains unresolved merge-conflict markers".into()],
+                    body,
+                )
+            };
         }
         if fm.is_empty() {
             return invalid(
@@ -151,6 +173,7 @@ impl KindDefinition {
                 def_path,
                 status: KindStatus::Registered(spec),
                 guidance: body.to_string(),
+                conflicted: false,
             },
             Err(e) => invalid(e.problems, body),
         }
@@ -259,6 +282,7 @@ impl KindRegistry {
                 def_path,
                 status: KindStatus::Invalid(vec![conflict.describe()]),
                 guidance: String::new(),
+                conflicted: true,
             }));
         }
         Ok(files

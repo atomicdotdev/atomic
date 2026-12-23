@@ -141,17 +141,7 @@ pub(crate) fn display_path(vault_relative: &str) -> String {
 /// has unresolved merge-conflict markers, or, in a view, an unresolved name
 /// conflict).
 pub(crate) fn status_label(definition: &KindDefinition) -> &'static str {
-    match &definition.status {
-        KindStatus::Registered(_) => "registered",
-        KindStatus::Invalid(problems)
-            if problems
-                .iter()
-                .any(|p| p.contains("conflict marker") || p.contains("name conflict")) =>
-        {
-            "conflicted"
-        }
-        KindStatus::Invalid(_) => "invalid",
-    }
+    definition.report_status().as_str()
 }
 
 /// The problems that keep a kind unregistered; empty when it is registered.
@@ -309,6 +299,7 @@ mod tests {
             def_path: "kinds/adr/_kind.md".into(),
             status: KindStatus::Invalid(vec![]),
             guidance: guidance.into(),
+            conflicted: false,
         }
     }
 
@@ -373,18 +364,12 @@ mod tests {
 
     #[test]
     fn conflicted_status_label() {
-        let mut d = definition("");
-        d.status = KindStatus::Invalid(vec![
-            "the file contains unresolved merge-conflict markers".into()
-        ]);
-        assert_eq!(status_label(&d), "conflicted");
-        let conflict = atomic_repository::KindNameConflict {
-            claimants: 2,
-            directory: false,
-        };
-        d.status = KindStatus::Invalid(vec![conflict.describe()]);
-        assert_eq!(status_label(&d), "conflicted");
-        d.status = KindStatus::Invalid(vec!["fields.x: bad".into()]);
-        assert_eq!(status_label(&d), "invalid");
+        let conflicted = KindDefinition::parse("adr", b"<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n");
+        assert_eq!(status_label(&conflicted), "conflicted");
+        // A problem that only echoes the words is not a conflict.
+        let echo = b"---\nname: adr\nspecVersion: 1\nname conflict: x\n---\n";
+        let echo = KindDefinition::parse("adr", echo);
+        assert!(status_problems(&echo)[0].contains("name conflict"));
+        assert_eq!(status_label(&echo), "invalid");
     }
 }

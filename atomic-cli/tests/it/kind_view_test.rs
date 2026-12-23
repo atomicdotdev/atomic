@@ -209,7 +209,7 @@ fn insert_of_instance_brings_definition() {
 
     let report = f.json(&["vault", "kind", "validate", "--view", "b", "--json"]);
     assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(report["kinds"][0]["name"], "adr");
+    assert_eq!(report["kinds"][0]["kind"], "adr");
     assert_eq!(report["kinds"][0]["status"], "registered");
     assert_eq!(report["kinds"][0]["instance_count"], 1);
     assert_eq!(report["kinds"][0]["instances"][0]["conforms"], true);
@@ -256,7 +256,7 @@ fn registry_is_per_view() {
 
     let a = f.json(&["vault", "kind", "validate", "--view", "a", "--json"]);
     assert_eq!(a["source"], serde_json::json!({"view": "a"}));
-    assert_eq!(a["kinds"][0]["name"], "adr", "{a}");
+    assert_eq!(a["kinds"][0]["kind"], "adr", "{a}");
     assert_eq!(a["kinds"][0]["instance_count"], 1, "{a}");
 
     let dev = f.json(&["vault", "kind", "validate", "--view", "dev", "--json"]);
@@ -344,8 +344,10 @@ fn same_definition_path_on_two_views_becomes_a_name_conflict() {
     let out = f.run(&["vault", "kind", "validate", "--json"]);
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["ok"], false, "{report}");
-    assert_eq!(report["kinds"][0]["name"], "adr", "{report}");
-    assert_ne!(report["kinds"][0]["status"], "registered", "{report}");
+    assert_eq!(report["kinds"][0]["kind"], "adr", "{report}");
+    assert_eq!(report["kinds"][0]["status"], "conflicted", "{report}");
+    let listed = f.json(&["vault", "kind", "list", "--json"]);
+    assert_eq!(listed["kinds"][0]["status"], "conflicted", "{listed}");
 
     // `c` itself is untouched.
     let c = f.json(&["vault", "kind", "validate", "--view", "c", "--json"]);
@@ -378,8 +380,8 @@ fn view_validate_reports_name_conflicted_definition() {
     assert_eq!(out.status.code(), Some(2));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["ok"], false, "{report}");
-    assert_eq!(report["kinds"][0]["name"], "adr", "{report}");
-    assert_eq!(report["kinds"][0]["status"], "invalid", "{report}");
+    assert_eq!(report["kinds"][0]["kind"], "adr", "{report}");
+    assert_eq!(report["kinds"][0]["status"], "conflicted", "{report}");
     let problems: Vec<(&str, &str)> = report["problems"]
         .as_array()
         .unwrap()
@@ -389,9 +391,9 @@ fn view_validate_reports_name_conflicted_definition() {
     assert_eq!(
         problems,
         [
-            ("KIND_INVALID", "kinds/adr/_kind.md"),
-            ("NAME_CONFLICT", "kinds"),
-            ("NAME_CONFLICT", "kinds/adr"),
+            ("KIND_INVALID", ".vault/kinds/adr/_kind.md"),
+            ("NAME_CONFLICT", ".vault/kinds"),
+            ("NAME_CONFLICT", ".vault/kinds/adr"),
         ],
         "{report}"
     );
@@ -433,7 +435,7 @@ fn view_validate_reports_name_conflicted_instance() {
     assert_eq!(report["problems"][0]["code"], "NAME_CONFLICT", "{report}");
     assert_eq!(
         report["problems"][0]["path"],
-        format!("kinds/adr/{UID}.md"),
+        format!(".vault/kinds/adr/{UID}.md"),
         "{report}"
     );
     assert_eq!(report["problems"].as_array().unwrap().len(), 1, "{report}");

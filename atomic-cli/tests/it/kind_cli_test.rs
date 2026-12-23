@@ -248,6 +248,9 @@ fn new_validates_before_writing() {
         2,
     );
     assert_eq!(v["violations"][0]["field"], "status");
+    assert_eq!(v["violations"][0]["code"], "NOT_IN_ENUM");
+    let v = json_fail(&["vault", "new", "adr", "--set", "owner=me", "--json"], 2);
+    assert_eq!(v["violations"][0]["code"], "UNDECLARED_FIELD");
     let v = json_fail(&["vault", "new", "nope", "--json"], 3);
     assert_eq!(v["kind"], "nope");
     assert_eq!(v["error"]["exit_code"], 3);
@@ -436,6 +439,7 @@ fn list_show_and_guidance() {
         serde_json::from_str(&f.ok(&["vault", "kind", "list", "--json"])).unwrap();
     assert_eq!(kinds_json["kinds"][0]["instance_count"], 1);
     assert!(kinds_json["kinds"][0].get("instances").is_none());
+    assert_eq!(kinds_json["kinds"][0]["kind"], "adr");
 
     // Guidance is delimited data; the body's fake END line is neutralized.
     let shown = f.ok(&["vault", "kind", "show", "adr", "--guidance"]);
@@ -469,7 +473,7 @@ fn list_show_and_guidance() {
         .contains("END KIND GUIDANCE"));
     assert_eq!(
         json["unregistered"]["rfc"],
-        serde_json::json!(["kinds/rfc/01JD8ZK3M6W2Q4V7X9B5N1C3TR.md"])
+        serde_json::json!([".vault/kinds/rfc/01JD8ZK3M6W2Q4V7X9B5N1C3TR.md"])
     );
 
     let show_json: serde_json::Value =
@@ -507,7 +511,7 @@ fn validate_json_and_view_source() {
         serde_json::from_str(&f.ok(&["vault", "kind", "validate", "--json"])).unwrap();
     assert_eq!(report["source"], "working_copy");
     assert_eq!(report["ok"], true);
-    assert_eq!(report["kinds"][0]["name"], "adr");
+    assert_eq!(report["kinds"][0]["kind"], "adr");
     assert_eq!(report["kinds"][0]["status"], "registered");
     assert_eq!(report["kinds"][0]["instance_count"], 1);
     assert_eq!(report["kinds"][0]["instances"][0]["conforms"], true);
@@ -517,7 +521,7 @@ fn validate_json_and_view_source() {
         serde_json::from_str(&f.ok(&["vault", "kind", "validate", "--view", "dev", "--json"]))
             .unwrap();
     assert_eq!(view["source"], serde_json::json!({"view": "dev"}));
-    assert_eq!(view["kinds"][0]["name"], "adr");
+    assert_eq!(view["kinds"][0]["kind"], "adr");
     assert_eq!(view["kinds"][0]["instance_count"], 0);
 
     // A broken instance on disk fails the working copy but not the view.
@@ -532,6 +536,18 @@ fn validate_json_and_view_source() {
         report["kinds"][0]["instances"][0]["violations"][0]["code"],
         "NOT_IN_ENUM"
     );
+
+    // Paths open from the repository root and are the ones the other kind
+    // commands print.
+    let listed: serde_json::Value =
+        serde_json::from_str(&f.ok(&["vault", "kind", "list", "adr", "--json"])).unwrap();
+    let kind = &report["kinds"][0];
+    assert_eq!(kind["def_path"], ".vault/kinds/adr/_kind.md");
+    assert_eq!(kind["instances"][0]["path"], listed["instances"][0]["path"]);
+    assert!(f
+        .root()
+        .join(kind["instances"][0]["path"].as_str().unwrap())
+        .is_file());
     f.ok(&["vault", "kind", "validate", "--view", "dev"]);
     f.fails(&["vault", "kind", "validate", "--view", "missing"], 3);
 }

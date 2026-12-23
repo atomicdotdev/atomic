@@ -50,7 +50,8 @@ impl Command for KindValidate {
         if self.json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&report).expect("the report serializes")
+                serde_json::to_string_pretty(&with_display_paths(&report))
+                    .expect("the report serializes")
             );
         } else {
             print_report(&report);
@@ -67,13 +68,29 @@ impl Command for KindValidate {
     }
 }
 
+/// The report as `--json` prints it: every path starts at the repository root,
+/// as in the other kind commands, so it can be opened or passed to `atomic add`.
+fn with_display_paths(report: &KindValidationReport) -> KindValidationReport {
+    let mut report = report.clone();
+    for kind in &mut report.kinds {
+        kind.def_path = display_path(&kind.def_path);
+        for instance in &mut kind.instances {
+            instance.path = display_path(&instance.path);
+        }
+    }
+    for problem in &mut report.problems {
+        problem.path = display_path(&problem.path);
+    }
+    report
+}
+
 /// Every problem plus every violation of a field-checked instance, with an
 /// invalid definition counted once per spec problem.
 fn problem_count(report: &KindValidationReport) -> usize {
     let spec_problems: usize = report
         .kinds
         .iter()
-        .filter(|k| k.status == KindReportStatus::Invalid)
+        .filter(|k| k.status != KindReportStatus::Registered)
         .map(|k| k.spec_problems.len().max(1))
         .sum();
     let definition_problems = report
@@ -84,7 +101,7 @@ fn problem_count(report: &KindValidationReport) -> usize {
                 && report
                     .kinds
                     .iter()
-                    .any(|k| k.status == KindReportStatus::Invalid && k.def_path == p.path)
+                    .any(|k| k.status != KindReportStatus::Registered && k.def_path == p.path)
         })
         .count();
     let violations: usize = report
@@ -143,7 +160,7 @@ fn print_report(report: &KindValidationReport) {
                     }
                 }
             }
-            KindReportStatus::Invalid => {
+            KindReportStatus::Invalid | KindReportStatus::Conflicted => {
                 for p in &kind.spec_problems {
                     println!(
                         "{mark_bad} {}: {}",
@@ -160,7 +177,7 @@ fn print_report(report: &KindValidationReport) {
     let invalid_defs: Vec<&str> = report
         .kinds
         .iter()
-        .filter(|k| k.status == KindReportStatus::Invalid)
+        .filter(|k| k.status != KindReportStatus::Registered)
         .map(|k| k.def_path.as_str())
         .collect();
     for p in &report.problems {

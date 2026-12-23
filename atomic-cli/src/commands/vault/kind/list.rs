@@ -1,5 +1,7 @@
 //! `atomic vault kind list [<k>]` — the declared kinds, or one kind's instances.
 
+use std::collections::BTreeMap;
+
 use clap::Parser;
 use serde_json::{Map, Value};
 
@@ -64,7 +66,7 @@ impl KindList {
                 .map(|entry| {
                     let def = &entry.definition;
                     let mut row = serde_json::json!({
-                        "name": def.name,
+                        "kind": def.name,
                         "status": status_label(def),
                         "def_path": display_path(&def.def_path),
                         "instance_count": entry.instances.len(),
@@ -78,10 +80,17 @@ impl KindList {
                     row
                 })
                 .collect();
+            let display_paths =
+                |paths: &[String]| paths.iter().map(|p| display_path(p)).collect::<Vec<_>>();
+            let unregistered: BTreeMap<&String, Vec<String>> = registry
+                .unregistered()
+                .iter()
+                .map(|(kind, paths)| (kind, display_paths(paths)))
+                .collect();
             let out = serde_json::json!({
                 "kinds": kinds,
-                "unregistered": registry.unregistered(),
-                "stray": registry.stray(),
+                "unregistered": unregistered,
+                "stray": display_paths(registry.stray()),
             });
             println!(
                 "{}",
