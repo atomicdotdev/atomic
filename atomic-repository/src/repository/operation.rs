@@ -3026,20 +3026,24 @@ impl Repository {
                         });
                     }
                 }
-                EffectValue::File(_) if paired_partner.is_some() => {
-                    let expected_marker =
-                        paired_shelf_marker_bytes(paired_partner.expect("checked is_some"));
-                    if fs::read(entry.join(BACKUP_MOVED))? != expected_marker {
-                        return Err(RepositoryError::InvalidOperation {
-                            message: format!(
-                                "operation {} effect {} has an invalid paired-move backup marker",
-                                operation.id(),
-                                effect.ordinal
-                            ),
-                        });
-                    }
-                }
                 EffectValue::File(_) => {
+                    if let Some(partner) = paired_partner {
+                        match fs::read(entry.join(BACKUP_MOVED)) {
+                            Ok(marker) if marker == paired_shelf_marker_bytes(partner) => continue,
+                            Ok(_) => {
+                                return Err(RepositoryError::InvalidOperation {
+                                    message: format!(
+                                        "operation {} effect {} has an invalid paired-move backup marker",
+                                        operation.id(),
+                                        effect.ordinal
+                                    ),
+                                });
+                            }
+                            // Older complete v1 backups retained a copy instead of a move marker.
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                     let observed = observe_path(
                         &entry.join(BACKUP_VALUE),
                         is_recursive_filesystem_target(&effect.target),
