@@ -147,8 +147,7 @@ fn fields_table(spec: &KindSpec) -> Table {
                 .map_or_else(|| "-".to_string(), |v| display_text(&compact(v))),
             display_text(&values_or_target(field)),
             field
-                .edge
-                .as_deref()
+                .edge_label(name)
                 .map_or_else(|| "-".to_string(), str::to_string),
             field
                 .description

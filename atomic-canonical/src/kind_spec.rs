@@ -364,7 +364,9 @@ pub struct FieldSpec {
     /// value; empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target: Vec<String>,
-    /// The label on the relation a resolved ref projects (refs only).
+    /// The label on the relation a resolved ref projects (refs only), as
+    /// written. When absent the label is the field's own name: read it through
+    /// [`FieldSpec::edge_label`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge: Option<String>,
     /// Written into new instances by [`apply_defaults`]; never applied when
@@ -374,6 +376,15 @@ pub struct FieldSpec {
     /// Free-text guidance for authors; never validated beyond being a string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+impl FieldSpec {
+    /// The label on the relation this field projects, given the `name` it is
+    /// declared under: the declared `edge`, else `name`. `None` for a field
+    /// that is not a ref.
+    pub fn edge_label<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        (self.field_type.base == BaseType::Ref).then(|| self.edge.as_deref().unwrap_or(name))
+    }
 }
 
 /// The `body:` section of a definition.
@@ -457,11 +468,12 @@ impl KindSpec {
         self.fields.get(name)
     }
 
-    /// Every edge label this kind declares, sorted and de-duplicated.
+    /// Every edge label this kind's refs project, sorted and de-duplicated.
     pub fn edges(&self) -> Vec<String> {
         self.fields
-            .values()
-            .filter_map(|f| f.edge.clone())
+            .iter()
+            .filter_map(|(name, f)| f.edge_label(name))
+            .map(str::to_string)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -873,9 +885,8 @@ impl fmt::Display for KindViolation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedRef {
     pub field: String,
-    /// The field's edge label, or `None` when the field declares no `edge`
-    /// (the ref was existence-checked only).
-    pub edge: Option<String>,
+    /// The field's edge label (see [`FieldSpec::edge_label`]).
+    pub edge: String,
     /// The KG node id the resolver returned.
     pub target_id: String,
 }
@@ -1133,7 +1144,10 @@ pub fn validate_instance(
             };
             push(code, Some(name), msg);
         }
-        if field.field_type.base != BaseType::Ref || bad_items.contains(&None) {
+        let Some(edge) = field.edge_label(name) else {
+            continue;
+        };
+        if bad_items.contains(&None) {
             continue;
         }
         let items: Vec<(Option<usize>, &str)> = match value {
@@ -1153,7 +1167,7 @@ pub fn validate_instance(
                     if seen.insert(target_id.clone()) {
                         resolved_refs.push(ResolvedRef {
                             field: name.clone(),
-                            edge: field.edge.clone(),
+                            edge: edge.to_string(),
                             target_id,
                         });
                     }
@@ -1920,7 +1934,7 @@ mod tests {
             r.resolved_refs,
             [ResolvedRef {
                 field: "intent".into(),
-                edge: Some("implements".into()),
+                edge: "implements".into(),
                 target_id: "intent:PIMO-12".into(),
             }]
         );
@@ -2203,7 +2217,7 @@ mod tests {
         let intent_only = FakeResolver::default().with("intent", "k");
         let r = validate_instance(&spec, UID, &fm, "", &intent_only);
         assert_eq!(r.resolved_refs[0].target_id, "intent:k");
-        assert_eq!(r.resolved_refs[0].edge.as_deref(), Some("about"));
+        assert_eq!(r.resolved_refs[0].edge, "about");
         let r = validate_instance(&spec, UID, &fm, "", &FakeResolver::default());
         assert_eq!(
             only(&r).message,
@@ -2212,12 +2226,18 @@ mod tests {
     }
 
     #[test]
-    fn ref_without_edge_resolves_but_projects_no_edge() {
+    fn ref_without_edge_is_labelled_with_its_field_name() {
         let spec = one_field(json!({"type": "ref", "target": ["intent"]})).unwrap();
         let fm = obj(json!({"uid": UID, "f": "PIMO-12"}));
         let r = validate_instance(&spec, UID, &fm, "", &resolver());
         assert!(r.conforms);
-        assert_eq!(r.resolved_refs[0].edge, None);
+        assert_eq!(r.resolved_refs[0].edge, "f");
+        assert_eq!(spec.edges(), ["f"]);
+        // The definition itself stays as written.
+        assert_eq!(spec.field("f").unwrap().edge, None);
+
+        let spec = one_field(json!({"type": "string"})).unwrap();
+        assert_eq!(spec.field("f").unwrap().edge_label("f"), None);
         assert!(spec.edges().is_empty());
     }
 
@@ -2235,7 +2255,7 @@ mod tests {
             .filter(|r| r.field == "supersedes")
             .collect();
         assert_eq!(sup.len(), 2, "duplicates collapse");
-        assert!(sup.iter().all(|r| r.edge.as_deref() == Some("supersedes")));
+        assert!(sup.iter().all(|r| r.edge == "supersedes"));
         assert_eq!(sup[0].target_id, format!("adr:{UID2}"));
         assert_eq!(sup[1].target_id, format!("adr:{UID3}"));
         assert_eq!(

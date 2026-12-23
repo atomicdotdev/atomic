@@ -159,7 +159,8 @@ The frontmatter above is the schema. Each field has a `type` (`string`,\n\
 and may set `required`, `default` and `description`. An `enum` lists its\n\
 `values`; a `ref` names its `target` kinds (`intent`, `memory`, or another\n\
 custom kind) and may declare an `edge` (lowerCamelCase), the label its link\n\
-carries in the knowledge graph. Instances may only use declared fields.\n"
+carries in the knowledge graph (by default, the field's name). Instances may\n\
+only use declared fields.\n"
     )
 }
 

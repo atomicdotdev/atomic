@@ -800,9 +800,7 @@ impl VaultProjection {
                 .with_metadata(serde_json::json!({"edges": ["@kind"]})),
         );
         for resolved in &report.resolved_refs {
-            let (Some(edge), Some((target, class))) =
-                (&resolved.edge, self.subjects.get(&resolved.target_id))
-            else {
+            let Some((target, class)) = self.subjects.get(&resolved.target_id) else {
                 continue;
             };
             graph.nodes.push(KgNode::new(
@@ -811,11 +809,11 @@ impl VaultProjection {
                 target.as_str(),
                 "vault_reference",
             ));
-            graph.edges.push(
-                KgEdge::new(subject, target, P::References).with_metadata(
-                    serde_json::json!({"fields": [resolved.field], "edges": [edge]}),
-                ),
-            );
+            graph
+                .edges
+                .push(KgEdge::new(subject, target, P::References).with_metadata(
+                    serde_json::json!({"fields": [resolved.field], "edges": [resolved.edge]}),
+                ));
         }
 
         // File mentions stay out: a File stub has no owner, so it would outlive the

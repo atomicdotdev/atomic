@@ -142,7 +142,7 @@ fn kinds_working_copy_registry() {
     let adr = registry.get("adr").unwrap();
     let spec = adr.spec().expect("adr registers");
     assert!(spec.embed);
-    assert_eq!(spec.edges(), ["implements", "supersedes"]);
+    assert_eq!(spec.edges(), ["implements", "memo", "supersedes"]);
     assert_eq!(adr.definition.def_path, "kinds/adr/_kind.md");
     assert!(adr.definition.guidance.starts_with("# How to write an ADR"));
     assert_eq!(adr.instances, [format!("kinds/adr/{UID}.md")]);
@@ -449,14 +449,15 @@ fn kinds_resolve_refs_to_instances_memory_and_intents() {
     let edges: Vec<_> = report
         .resolved_refs
         .iter()
-        .map(|r| (r.edge.as_deref(), r.target_id.as_str()))
+        .map(|r| (r.edge.as_str(), r.target_id.as_str()))
         .collect();
     assert_eq!(
         edges,
         [
-            (Some("implements"), intent_subject.as_str()),
-            (None, "memory/storage.md"),
-            (Some("supersedes"), adr2.as_str()),
+            ("implements", intent_subject.as_str()),
+            // `memo` declares no `edge`, so its name is the label.
+            ("memo", "memory/storage.md"),
+            ("supersedes", adr2.as_str()),
         ]
     );
 }
