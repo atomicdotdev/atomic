@@ -496,7 +496,9 @@ fn restrict<T>(request: &mut Request<T>, credential: Credential, reference: &Rep
     match credential {
         Credential::None => {}
         Credential::Bearer => {
-            request.metadata_mut().insert_bin("authorization", token());
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer fixture".parse().unwrap());
         }
         Credential::SandboxToken => {
             request
