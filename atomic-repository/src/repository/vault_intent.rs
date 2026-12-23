@@ -875,6 +875,22 @@ impl Repository {
             .get("status")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // The status the vault last accepted for this intent. The file on disk
+        // can already say `done` before any gate has seen that transition, and
+        // an update that names no status would otherwise store it as it is.
+        let stored_status = self.vault_retrieve(&intent_file)?.and_then(|entry| {
+            serde_json::from_str::<serde_json::Value>(&entry.frontmatter_json)
+                .ok()
+                .and_then(|stored| {
+                    stored
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+        });
+        let carries_unsynced_done = options.status.is_none()
+            && prior_status.as_deref() == Some("done")
+            && stored_status.as_deref() != Some("done");
         // The authoring view is frozen in frontmatter at create time.
         // TODO(T5b-follow-up): scope-gating uses this frozen authoring `view`
         // (recon gaps #3/#4). A Draft-authored intent whose changes were already
@@ -914,6 +930,9 @@ impl Repository {
             .to_string();
         if options.status.as_deref() == Some("done") {
             self.guard_unsigned_done_transition(&full_id, &intent_kind)?;
+        } else if carries_unsynced_done {
+            let current_body = String::from_utf8_lossy(&content_bytes).into_owned();
+            self.guard_done_without_signed_review(&full_id, &intent_kind, &fm, &current_body)?;
         } else if prior_status.as_deref() == Some("done")
             && options.status.as_deref().is_some_and(|s| s != "done")
         {
@@ -1019,8 +1038,9 @@ impl Repository {
         // leaves an already-done intent done is NOT a fresh grant — it flows to
         // the lapse check below instead.
         let explicit_grant = options.status.as_deref() == Some("done");
-        let asserting_done =
-            explicit_grant || (options.content.is_some() && resulting_status == "done");
+        let asserting_done = explicit_grant
+            || (options.content.is_some() && resulting_status == "done")
+            || carries_unsynced_done;
 
         // A `needs-review` flip is the review handoff — implementation
         // complete, awaiting independent review. It is NOT a grant (no

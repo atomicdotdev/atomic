@@ -37,9 +37,14 @@ impl TypeScriptParser {
     }
 
     /// Create a new JavaScript parser (.js, .mjs, .cjs).
+    ///
+    /// Uses the JSX-aware grammar: React code commonly keeps JSX in plain
+    /// `.js` files, and the non-JSX grammar reads `<div>` there as a type
+    /// assertion, which is a syntax error for valid code. JavaScript has no
+    /// `<T>expr` assertions, so nothing valid is lost.
     pub fn new_js() -> Self {
         Self {
-            extractor: TypeScriptExtractor::new(),
+            extractor: TypeScriptExtractor::new_tsx(),
             language: Language::JavaScript,
         }
     }

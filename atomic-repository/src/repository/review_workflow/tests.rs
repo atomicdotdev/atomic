@@ -1629,6 +1629,94 @@ fn force_unsigned_done(repo: &Repository, key: &str) {
 }
 
 #[test]
+fn a_done_status_edited_on_disk_cannot_ride_in_on_an_update_that_names_no_status() {
+    let (repo, _dir, _identity, _pair, subject) = setup(1, false);
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let source_key = subject.work[0].key.clone();
+    finish_agent_checks(&repo, &opened);
+
+    // The file says `done`, but no gate has seen that transition yet.
+    for (key, path, from) in [
+        (&source_key, &subject.work[0].path, "status: needs-review"),
+        (&opened.intent, &opened.path, "status: in_progress"),
+    ] {
+        let disk = repo.vault_dir().join(path);
+        let original = std::fs::read_to_string(&disk).unwrap();
+        std::fs::write(&disk, original.replacen(from, "status: done", 1)).unwrap();
+
+        let err = repo
+            .vault_intent_update(
+                key,
+                IntentUpdateOptions {
+                    priority: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--approve"),
+            "an update without a status must not store an unsigned done for {key}: {err}"
+        );
+        assert_ne!(
+            repo.vault_manifest().unwrap().intents[key].status,
+            "done",
+            "{key}"
+        );
+        let stored = repo.vault_intent_show(key).unwrap();
+        assert!(
+            !stored.frontmatter_json.contains("\"status\":\"done\""),
+            "{key}: {}",
+            stored.frontmatter_json
+        );
+        std::fs::write(&disk, &original).unwrap();
+    }
+}
+
+#[test]
+fn one_refused_intent_does_not_stop_the_rest_of_the_vault_from_syncing() {
+    let (repo, _dir, _identity, _pair, subject) = setup(1, false);
+    let opened = repo.open_review_intent(&subject).unwrap();
+    finish_agent_checks(&repo, &opened);
+    let refused_key = subject.work[0].key.clone();
+
+    // The source intent is marked done by hand; the review intent gets an ordinary edit.
+    let refused_disk = repo.vault_dir().join(&subject.work[0].path);
+    let refused_text = std::fs::read_to_string(&refused_disk).unwrap();
+    std::fs::write(
+        &refused_disk,
+        refused_text.replacen("status: needs-review", "status: done", 1),
+    )
+    .unwrap();
+    let other_disk = repo.vault_dir().join(&opened.path);
+    let other_text = std::fs::read_to_string(&other_disk).unwrap();
+    assert!(other_text.contains("priority: medium"), "{other_text}");
+    std::fs::write(
+        &other_disk,
+        other_text.replacen("priority: medium", "priority: high", 1),
+    )
+    .unwrap();
+
+    // The refusal is still reported, and names the intent.
+    let err = repo.vault_record_working_copy().unwrap_err().to_string();
+    assert!(
+        err.contains(&refused_key) && err.contains("--approve"),
+        "{err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&refused_key].status,
+        "needs-review"
+    );
+    // The ordinary edit reached the vault whichever order the two were scanned in.
+    let stored = repo.vault_intent_show(&opened.intent).unwrap();
+    assert!(
+        stored.frontmatter_json.contains("\"priority\":\"high\""),
+        "{}",
+        stored.frontmatter_json
+    );
+}
+
+#[test]
 fn unsigned_done_transitions_are_refused_by_update_and_vault_sync() {
     let (repo, _dir, _identity, _pair, subject) = setup(1, false);
     let opened = repo.open_review_intent(&subject).unwrap();

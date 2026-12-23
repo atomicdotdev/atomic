@@ -298,6 +298,24 @@ mod tests {
     }
 
     #[test]
+    fn jsx_in_a_plain_javascript_file_is_valid_syntax() {
+        // React projects commonly keep JSX in `.js` files; that is not a syntax error.
+        let mut registry = ParserRegistry::new();
+        let component = "import React from 'react';\n\nexport function Button({ label, onClick }) {\n  return <button className=\"btn\" onClick={onClick}>{label}</button>;\n}\n";
+        for path in ["Button.js", "Button.mjs", "Button.cjs", "Button.jsx"] {
+            let result = inspect(&mut registry, path, component).unwrap();
+            assert!(!result.has_syntax_errors, "{path}");
+            assert_eq!(result.issues.len(), 0, "{path}");
+        }
+        // Comparisons that resemble type arguments still parse as JavaScript.
+        let comparisons = "export const inRange = (a, b, c) => a < b && b > (c);\nexport const pick = (f, a, b, c, d) => f(a < b, c > (d));\n";
+        for path in ["range.js", "range.mjs", "range.cjs", "range.jsx"] {
+            let result = inspect(&mut registry, path, comparisons).unwrap();
+            assert!(!result.has_syntax_errors, "{path}");
+        }
+    }
+
+    #[test]
     fn existing_grammar_registry_handles_every_supported_language() {
         let mut registry = ParserRegistry::new();
         for (path, source) in [
