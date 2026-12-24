@@ -4682,6 +4682,55 @@ impl Repository {
                                 );
                             }
                         }
+
+                        // The legacy rows above do not feed status: a newly
+                        // recorded file without a FILE_INDEX_V2 row invalidated
+                        // every lease until a writable status happened to run.
+                        // Publish clean leases for the paths this record made
+                        // canonical, verified against the graph it just wrote.
+                        if let Some(recorded_state) = outcome.new_state() {
+                            let publish_start = std::time::Instant::now();
+                            let mut recorded_paths: Vec<&str> = outcome
+                                .recorded_files()
+                                .iter()
+                                .map(String::as_str)
+                                .chain(outcome.skipped_files().iter().map(String::as_str))
+                                .collect();
+                            recorded_paths.sort_unstable();
+                            recorded_paths.dedup();
+                            let mut removed_paths: Vec<&str> = outcome
+                                .deleted_files()
+                                .iter()
+                                .map(String::as_str)
+                                .chain(move_source_paths.iter().map(String::as_str))
+                                .collect();
+                            removed_paths.sort_unstable();
+                            removed_paths.dedup();
+                            match self.publish_recorded_file_index_v2(
+                                working_copy,
+                                &target_view,
+                                recorded_state,
+                                &recorded_paths,
+                                &removed_paths,
+                            ) {
+                                Ok(published) => log::debug!(
+                                    "record: FILE_INDEX_V2 published {} clean leases, {} left uncached",
+                                    published.seeded,
+                                    published.uncached
+                                ),
+                                Err(error) => {
+                                    log::warn!(
+                                        "record: unable to publish FILE_INDEX_V2 rows: {error}"
+                                    )
+                                }
+                            }
+                            if trace_record {
+                                eprintln!(
+                                    "[record] file_index_v2 publish complete elapsed={:?}",
+                                    publish_start.elapsed()
+                                );
+                            }
+                        }
                     }
                 }
                 Err(e) => {

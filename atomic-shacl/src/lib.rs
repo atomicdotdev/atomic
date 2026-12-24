@@ -11,6 +11,9 @@ pub const ENGINE_VERSION: &str = purrdf_shapes::VERSION;
 mod adapter;
 pub use adapter::snapshot_ntriples;
 
+/// Generate SHACL shapes from recorded custom-kind specs. See ADR 0001.
+pub mod kind_shapes;
+
 use purrdf_shapes::{
     engine, report::ValidationResult, shapes::Path as ShapePath, term::Term, ShapesImports,
 };
@@ -40,6 +43,8 @@ pub enum Profile {
     Projection,
     Publication,
     Review,
+    /// Validate custom vault kinds against generated shapes.
+    Kind,
 }
 
 #[derive(Clone, Debug)]
@@ -160,8 +165,9 @@ pub fn validate_ntriples(
         iri: "https://atomic.dev/ns/shapes/projection/1.0.0".into(),
         turtle: PROJECTION_SHAPES.into(),
     }];
-    // Review uses source-backed evidence paths, not legacy plan shortcuts.
-    if request.profile == Profile::Review {
+    // Review uses source-backed evidence paths, not legacy plan shortcuts;
+    // Kind runs only the generated kind shapes supplied in `request.custom`.
+    if matches!(request.profile, Profile::Review | Profile::Kind) {
         bundles.clear();
     }
     if request.profile == Profile::Publication {

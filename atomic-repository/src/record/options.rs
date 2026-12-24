@@ -3,11 +3,13 @@
 //! This module contains the [`RecordOptions`] builder for controlling
 //! which files are recorded and how they are processed.
 
-use atomic_core::change::{Encoding, Provenance};
+use atomic_canonical::did::did_for_public_key;
+use atomic_core::change::{Author, Encoding, Provenance};
 use atomic_core::diff::Algorithm;
 use atomic_core::record::workflow::{
     AssemblyOptions, GlobalizeOptions, RecordingOptions as CoreRecordingOptions,
 };
+use atomic_identity::{IdentityStore, IdentityUsage};
 
 /// Options for recording changes.
 ///
@@ -146,6 +148,120 @@ pub struct SigningIdentity {
 
     /// The signer's Ed25519 seed (32 bytes).
     pub secret_key: [u8; 32],
+}
+
+/// Why a change was written without a signature.
+///
+/// A caller that may use the host's keys learns this through a record or
+/// revise outcome, so that an unsigned change is never silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsignedReason {
+    /// No identity on this host can sign the change: none was offered to
+    /// this caller, or no default identity has a usable key.
+    NoSigningIdentity,
+    /// The author claims a key this host does not hold. The host never signs
+    /// a change as another identity.
+    AuthorKeyUnavailable,
+}
+
+/// Which identities the host may sign a change with, for one caller.
+///
+/// Signing keys belong to the host, so the boundary that admits a caller
+/// decides whether to offer them: a trusted in-process caller gets the host's
+/// identity store ([`ChangeSigner::host`]), and a request that arrived over a
+/// transport, or that carries a restricted credential, gets
+/// [`ChangeSigner::Unsigned`].
+#[derive(Default)]
+pub enum ChangeSigner {
+    /// The host signs nothing for this caller.
+    #[default]
+    Unsigned,
+    /// The host's identity store. A change is signed as its author.
+    Local(IdentityStore),
+}
+
+impl ChangeSigner {
+    /// The host's default identity store, when there is one. Opening it
+    /// creates nothing.
+    pub fn host() -> Self {
+        IdentityStore::open_default_existing().map_or(Self::Unsigned, Self::Local)
+    }
+
+    /// The signer for a change authored by `author`; `None` leaves it unsigned.
+    ///
+    /// A signature must come from the key the header claims, so the author
+    /// decides:
+    ///
+    /// * An author that claims a public key ([`Author::identity`]) is signed by
+    ///   that key and no other: the identity in the store that holds it, when
+    ///   its keypair is on this host. A signature by any other key would
+    ///   contradict the header, so an author whose key is not here is left
+    ///   unsigned rather than signed as someone else.
+    /// * An author that claims no key — a bare `--author` name, or no author at
+    ///   all — is signed by the store's default identity, as
+    ///   `atomic record --author` is.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use atomic_core::change::Author;
+    /// use atomic_repository::record::ChangeSigner;
+    ///
+    /// # fn main() {
+    /// let store = atomic_identity::IdentityStore::open_default_existing().unwrap();
+    /// let signer = ChangeSigner::Local(store);
+    /// let bare = Author::new("Ada Lovelace", Some("ada@example.com"));
+    /// // Signed by the store's default identity, when it has a key.
+    /// let signing = signer.for_author(Some(&bare));
+    /// assert_eq!(signing.is_some(), signer.for_author(None).is_some());
+    /// # }
+    /// ```
+    pub fn for_author(&self, author: Option<&Author>) -> Option<SigningIdentity> {
+        self.for_author_in(author, None)
+    }
+
+    /// The signer for a change authored by `author`, where an author with no
+    /// key claim is signed by the default identity for `usage` when one is
+    /// given, as `atomic record --author --usage` does. See
+    /// [`Self::for_author`], which is this without a usage context.
+    pub fn for_author_in(
+        &self,
+        author: Option<&Author>,
+        usage: Option<&IdentityUsage>,
+    ) -> Option<SigningIdentity> {
+        let store = match self {
+            Self::Unsigned => return None,
+            Self::Local(store) => store,
+        };
+        let identity = match author.and_then(|author| author.identity.as_deref()) {
+            Some(key) => store
+                .list()
+                .ok()?
+                .into_iter()
+                .find(|identity| identity.public_key_base32() == key)?,
+            None => match usage {
+                Some(usage) => store.get_default_for_usage(usage).ok()??,
+                None => store.get_default().ok()??,
+            },
+        };
+        // A verification-only identity has no secret key on disk: it cannot sign.
+        let keypair = store.load_keypair(&identity.id, None).ok()?;
+        Some(SigningIdentity {
+            signer_did: did_for_public_key(&identity.public_key),
+            secret_key: *keypair.secret.as_bytes(),
+        })
+    }
+
+    /// Why a change authored by `author` gets no signature from this signer.
+    pub fn unmet(&self, author: Option<&Author>) -> UnsignedReason {
+        match self {
+            Self::Unsigned => UnsignedReason::NoSigningIdentity,
+            Self::Local(_) if author.is_some_and(|author| author.identity.is_some()) => {
+                UnsignedReason::AuthorKeyUnavailable
+            }
+            Self::Local(_) => UnsignedReason::NoSigningIdentity,
+        }
+    }
 }
 
 impl RecordOptions {
@@ -589,5 +705,148 @@ impl RecordOptions {
     /// The signing identity, if configured.
     pub fn signing_identity(&self) -> Option<&SigningIdentity> {
         self.signing_identity.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod change_signer_tests {
+    use super::*;
+    use atomic_identity::{Identity, KeyPair};
+
+    struct Member {
+        identity: Identity,
+        keypair: KeyPair,
+    }
+
+    fn member(name: &str) -> Member {
+        let keypair = KeyPair::generate();
+        let identity = Identity::new(name, &keypair);
+        Member { identity, keypair }
+    }
+
+    /// An author claiming `identity`'s public key.
+    fn claiming(identity: &Identity) -> Author {
+        Author::with_identity(&identity.name, None::<String>, identity.public_key_base32())
+    }
+
+    /// An author with no key claim, as a bare `--author` name gives.
+    fn bare(name: &str) -> Author {
+        Author::new(name, None::<String>)
+    }
+
+    fn seed_of(member: &Member) -> [u8; 32] {
+        *member.keypair.secret.as_bytes()
+    }
+
+    #[test]
+    fn an_author_is_signed_by_the_key_it_claims_and_only_that_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = IdentityStore::open(&dir.path().join("identities")).unwrap();
+        let alice = member("alice");
+        let bob = member("bob");
+        let carol = member("carol");
+        for keyed in [&alice, &bob] {
+            store
+                .save_with_keypair(&keyed.identity, &keyed.keypair, None)
+                .unwrap();
+        }
+        // Known by public key only: no secret key on this host.
+        store.save(&carol.identity).unwrap();
+        store.set_default(&alice.identity.id).unwrap();
+        let signer = ChangeSigner::Local(store);
+
+        // Bob claims his own key while alice is the default: bob's key signs.
+        let signing = signer.for_author(Some(&claiming(&bob.identity))).unwrap();
+        assert_eq!(signing.secret_key, seed_of(&bob));
+        assert_eq!(
+            signing.signer_did,
+            did_for_public_key(&bob.identity.public_key)
+        );
+
+        // No key claim: the default identity signs, as `atomic record --author` does.
+        let signing = signer.for_author(Some(&bare("dan"))).unwrap();
+        assert_eq!(signing.secret_key, seed_of(&alice));
+        let signing = signer.for_author(None).unwrap();
+        assert_eq!(signing.secret_key, seed_of(&alice));
+
+        // A claimed key this host does not hold, or cannot use, signs nothing
+        // — and nobody signs in its place.
+        let elsewhere = member("elsewhere");
+        for author in [&claiming(&elsewhere.identity), &claiming(&carol.identity)] {
+            assert!(signer.for_author(Some(author)).is_none());
+            assert_eq!(
+                signer.unmet(Some(author)),
+                UnsignedReason::AuthorKeyUnavailable
+            );
+        }
+        assert_eq!(signer.unmet(None), UnsignedReason::NoSigningIdentity);
+    }
+
+    #[test]
+    fn without_a_default_identity_only_a_claimed_key_signs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IdentityStore::open(&dir.path().join("identities")).unwrap();
+        let bob = member("bob");
+        store
+            .save_with_keypair(&bob.identity, &bob.keypair, None)
+            .unwrap();
+        let signer = ChangeSigner::Local(store);
+
+        let signing = signer.for_author(Some(&claiming(&bob.identity))).unwrap();
+        assert_eq!(signing.secret_key, seed_of(&bob));
+        assert!(signer.for_author(Some(&bare("dan"))).is_none());
+        assert_eq!(
+            signer.unmet(Some(&bare("dan"))),
+            UnsignedReason::NoSigningIdentity
+        );
+        assert!(signer.for_author(None).is_none());
+    }
+
+    #[test]
+    fn a_bare_author_is_signed_by_the_usage_contexts_default_when_one_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = IdentityStore::open(&dir.path().join("identities")).unwrap();
+        let alice = member("alice");
+        let work = member("alice-work");
+        let bob = member("bob");
+        for keyed in [&alice, &work, &bob] {
+            store
+                .save_with_keypair(&keyed.identity, &keyed.keypair, None)
+                .unwrap();
+        }
+        store.set_default(&alice.identity.id).unwrap();
+        store
+            .set_default_for_usage(&IdentityUsage::Work, &work.identity.id)
+            .unwrap();
+        let signer = ChangeSigner::Local(store);
+        let dan = bare("dan");
+
+        let signing = signer
+            .for_author_in(Some(&dan), Some(&IdentityUsage::Work))
+            .unwrap();
+        assert_eq!(signing.secret_key, seed_of(&work));
+        // Without a context, or with one that has no default of its own, the
+        // global default signs.
+        for usage in [None, Some(&IdentityUsage::Community)] {
+            let signing = signer.for_author_in(Some(&dan), usage).unwrap();
+            assert_eq!(signing.secret_key, seed_of(&alice));
+        }
+        // An author's own key claim still decides, whatever the context.
+        let signing = signer
+            .for_author_in(Some(&claiming(&bob.identity)), Some(&IdentityUsage::Work))
+            .unwrap();
+        assert_eq!(signing.secret_key, seed_of(&bob));
+    }
+
+    #[test]
+    fn a_caller_the_host_does_not_sign_for_gets_no_signature() {
+        let signer = ChangeSigner::Unsigned;
+        let bob = member("bob");
+        assert!(signer.for_author(Some(&claiming(&bob.identity))).is_none());
+        assert!(signer.for_author(None).is_none());
+        assert_eq!(
+            signer.unmet(Some(&claiming(&bob.identity))),
+            UnsignedReason::NoSigningIdentity
+        );
     }
 }

@@ -44,6 +44,12 @@ pub struct ScopedIntent {
     pub path: String,
     pub source_hash: String,
     pub definition_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -136,6 +142,35 @@ fn current_scope(repo: &Repository, view: &str) -> CliResult<CurrentScope> {
                 (None, Some(error))
             }
         };
+        let task_files: Vec<String> = node
+            .as_ref()
+            .map(|node| {
+                node.has_task
+                    .iter()
+                    .flat_map(|task| task.touches_file.iter())
+                    .filter(|path| !atomic_repository::is_vault_path(path))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let description = node
+            .as_ref()
+            .and_then(|node| node.why.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                inputs
+                    .frontmatter
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let priority = node
+            .as_ref()
+            .and_then(|node| node.priority.clone())
+            .filter(|s| !s.trim().is_empty());
         let row = ScopedIntent {
             id: node
                 .as_ref()
@@ -162,6 +197,9 @@ fn current_scope(repo: &Repository, view: &str) -> CliResult<CurrentScope> {
             path: path.clone(),
             source_hash: hash.clone(),
             definition_error: error,
+            task_files,
+            description,
+            priority,
         };
         let definition = node.map(|node| Definition {
             node,
@@ -445,6 +483,16 @@ fn collect_sources(
             continue;
         }
         plans.entry(definition.node.id.clone()).or_default();
+        let task_files: Vec<String> = definition
+            .node
+            .has_task
+            .iter()
+            .flat_map(|task| task.touches_file.iter())
+            .filter(|path| !atomic_repository::is_vault_path(path))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let row = ScopedIntent {
             id: definition.node.id.clone(),
             human_key: definition.node.human_key.clone(),
@@ -455,6 +503,13 @@ fn collect_sources(
             path: definition.path.clone(),
             source_hash: definition.hash.clone(),
             definition_error: None,
+            task_files,
+            description: definition.node.why.clone().filter(|s| !s.trim().is_empty()),
+            priority: definition
+                .node
+                .priority
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
         };
         if let Some(existing) = result.intents.iter_mut().find(|intent| {
             intent.id == row.id

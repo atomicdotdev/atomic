@@ -360,6 +360,35 @@ impl RemoteSandboxLink for CliLink {
             }
         })
     }
+
+    fn allocate_intent_keys(
+        &self,
+        root: &Path,
+        author: &str,
+        count: u32,
+    ) -> Result<Vec<String>, String> {
+        let author = author.to_string();
+        exchange(root, move |repository, target, channel| async move {
+            let response = sandbox_client(channel)
+                .allocate_intent_keys(pb::AllocateIntentKeysRequest {
+                    repository: Some(repository),
+                    meta: Some(pb::RequestMeta {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        observed_at: None,
+                    }),
+                    target: Some(target),
+                    author,
+                    count,
+                })
+                .await
+                .map_err(refused)?
+                .into_inner();
+            if response.keys.is_empty() {
+                return Err("the repository reserved no intent keys".to_string());
+            }
+            Ok(response.keys)
+        })
+    }
 }
 
 /// Install the link, once per process. Harmless outside a remote sandbox:
@@ -449,7 +478,14 @@ pub fn materialize(root: &Path, prefix: Option<&str>) -> CliResult<(u64, String)
 /// The commands a remote sandbox runs: those that work off its cache and
 /// reach the serving repository only through its grant. Anything else
 /// would act on a repository the sandbox does not have.
-pub fn command_allowed(name: &str) -> bool {
+///
+/// `subcommand` is the verb under `name`. `vault kind` and `vault new` are
+/// refused although `vault` runs: they open the repository directly and have
+/// no wire path, so in a sandbox they would act on the cache alone.
+pub fn command_allowed(name: &str, subcommand: Option<&str>) -> bool {
+    if name == "vault" && matches!(subcommand, Some("kind" | "new")) {
+        return false;
+    }
     matches!(
         name,
         "agent"

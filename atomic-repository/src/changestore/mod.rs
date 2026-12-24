@@ -132,6 +132,11 @@ pub struct ChangeStore {
     /// cache has the bytes of the vertices it was sent, never whole changes.
     /// Consulted before the change files.
     pub(crate) spans: RwLock<SpanOverlay>,
+
+    /// Calls served by [`Self::load_change`], cache hits included. Tests use
+    /// it to pin how many times a walk touches the store.
+    #[cfg(test)]
+    pub(crate) loads: std::sync::atomic::AtomicU64,
 }
 
 /// Content bytes by `(change, start)`, each covering `start..end`.
@@ -223,6 +228,8 @@ impl ChangeStore {
             cache: RwLock::new(LruCache::new(cache_capacity)),
             verified_cache: RwLock::new(LruCache::new(cache_capacity)),
             spans: RwLock::new(SpanOverlay::default()),
+            #[cfg(test)]
+            loads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -239,6 +246,8 @@ impl ChangeStore {
             cache: RwLock::new(LruCache::new(cache_capacity)),
             verified_cache: RwLock::new(LruCache::new(cache_capacity)),
             spans: RwLock::new(SpanOverlay::default()),
+            #[cfg(test)]
+            loads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -408,6 +417,10 @@ impl ChangeStore {
     /// println!("Message: {}", change.hashed.header.message);
     /// ```
     pub fn load_change(&self, hash: &Hash) -> ChangeStoreResult<Change> {
+        #[cfg(test)]
+        self.loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         // Check cache first
         {
             if let Ok(mut cache) = self.cache.write() {
@@ -451,6 +464,18 @@ impl ChangeStore {
         }
 
         Ok(change)
+    }
+
+    /// Calls served by [`Self::load_change`] since the last reset.
+    #[cfg(test)]
+    pub(crate) fn loads(&self) -> u64 {
+        self.loads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Start counting [`Self::load_change`] calls again from zero.
+    #[cfg(test)]
+    pub(crate) fn reset_loads(&self) {
+        self.loads.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Read the current source even on an operation-local cache hit. Identical

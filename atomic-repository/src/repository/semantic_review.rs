@@ -280,6 +280,26 @@ impl RecordedSemanticView<'_> {
                 }
             }
         }
+        Ok(self.expand_declaration_context(set, known, parser))
+    }
+
+    /// Load bounded lexical/module/import context for the selected sources,
+    /// without a repository-wide text search for additional callers.
+    pub fn include_declaration_context(
+        &self,
+        set: SourceSet,
+        parser: &mut ParserRegistry,
+    ) -> SourceSet {
+        let known = set.files.iter().map(|file| file.path.clone()).collect();
+        self.expand_declaration_context(set, known, parser)
+    }
+
+    fn expand_declaration_context(
+        &self,
+        mut set: SourceSet,
+        mut known: BTreeSet<String>,
+        parser: &mut ParserRegistry,
+    ) -> SourceSet {
         let inventory: BTreeSet<_> = self.files.keys().cloned().collect();
         let mut pending: VecDeque<_> = set
             .files
@@ -328,7 +348,7 @@ impl RecordedSemanticView<'_> {
             set.complete = false;
             set.gaps.push(format!("{omitted} required declaration/import context source(s) unavailable or over budget"));
         }
-        Ok(set)
+        set
     }
 }
 

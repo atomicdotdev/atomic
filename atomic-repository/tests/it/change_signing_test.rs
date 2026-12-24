@@ -13,12 +13,14 @@
 use std::fs;
 use std::path::Path;
 
+use atomic_canonical::did::did_for_public_key;
 use atomic_core::change::format_v3::{ChangeReader, ChangeSignature, SectionType};
 use atomic_core::change::signing::{sign_change, verify_change_signature, ChangeSignatureError};
 use atomic_core::change::{Author, Change, ChangeHeader};
 use atomic_core::types::{Base32, Hash};
 use atomic_core::WorkingCopyId;
-use atomic_repository::record::{RecordOptions, SigningIdentity};
+use atomic_identity::{Identity, IdentityStore, KeyPair};
+use atomic_repository::record::{ChangeSigner, RecordOptions, SigningIdentity, UnsignedReason};
 use atomic_repository::Repository;
 use tempfile::TempDir;
 
@@ -295,4 +297,256 @@ fn signed_and_unsigned_changes_coexist() {
     let hashes: Vec<Hash> = history.into_iter().map(|e| e.hash).collect();
     assert!(hashes.contains(&old));
     assert!(hashes.contains(&new));
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Revise: each rewritten change is signed as its author
+// ═══════════════════════════════════════════════════════════════════════
+
+struct Member {
+    identity: Identity,
+    keypair: KeyPair,
+}
+
+impl Member {
+    fn new(name: &str) -> Self {
+        let keypair = KeyPair::generate();
+        Self {
+            identity: Identity::new(name, &keypair),
+            keypair,
+        }
+    }
+
+    fn author(&self) -> Author {
+        Author::with_identity(
+            &self.identity.name,
+            self.identity.email.clone(),
+            self.identity.public_key_base32(),
+        )
+    }
+
+    fn signing(&self) -> SigningIdentity {
+        SigningIdentity {
+            signer_did: did_for_public_key(&self.identity.public_key),
+            secret_key: *self.keypair.secret.as_bytes(),
+        }
+    }
+
+    fn key(&self) -> [u8; 32] {
+        *self.identity.public_key.as_bytes()
+    }
+}
+
+fn key_holder(store: &IdentityStore, member: &Member) {
+    store
+        .save_with_keypair(&member.identity, &member.keypair, None)
+        .expect("save identity with its key");
+}
+
+/// Record a change authored and signed by `member`, as that member's own
+/// `atomic record` would have.
+fn record_as(
+    repo: &Repository,
+    repo_path: &Path,
+    member: Option<&Member>,
+    message: &str,
+    content: &str,
+) -> Hash {
+    write(&repo_path.join("notes.txt"), content);
+    let mut header = ChangeHeader::builder().message(message);
+    let mut options = RecordOptions::default();
+    if let Some(member) = member {
+        header = header.author(member.author());
+        options = options.with_signing_identity(member.signing());
+    }
+    *repo
+        .record(working_copy(repo), header.build(), options)
+        .expect("record")
+        .hash()
+}
+
+fn signed_by(repo: &Repository, hash: &Hash, key: &[u8; 32]) {
+    let change = repo.load_change(hash).expect("load change");
+    let signature = change.signature.as_ref().expect("the change is signed");
+    verify_change_signature(signature, key, hash).expect("the signature verifies");
+}
+
+fn unsigned(repo: &Repository, hash: &Hash) -> Change {
+    let change = repo.load_change(hash).expect("load change");
+    assert!(change.signature.is_none(), "the change is unsigned");
+    change
+}
+
+fn write(path: &Path, content: &str) {
+    fs::write(path, content).expect("write file");
+}
+
+#[test]
+fn a_revise_signs_each_rewritten_change_as_its_author() {
+    let temp = TempDir::new().unwrap();
+    let repo_path = temp.path();
+    let mut repo = Repository::init(repo_path).expect("init");
+    let mut store = IdentityStore::open(&temp.path().join("identities")).unwrap();
+    let alice = Member::new("alice");
+    let bob = Member::new("bob");
+    key_holder(&store, &alice);
+    key_holder(&store, &bob);
+    store.set_default(&alice.identity.id).unwrap();
+    add_file(&repo, repo_path, "notes.txt", "start\n");
+
+    // Alice's change, with bob's building on it.
+    let first = record_as(
+        &repo,
+        repo_path,
+        Some(&alice),
+        "alice's change",
+        "alice edited\n",
+    );
+    let second = record_as(
+        &repo,
+        repo_path,
+        Some(&bob),
+        "bob builds on it",
+        "bob edited\n",
+    );
+
+    // Rewording alice's change re-records bob's above it. Alice is the host's
+    // default identity, yet bob's re-recorded change is signed with bob's
+    // key: the header is his.
+    let outcome = repo
+        .revise_change(
+            &first,
+            "alice's change, reworded",
+            None,
+            None,
+            &ChangeSigner::Local(store),
+        )
+        .expect("revise");
+    assert!(outcome.unsigned.is_empty(), "every rewrite is signed");
+    signed_by(&repo, &outcome.new_hash, &alice.key());
+    assert_eq!(outcome.reinserted.len(), 1);
+    assert_ne!(
+        outcome.reinserted[0], second,
+        "bob's change was re-recorded"
+    );
+    signed_by(&repo, &outcome.reinserted[0], &bob.key());
+    assert_eq!(
+        repo.load_change(&outcome.reinserted[0])
+            .unwrap()
+            .hashed
+            .header
+            .authors,
+        vec![bob.author()]
+    );
+    // The original change keeps its own signature.
+    signed_by(&repo, &first, &alice.key());
+}
+
+#[test]
+fn a_revise_leaves_an_author_whose_key_is_not_here_unsigned_and_says_so() {
+    let temp = TempDir::new().unwrap();
+    let repo_path = temp.path();
+    let mut repo = Repository::init(repo_path).expect("init");
+    let mut store = IdentityStore::open(&temp.path().join("identities")).unwrap();
+    let alice = Member::new("alice");
+    key_holder(&store, &alice);
+    store.set_default(&alice.identity.id).unwrap();
+    add_file(&repo, repo_path, "notes.txt", "start\n");
+
+    // Carol signed her change on her own host. Alice's key is here, but alice
+    // must not sign under carol's name: the rewrite is unsigned, keeps carol
+    // as author, and the outcome says why.
+    let carol = Member::new("carol");
+    let hers = record_as(
+        &repo,
+        repo_path,
+        Some(&carol),
+        "carol's change",
+        "carol edited\n",
+    );
+    let outcome = repo
+        .revise_change(
+            &hers,
+            "reworded here",
+            None,
+            None,
+            &ChangeSigner::Local(store),
+        )
+        .expect("revise");
+    assert_eq!(
+        outcome.unsigned,
+        vec![(outcome.new_hash, UnsignedReason::AuthorKeyUnavailable)]
+    );
+    assert_eq!(
+        unsigned(&repo, &outcome.new_hash).hashed.header.authors,
+        vec![carol.author()]
+    );
+    assert!(outcome.reinserted.is_empty());
+
+    // A bare `--author` makes no key claim, so the default identity signs.
+    let store = IdentityStore::open(&temp.path().join("identities")).unwrap();
+    let outcome = repo
+        .revise_change(
+            &outcome.new_hash,
+            "reworded as dan",
+            Some(Author::new("dan", Some("dan@example.com"))),
+            None,
+            &ChangeSigner::Local(store),
+        )
+        .expect("revise");
+    assert!(outcome.unsigned.is_empty());
+    signed_by(&repo, &outcome.new_hash, &alice.key());
+}
+
+#[test]
+fn the_repository_signs_only_with_the_signer_it_is_given() {
+    // The host has a default identity with a key. The repository layer never
+    // reaches for it on its own: without a signer every rewrite is unsigned.
+    struct Relocated(Option<std::ffi::OsString>);
+    impl Drop for Relocated {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("ATOMIC_CONFIG_DIR", value),
+                None => std::env::remove_var("ATOMIC_CONFIG_DIR"),
+            }
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let _relocated = Relocated(std::env::var_os("ATOMIC_CONFIG_DIR"));
+    std::env::set_var("ATOMIC_CONFIG_DIR", temp.path().join("config"));
+    let mut store = IdentityStore::open_default().unwrap();
+    let alice = Member::new("alice");
+    key_holder(&store, &alice);
+    store.set_default(&alice.identity.id).unwrap();
+
+    let repo_path = temp.path().join("repo");
+    let mut repo = Repository::init(&repo_path).expect("init");
+    add_file(&repo, &repo_path, "notes.txt", "start\n");
+    let first = record_as(
+        &repo,
+        &repo_path,
+        Some(&alice),
+        "signed when recorded",
+        "edited\n",
+    );
+    signed_by(&repo, &first, &alice.key());
+
+    let reworded = repo
+        .reword_change(&first, "reworded unsigned", None)
+        .expect("reword");
+    unsigned(&repo, &reworded.new_hash);
+    let revised = repo
+        .revise_change(
+            &reworded.new_hash,
+            "revised unsigned",
+            None,
+            Some(vec!["notes.txt".into()]),
+            &ChangeSigner::Unsigned,
+        )
+        .expect("revise");
+    assert_eq!(
+        revised.unsigned,
+        vec![(revised.new_hash, UnsignedReason::NoSigningIdentity)]
+    );
+    unsigned(&repo, &revised.new_hash);
 }

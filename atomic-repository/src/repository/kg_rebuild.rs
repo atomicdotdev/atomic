@@ -204,13 +204,13 @@ fn vault_graphs(
 
 /// A vault held in memory, read the way the vault tables are, so the
 /// projection that reads the tables reads it unchanged.
-struct SuppliedVault {
+pub(super) struct SuppliedVault {
     entries: BTreeMap<String, VaultEntry>,
     manifest: VaultManifest,
 }
 
 impl SuppliedVault {
-    fn new(rows: &[(String, VaultEntry)]) -> Result<Self, RepositoryError> {
+    pub(super) fn new(rows: &[(String, VaultEntry)]) -> Result<Self, RepositoryError> {
         let mut entries = BTreeMap::new();
         for (path, entry) in rows {
             if entries.insert(path.clone(), entry.clone()).is_some() {
@@ -248,6 +248,28 @@ impl SuppliedVault {
                 });
         }
         Ok(Self { entries, manifest })
+    }
+
+    /// Supplement intent summaries from `stored` only for intents whose
+    /// `vault_path` is present in this supplied vault and not already claimed
+    /// by frontmatter in this vault. Keeps resolution strictly closed to the
+    /// supplied file set while still recognizing legacy manifest-only intents.
+    pub(super) fn with_manifest_for_present_paths(mut self, stored: &VaultManifest) -> Self {
+        for (key, summary) in &stored.intents {
+            if self.entries.contains_key(&summary.vault_path)
+                && !self
+                    .manifest
+                    .intents
+                    .values()
+                    .any(|existing| existing.vault_path == summary.vault_path)
+            {
+                self.manifest
+                    .intents
+                    .entry(key.clone())
+                    .or_insert_with(|| summary.clone());
+            }
+        }
+        self
     }
 }
 
@@ -417,6 +439,44 @@ mod supplied_vault_tests {
         assert_eq!(governed_turns(&repo), 1, "the fixture links a turn");
 
         assert_eq!(derived(&repo, &rows), (nodes, edges, identity));
+    }
+
+    #[test]
+    fn supplied_custom_kind_retains_its_asserted_class_in_memory() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let rows = [
+            (
+                "kinds/adr/_kind.md",
+                "---\nname: adr\nspecVersion: 1\n---\n",
+            ),
+            (
+                "kinds/adr/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                "---\nuid: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n---\nUse redb.\n",
+            ),
+        ]
+        .map(|(path, content)| {
+            (
+                path.to_owned(),
+                crate::vault_entry_for_file(path, content, "2026-01-01T00:00:00Z"),
+            )
+        });
+
+        repo.rebuild_kg_from_vault_entries(&rows).unwrap();
+        let class = atomic_core::kg::iri::mint_kind_class(&repo.project_id().unwrap(), "adr");
+        let stored = repo.workflow_snapshot().unwrap();
+        assert_eq!(
+            stored
+                .nodes
+                .iter()
+                .filter(|node| node.types.contains(&class))
+                .count(),
+            1,
+            "the stored graph must assert the custom class on the instance only"
+        );
+
+        let (nodes, edges) = graph(&repo);
+        assert_eq!(derived(&repo, &rows), (nodes, edges, stored.identity));
     }
 
     /// Deriving in memory writes nothing: the stored graph still describes

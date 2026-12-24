@@ -37,6 +37,7 @@ const RECOVERY_DIR: &str = "operation-recovery";
 const BACKUP_ENTRIES_DIR: &str = "entries";
 const BACKUP_VALUE: &str = "value";
 const BACKUP_ABSENT: &str = "absent";
+const BACKUP_MOVED: &str = "moved";
 const BACKUP_COMPLETE: &str = "complete";
 /// CB-8B: marks a retained Git-index backup whose expected-old was an absent
 /// index file (the rollback re-removes the index instead of restoring bytes).
@@ -1152,6 +1153,30 @@ impl Repository {
             self.replay_filesystem_recovery(&operation_lock, target, &operation)?;
         }
         self.finalize_operation_verified(&operation_lock, operation.id())?;
+        // Undoing or restoring an operation changes the canonical bytes of the
+        // paths its evidence changes name without rewriting them on disk (a
+        // record undo keeps the working bytes). Their leases must go, or
+        // status would report the retained bytes as clean.
+        let changes: Vec<_> = target
+            .payload()
+            .evidence
+            .iter()
+            .filter_map(|hash| self.load_change(hash).ok())
+            .collect();
+        let stale_paths: Vec<&str> = changes
+            .iter()
+            .flat_map(|change| change.hunks().iter().filter_map(|op| op.path()))
+            .collect();
+        if let Err(error) = self.delete_file_index_v2_paths(&stale_paths) {
+            log::warn!(
+                "{}: unable to drop FILE_INDEX_V2 leases: {error}",
+                if inverse {
+                    "operation-undo"
+                } else {
+                    "operation-restore"
+                }
+            );
+        }
         let operation_id = operation.id();
         drop(operation_lock);
         if !inverse {
@@ -2907,9 +2932,21 @@ impl Repository {
             }
             let entry = backup_entry_path(&root, effect.ordinal);
             fs::create_dir_all(&entry)?;
+            let paired_partner =
+                paired_shelf_transfer_partner(&operation.payload().delta.effects, effect.ordinal);
             match &effect.expected_old {
                 EffectValue::Absent => {
                     write_new_synced(&entry.join(BACKUP_ABSENT), BACKUP_VERSION)?;
+                }
+                EffectValue::File(_) if paired_partner.is_some() => {
+                    // Paired shelf transfer (`WorkspacePath <-> ShelfPath`):
+                    // execution is an O(1) rename that never destroys bytes, so
+                    // record the partner ordinal instead of deep-copying
+                    // ignored trees (e.g. `node_modules/`, `dist/`).
+                    write_new_synced(
+                        &entry.join(BACKUP_MOVED),
+                        &paired_shelf_marker_bytes(paired_partner.expect("checked is_some")),
+                    )?;
                 }
                 EffectValue::File(_) => {
                     let destination = entry.join(BACKUP_VALUE);
@@ -2924,6 +2961,11 @@ impl Repository {
                             ),
                         });
                     }
+                    let observed_after =
+                        observe_path(&source, is_recursive_filesystem_target(&effect.target))?;
+                    if observed_after != effect.expected_old {
+                        return Err(lease_divergence_error(effect, &observed_after, None));
+                    }
                 }
                 value => {
                     return Err(RepositoryError::InvalidOperation {
@@ -2934,10 +2976,12 @@ impl Repository {
                     })
                 }
             }
-            let observed_after =
-                observe_path(&source, is_recursive_filesystem_target(&effect.target))?;
-            if observed_after != effect.expected_old {
-                return Err(lease_divergence_error(effect, &observed_after, None));
+            if matches!(effect.expected_old, EffectValue::Absent) {
+                let observed_after =
+                    observe_path(&source, is_recursive_filesystem_target(&effect.target))?;
+                if observed_after != effect.expected_old {
+                    return Err(lease_divergence_error(effect, &observed_after, None));
+                }
             }
             sync_directory(&entry)?;
         }
@@ -2968,6 +3012,8 @@ impl Repository {
             }
             verified_targets.push(effect.target.clone());
             let entry = backup_entry_path(root, effect.ordinal);
+            let paired_partner =
+                paired_shelf_transfer_partner(&operation.payload().delta.effects, effect.ordinal);
             match &effect.expected_old {
                 EffectValue::Absent => {
                     if fs::read(entry.join(BACKUP_ABSENT))? != BACKUP_VERSION {
@@ -2981,6 +3027,23 @@ impl Repository {
                     }
                 }
                 EffectValue::File(_) => {
+                    if let Some(partner) = paired_partner {
+                        match fs::read(entry.join(BACKUP_MOVED)) {
+                            Ok(marker) if marker == paired_shelf_marker_bytes(partner) => continue,
+                            Ok(_) => {
+                                return Err(RepositoryError::InvalidOperation {
+                                    message: format!(
+                                        "operation {} effect {} has an invalid paired-move backup marker",
+                                        operation.id(),
+                                        effect.ordinal
+                                    ),
+                                });
+                            }
+                            // Older complete v1 backups retained a copy instead of a move marker.
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                     let observed = observe_path(
                         &entry.join(BACKUP_VALUE),
                         is_recursive_filesystem_target(&effect.target),
@@ -3068,8 +3131,166 @@ impl Repository {
             classified.push((effect, target));
         }
 
-        for (effect, target) in classified {
-            let observed = self.observe_recovery_target(&target)?;
+        let mut idx = 0usize;
+        while idx < classified.len() {
+            if idx + 1 < classified.len()
+                && is_paired_shelf_transfer(classified[idx].0, classified[idx + 1].0)
+            {
+                let (src_effect, src_target) = &classified[idx];
+                let (dst_effect, dst_target) = &classified[idx + 1];
+                let mut shelf_txn = operation_lock.begin_write_immediate()?.try_lock_shelf()?;
+                let src_before = self.observe_recovery_target(src_target)?;
+                let dst_before = self.observe_recovery_target(dst_target)?;
+                let src_class = classify_effect_lease(
+                    &src_before,
+                    &src_effect.expected_old,
+                    &src_effect.expected_new,
+                );
+                let dst_class = classify_effect_lease(
+                    &dst_before,
+                    &dst_effect.expected_old,
+                    &dst_effect.expected_new,
+                );
+                match (src_class, dst_class) {
+                    (LeaseClassification::Apply, LeaseClassification::Apply) => {
+                        let (
+                            ResolvedRecoveryTarget::Filesystem { path: src_path, .. },
+                            ResolvedRecoveryTarget::Filesystem { path: dst_path, .. },
+                        ) = (src_target, dst_target)
+                        else {
+                            return Err(RepositoryError::InvalidOperation {
+                                message: "paired shelf recovery requires filesystem targets"
+                                    .to_string(),
+                            });
+                        };
+                        move_entry_for_recovery(src_path, dst_path)?;
+                        let src_after = self.observe_recovery_target(src_target)?;
+                        let dst_after = self.observe_recovery_target(dst_target)?;
+                        if src_after != src_effect.expected_new
+                            || dst_after != dst_effect.expected_new
+                        {
+                            let src_receipt = deterministic_effect_receipt(
+                                recovery,
+                                Some(src_effect.ordinal),
+                                EffectReceiptKind::LeaseRejected,
+                                Some(src_before.clone()),
+                                Some(src_after.clone()),
+                            )?;
+                            let dst_receipt = deterministic_effect_receipt(
+                                recovery,
+                                Some(dst_effect.ordinal),
+                                EffectReceiptKind::LeaseRejected,
+                                Some(dst_before.clone()),
+                                Some(dst_after.clone()),
+                            )?;
+                            shelf_txn
+                                .append_effect_receipt(&src_receipt)
+                                .map_err(pristine_error)?;
+                            shelf_txn
+                                .append_effect_receipt(&dst_receipt)
+                                .map_err(pristine_error)?;
+                            shelf_txn.commit()?;
+                            if src_after != src_effect.expected_new {
+                                return Err(lease_divergence_error(
+                                    src_effect,
+                                    &src_before,
+                                    Some(&src_after),
+                                ));
+                            }
+                            return Err(lease_divergence_error(
+                                dst_effect,
+                                &dst_before,
+                                Some(&dst_after),
+                            ));
+                        }
+                        let src_receipt = deterministic_effect_receipt(
+                            recovery,
+                            Some(src_effect.ordinal),
+                            EffectReceiptKind::RolledBack,
+                            Some(src_before),
+                            Some(src_after),
+                        )?;
+                        let dst_receipt = deterministic_effect_receipt(
+                            recovery,
+                            Some(dst_effect.ordinal),
+                            EffectReceiptKind::RolledBack,
+                            Some(dst_before),
+                            Some(dst_after),
+                        )?;
+                        shelf_txn
+                            .append_effect_receipt(&src_receipt)
+                            .map_err(pristine_error)?;
+                        shelf_txn
+                            .append_effect_receipt(&dst_receipt)
+                            .map_err(pristine_error)?;
+                        shelf_txn.commit()?;
+                    }
+                    (LeaseClassification::AlreadyApplied, LeaseClassification::AlreadyApplied) => {
+                        let mut wrote = false;
+                        if !completed.contains(&src_effect.ordinal) {
+                            let receipt = deterministic_effect_receipt(
+                                recovery,
+                                Some(src_effect.ordinal),
+                                EffectReceiptKind::Recovered,
+                                Some(src_before.clone()),
+                                Some(src_before),
+                            )?;
+                            shelf_txn
+                                .append_effect_receipt(&receipt)
+                                .map_err(pristine_error)?;
+                            wrote = true;
+                        }
+                        if !completed.contains(&dst_effect.ordinal) {
+                            let receipt = deterministic_effect_receipt(
+                                recovery,
+                                Some(dst_effect.ordinal),
+                                EffectReceiptKind::Recovered,
+                                Some(dst_before.clone()),
+                                Some(dst_before),
+                            )?;
+                            shelf_txn
+                                .append_effect_receipt(&receipt)
+                                .map_err(pristine_error)?;
+                            wrote = true;
+                        }
+                        if wrote {
+                            shelf_txn.commit()?;
+                        }
+                    }
+                    _ => {
+                        let src_receipt = deterministic_effect_receipt(
+                            recovery,
+                            Some(src_effect.ordinal),
+                            EffectReceiptKind::LeaseRejected,
+                            Some(src_before.clone()),
+                            None,
+                        )?;
+                        let dst_receipt = deterministic_effect_receipt(
+                            recovery,
+                            Some(dst_effect.ordinal),
+                            EffectReceiptKind::LeaseRejected,
+                            Some(dst_before.clone()),
+                            None,
+                        )?;
+                        shelf_txn
+                            .append_effect_receipt(&src_receipt)
+                            .map_err(pristine_error)?;
+                        shelf_txn
+                            .append_effect_receipt(&dst_receipt)
+                            .map_err(pristine_error)?;
+                        shelf_txn.commit()?;
+                        if src_class == LeaseClassification::Diverged {
+                            return Err(lease_divergence_error(src_effect, &src_before, None));
+                        }
+                        return Err(lease_divergence_error(dst_effect, &dst_before, None));
+                    }
+                }
+                idx += 2;
+                continue;
+            }
+            let (effect, target) = &classified[idx];
+            idx += 1;
+            let observed = self.observe_recovery_target(target)?;
             let classification =
                 classify_effect_lease(&observed, &effect.expected_old, &effect.expected_new);
             // CB-8B: a PROJECTION PUBLICATION's checkpoint effect is
@@ -3117,10 +3338,10 @@ impl Repository {
                         operation_lock,
                         original,
                         effect,
-                        &target,
+                        target,
                         &backup_root,
                     )?;
-                    let restored = self.observe_recovery_target(&target)?;
+                    let restored = self.observe_recovery_target(target)?;
                     if restored != effect.expected_new {
                         let receipt = deterministic_effect_receipt(
                             recovery,
@@ -3157,7 +3378,7 @@ impl Repository {
                     if let (
                         ResolvedRecoveryTarget::WorkingCopy(id),
                         EffectValue::WorkingCopy(state),
-                    ) = (&target, &effect.expected_new)
+                    ) = (target, &effect.expected_new)
                     {
                         if *id != state.id {
                             return Err(RepositoryError::InvalidOperation {
@@ -4937,9 +5158,136 @@ fn observe_path(path: &Path, recursive_directory: bool) -> Result<EffectValue, R
     };
     Ok(EffectValue::File(FileState {
         kind,
-        mode: metadata_mode(&metadata),
+        // Symlink permission bits are non-semantic and umask-dependent on macOS
+        // (e.g. `0o777` from npm/tarballs vs `0o755` from `symlink(2)` under a
+        // 0022 umask). Normalize them to the platform's canonical symlink mode
+        // so both direct symlink leases and recursive directory hashes agree
+        // across copy, materialization, and recovery.
+        mode: if kind == FileKind::Symlink {
+            u32::from(atomic_core::output::platform_symlink_mode())
+        } else {
+            metadata_mode(&metadata)
+        },
         content,
     }))
+}
+
+/// Whether `first` and `second` form a paired shelf transfer (`WorkspacePath <->
+/// ShelfPath` for the same working copy and relative path) moving an existing
+/// entry into an absent destination.
+fn is_paired_shelf_transfer(first: &EffectPlan, second: &EffectPlan) -> bool {
+    let matching_pair = match (&first.target, &second.target) {
+        (
+            EffectTarget::WorkspacePath {
+                working_copy: a_wc,
+                path: a_path,
+            },
+            EffectTarget::ShelfPath {
+                working_copy: b_wc,
+                path: b_path,
+                ..
+            },
+        )
+        | (
+            EffectTarget::ShelfPath {
+                working_copy: a_wc,
+                path: a_path,
+                ..
+            },
+            EffectTarget::WorkspacePath {
+                working_copy: b_wc,
+                path: b_path,
+            },
+        ) => a_wc == b_wc && a_path == b_path,
+        _ => false,
+    };
+    matching_pair
+        && matches!(first.expected_old, EffectValue::File(_))
+        && first.expected_new == EffectValue::Absent
+        && second.expected_old == EffectValue::Absent
+        && second.expected_new == first.expected_old
+}
+
+fn paired_shelf_transfer_partner(effects: &[EffectPlan], ordinal: u32) -> Option<u32> {
+    let pos = effects.iter().position(|e| e.ordinal == ordinal)?;
+    let next = effects.get(pos + 1)?;
+    is_paired_shelf_transfer(&effects[pos], next).then_some(next.ordinal)
+}
+
+fn paired_shelf_marker_bytes(partner_ordinal: u32) -> Vec<u8> {
+    let mut bytes = BACKUP_VERSION.to_vec();
+    bytes.extend_from_slice(format!("partner={partner_ordinal}\n").as_bytes());
+    bytes
+}
+
+/// Atomically move a paired shelf transfer back to its prior location in O(1)
+/// via `fs::rename`, falling back to staged copy + remove only when moving
+/// across filesystems (e.g. a linked worktree on another volume).
+fn move_entry_for_recovery(source: &Path, destination: &Path) -> Result<(), RepositoryError> {
+    let dst_parent = destination
+        .parent()
+        .ok_or_else(|| RepositoryError::InvalidOperation {
+            message: format!(
+                "paired shelf recovery destination has no parent: {}",
+                destination.display()
+            ),
+        })?;
+    fs::create_dir_all(dst_parent)?;
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(RepositoryError::InvalidOperation {
+            message: format!(
+                "paired shelf recovery target must be absent before move: {}",
+                destination.display()
+            ),
+        });
+    }
+    match fs::rename(source, destination) {
+        Ok(()) => {
+            if let Some(src_parent) = source.parent() {
+                sync_directory(src_parent)?;
+            }
+            sync_directory(dst_parent)
+        }
+        Err(error) if is_cross_device_error(&error) => {
+            let staging = tempfile::Builder::new()
+                .prefix(".atomic-shelf-recover-")
+                .tempdir_in(dst_parent)?;
+            let prepared = staging.path().join(BACKUP_VALUE);
+            copy_entry(source, &prepared)?;
+            fs::rename(&prepared, destination)?;
+            sync_directory(dst_parent)?;
+            match fs::symlink_metadata(source) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    fs::remove_dir_all(source)?;
+                }
+                Ok(_) => {
+                    fs::remove_file(source)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(RepositoryError::Io(e)),
+            }
+            if let Some(src_parent) = source.parent() {
+                sync_directory(src_parent)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(RepositoryError::Io(error)),
+    }
+}
+
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // EXDEV = 18 on Linux, macOS, and BSDs.
+        error.raw_os_error() == Some(18)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn directory_content_hash(path: &Path) -> Result<Hash, RepositoryError> {

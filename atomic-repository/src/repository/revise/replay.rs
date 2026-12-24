@@ -5,12 +5,13 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use atomic_core::change::{Change, ChangeHeader};
+use atomic_core::change::{Author, Change, ChangeHeader};
 use atomic_core::pristine::{Pristine, ViewTxnT};
 use atomic_core::types::Hash;
 
 use super::super::{graph_visibility_closure, working_copy};
 use crate::content_filter::{ContentFilter, GitAttributesFilter};
+use crate::record::{ChangeSigner, SigningIdentity, UnsignedReason};
 use crate::{
     FileStatus, InsertOptions, RecordOptions, Repository, RepositoryError, StatusOptions,
     UnrecordOptions, ViewEntryKind,
@@ -32,7 +33,27 @@ pub(super) struct Replay {
     pub hashes: Vec<Hash>,
     pub repo: Repository,
     expected: Tree,
+    /// Every rewritten change left unsigned, with the reason.
+    pub unsigned: Vec<(Hash, UnsignedReason)>,
     _directory: tempfile::TempDir,
+}
+
+/// Signs the changes a rewrite writes and remembers the ones left unsigned.
+struct Signing<'a> {
+    signer: &'a ChangeSigner,
+    unsigned: Vec<(Hash, UnsignedReason)>,
+}
+
+impl Signing<'_> {
+    /// The signer for a change whose author is `author`; `None` leaves it unsigned.
+    fn resolve(&self, author: Option<&Author>) -> Option<SigningIdentity> {
+        self.signer.for_author(author)
+    }
+
+    /// Note that the change `hash`, authored by `author`, was written unsigned.
+    fn note_unsigned(&mut self, hash: Hash, author: Option<&Author>) {
+        self.unsigned.push((hash, self.signer.unmet(author)));
+    }
 }
 
 fn invalid(message: impl Into<String>) -> RepositoryError {
@@ -179,6 +200,7 @@ fn isolated(
             change_store,
             is_sandbox: false,
             semantic_closure_memo: Default::default(),
+            kind_registry_cache: Default::default(),
         },
         directory,
     ))
@@ -517,67 +539,77 @@ fn record_tree(
     after: &Tree,
     header: ChangeHeader,
     original: &Change,
+    signing: &mut Signing<'_>,
 ) -> Result<Hash, RepositoryError> {
+    let author = header.authors.first().cloned();
+    let signer = signing.resolve(author.as_ref());
+    let signed = signer.is_some();
     write_tree(repo, before, after, true)?;
     // Rewriting a change to an empty effect is valid history. Do not send it
     // through the ordinary recorder's "nothing to record" error path.
-    if before == after {
+    let hash = if before == after {
         let mut change = Change::empty(header);
         change.hashed.metadata = original.hashed.metadata.clone();
         change.hashed.provenance = original.hashed.provenance.clone();
-        let hash = save_signed(repo, change)?;
+        let hash = save_signed(repo, &mut change, signer)?;
         repo.insert_change(&hash, InsertOptions::default())?;
-        verify(repo, repo.current_view(), after)?;
-        return Ok(hash);
-    }
-    let scope: BTreeSet<_> = before
-        .values()
-        .chain(after.values())
-        .map(|file| file.path.clone())
-        .collect();
-    let outcome = repo
-        .record(
-            repo.require_working_copy_id()?,
-            header,
-            RecordOptions::default()
-                .paths(scope.into_iter().collect::<Vec<_>>())
-                .include_untracked(true)
-                .detect_raw_renames(false)
-                .metadata_bytes(original.hashed.metadata.clone())
-                .provenance(original.hashed.provenance.clone())
-                .sync_vault(false)
-                .enrich_kg(false),
-        )
-        .map_err(|error| invalid(error.to_string()))?;
-    if outcome.has_errors() || !outcome.skipped_files().is_empty() {
-        return Err(invalid(format!(
-            "incomplete revised change: {:?}, skipped {:?}",
-            outcome.errors(),
-            outcome.skipped_files()
-        )));
-    }
+        hash
+    } else {
+        let scope: BTreeSet<_> = before
+            .values()
+            .chain(after.values())
+            .map(|file| file.path.clone())
+            .collect();
+        let mut options = RecordOptions::default()
+            .paths(scope.into_iter().collect::<Vec<_>>())
+            .include_untracked(true)
+            .detect_raw_renames(false)
+            .metadata_bytes(original.hashed.metadata.clone())
+            .provenance(original.hashed.provenance.clone())
+            .sync_vault(false)
+            .enrich_kg(false);
+        if let Some(signer) = signer {
+            options = options.with_signing_identity(signer);
+        }
+        let outcome = repo
+            .record(repo.require_working_copy_id()?, header, options)
+            .map_err(|error| invalid(error.to_string()))?;
+        if outcome.has_errors() || !outcome.skipped_files().is_empty() {
+            return Err(invalid(format!(
+                "incomplete revised change: {:?}, skipped {:?}",
+                outcome.errors(),
+                outcome.skipped_files()
+            )));
+        }
+        *outcome.hash()
+    };
     verify(repo, repo.current_view(), after)?;
-    Ok(*outcome.hash())
+    if !signed {
+        signing.note_unsigned(hash, author.as_ref());
+    }
+    Ok(hash)
 }
 
-fn save_signed(repo: &Repository, mut change: Change) -> Result<Hash, RepositoryError> {
-    // A signature authenticates one immutable hash, so never carry the old
-    // signature onto rewritten content or a changed header.
+/// Save a rewritten change, clearing the signature of the change it replaces:
+/// a signature authenticates one immutable hash and covers neither new content
+/// nor a new header. `signer` is the key its author claims, when this host
+/// holds it.
+fn save_signed(
+    repo: &Repository,
+    change: &mut Change,
+    signer: Option<SigningIdentity>,
+) -> Result<Hash, RepositoryError> {
     change.signature = None;
-    if let Ok(store) = atomic_identity::IdentityStore::open_default() {
-        if let Some(identity) = store.get_default().ok().flatten() {
-            if let Ok(keypair) = store.load_keypair(&identity.id, None) {
-                change
-                    .sign_with(
-                        &atomic_canonical::did::did_for_public_key(&identity.public_key),
-                        keypair.secret.as_bytes(),
-                        chrono::Utc::now().timestamp(),
-                    )
-                    .map_err(|error| invalid(error.to_string()))?;
-            }
-        }
+    if let Some(signer) = signer {
+        change
+            .sign_with(
+                &signer.signer_did,
+                &signer.secret_key,
+                chrono::Utc::now().timestamp(),
+            )
+            .map_err(|error| invalid(error.to_string()))?;
     }
-    repo.save_change(&change)
+    repo.save_change(change)
 }
 
 fn depends_on(
@@ -604,8 +636,13 @@ pub(super) fn plan(
     suffix: &[(u64, Hash)],
     header: ChangeHeader,
     selected: Option<&[String]>,
+    signer: &ChangeSigner,
 ) -> Result<Replay, RepositoryError> {
     let (planner, directory) = isolated(source, view)?;
+    let mut signing = Signing {
+        signer,
+        unsigned: Vec::new(),
+    };
     // Planning is private content computation, not publication. A shared view
     // is a root, so making only its scratch copy Draft preserves its closure.
     // Both the original and replacement closures are checked against the real
@@ -631,11 +668,24 @@ pub(super) fn plan(
     write_tree(&planner, &states[0], &states[0], false)?;
     let original = source.load_change(&suffix[0].1)?;
     let target = if selected.is_some() {
-        record_tree(&planner, &states[0], &current, header, &original)?
+        record_tree(
+            &planner,
+            &states[0],
+            &current,
+            header,
+            &original,
+            &mut signing,
+        )?
     } else {
+        let author = header.authors.first().cloned();
+        let signer = signing.resolve(author.as_ref());
+        let signed = signer.is_some();
         let mut change = original.clone();
         change.hashed.header = header;
-        let hash = save_signed(&planner, change)?;
+        let hash = save_signed(&planner, &mut change, signer)?;
+        if !signed {
+            signing.note_unsigned(hash, author.as_ref());
+        }
         planner.insert_change(&hash, InsertOptions::default().view(view))?;
         write_tree(&planner, &states[0], &current, false)?;
         verify(&planner, view, &current)?;
@@ -653,6 +703,7 @@ pub(super) fn plan(
                 &next,
                 original.hashed.header.clone(),
                 &original,
+                &mut signing,
             )?;
             hashes.push(rewritten);
             changed.insert(*hash);
@@ -674,6 +725,7 @@ pub(super) fn plan(
         hashes,
         repo: planner,
         expected: desired_tip,
+        unsigned: signing.unsigned,
         _directory: directory,
     })
 }

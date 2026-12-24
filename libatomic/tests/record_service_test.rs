@@ -70,6 +70,7 @@ fn record_request(repository: &RepositoryRef) -> RecordRequest {
         ai_authorship: None,
         skip_binary: None,
         max_file_size: None,
+        usage: None,
     }
 }
 

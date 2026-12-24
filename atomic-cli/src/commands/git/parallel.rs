@@ -4329,6 +4329,13 @@ impl ParallelImporter {
             _ => None,
         }
         .or_else(|| {
+            // A local import hands in the target repository itself. It has
+            // just said the view does not exist, and this process holds its
+            // database: opening it a second time can only wait out the
+            // database timeout and then fail.
+            if source.is_some_and(|source| is_same_repository(source, &self.git_repo_path)) {
+                return None;
+            }
             // Local target view: the durable projection is the base the new
             // commits apply onto. `git_repo_path` may point inside .git; the
             // repository discovery accepts it and resolves the worktree root.
@@ -9707,6 +9714,14 @@ fn parse_commit_message(message: &str) -> (String, Option<String>) {
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// Whether `path` (a worktree, or a directory inside one such as `.git`)
+/// belongs to the repository `open` already is. Paths are compared as the
+/// filesystem resolves them, so a symlinked temporary directory still matches.
+fn is_same_repository(open: &Repository, path: &Path) -> bool {
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Repository::find_root(path).is_ok_and(|root| resolved(&root) == resolved(open.root()))
+}
+
 #[cfg(test)]
 #[path = "parallel_import_regression_tests.rs"]
 mod import_regression_tests;
@@ -9721,6 +9736,23 @@ mod stream;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_inside_the_open_repository_is_recognized_as_the_same_one() {
+        let here = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let repo = Repository::init(here.path()).unwrap();
+        fs::create_dir_all(here.path().join(".git/objects")).unwrap();
+        let _other = Repository::init(elsewhere.path()).unwrap();
+
+        assert!(is_same_repository(&repo, here.path()));
+        // A Git import may be pointed inside `.git`.
+        assert!(is_same_repository(&repo, &here.path().join(".git")));
+        assert!(is_same_repository(&repo, &here.path().join(".git/objects")));
+        // Another repository, and a path that is in none.
+        assert!(!is_same_repository(&repo, elsewhere.path()));
+        assert!(!is_same_repository(&repo, Path::new("/")));
+    }
 
     fn added_commit(path: &str, content: &[u8]) -> ParsedCommit {
         let policy = ConversionPolicy::new(GitHashAlgorithm::Sha1);

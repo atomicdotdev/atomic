@@ -787,6 +787,15 @@ fn cyclic_target_before_first_receipt_is_classified_as_not_started() {
 
 #[test]
 fn shelf_transfer_crash_recovers_both_sides_of_a_chained_rename() {
+    assert_chained_shelf_recovery(false);
+}
+
+#[test]
+fn shelf_transfer_crash_recovers_with_legacy_copied_backup() {
+    assert_chained_shelf_recovery(true);
+}
+
+fn assert_chained_shelf_recovery(legacy_backup: bool) {
     let (_temp, mut repo) = create_temp_repo();
     let working_copy = repo.working_copy();
     let relative = "cache/state.bin";
@@ -842,6 +851,12 @@ fn shelf_transfer_crash_recovers_both_sides_of_a_chained_rename() {
     let prepared = repo
         .prepare_switch_operation(&lock, state.clone(), state, effects, actor(), 79)
         .unwrap();
+    if legacy_backup {
+        // Before paired-move markers, the complete v1 snapshot copied this source.
+        let backup = prepared.backup_root().join("entries/0000000001");
+        std::fs::copy(&workspace_path, backup.join("value")).unwrap();
+        std::fs::remove_file(backup.join("moved")).unwrap();
+    }
 
     let first = &prepared.operation().payload().delta.effects[0];
     let before = repo
@@ -1013,4 +1028,273 @@ fn metadata_only_open_refuses_pending_recovery_instead_of_replaying() {
     assert!(has_operation_verified_receipt(
         &txn.get_effect_receipts(recovery.id()).unwrap()
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_mode_0777_inside_directory_passes_backup_and_o1_shelf_switch_and_undo() {
+    let (_temp, mut repo) = create_temp_repo();
+    let working_copy = repo.working_copy();
+    let base_view = repo.current_view().to_string();
+
+    // Track `.atomicignore` ignoring `node_modules/` and `dist/`, plus a tracked file.
+    std::fs::write(
+        repo.root().join(".atomicignore"),
+        ".atomic\nnode_modules/\ndist/\n",
+    )
+    .unwrap();
+    std::fs::write(repo.root().join("index.js"), "console.log('base');\n").unwrap();
+    repo.add(".atomicignore", crate::TrackingOptions::default())
+        .unwrap();
+    repo.add("index.js", crate::TrackingOptions::default())
+        .unwrap();
+    repo.record(
+        atomic_core::change::ChangeHeader::new("initial"),
+        crate::record::RecordOptions::new()
+            .with_all(true)
+            .save_to_store(true)
+            .apply_after_record(true)
+            .enrich_kg(false),
+    )
+    .unwrap();
+
+    // Create a second view so `switch_view` actually switches and shelves.
+    repo.create_draft_view("feature", &base_view).unwrap();
+
+    // Create ignored `node_modules/` with a symlink whose mode is forced to 0777
+    // on macOS (reproducing npm/tarball symlinks shifting 0777 -> 0755 on copy),
+    // plus ignored `dist/`.
+    let bin_dir = repo.root().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(repo.root().join("node_modules/pkg")).unwrap();
+    std::fs::write(
+        repo.root().join("node_modules/pkg/cli.js"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
+    let link_path = bin_dir.join("pkg");
+    std::os::unix::fs::symlink("../pkg/cli.js", &link_path).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["-h", "777"])
+            .arg(&link_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod -h 777 on macOS symlink failed");
+    }
+    std::fs::create_dir_all(repo.root().join("dist")).unwrap();
+    std::fs::write(repo.root().join("dist/bundle.js"), "export const x = 1;\n").unwrap();
+
+    // Part A: standalone (non-paired) recursive backup of a directory containing
+    // a 0777 symlink MUST succeed (`copy_entry` + `observe_path` verify).
+    let shelf_copy_dir = repo
+        .dot_dir()
+        .join("working-copies")
+        .join(working_copy.to_string())
+        .join("workspaces/standalone-test/node_modules");
+    std::fs::create_dir_all(shelf_copy_dir.join(".bin")).unwrap();
+    let shelf_link = shelf_copy_dir.join(".bin/pkg");
+    std::os::unix::fs::symlink("../pkg/cli.js", &shelf_link).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["-h", "777"])
+            .arg(&shelf_link)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod -h 777 on shelf symlink failed");
+    }
+    let standalone_target = EffectTarget::ShelfPath {
+        working_copy,
+        view: "standalone-test".to_string(),
+        path: "node_modules".to_string(),
+    };
+    let standalone_old = repo
+        .observe_filesystem_effect(working_copy, &standalone_target)
+        .unwrap();
+    let state = operation_state(&repo);
+    let lock = repo.try_lock_operation(working_copy).unwrap();
+    let prepared = repo
+        .prepare_switch_operation(
+            &lock,
+            state.clone(),
+            state,
+            vec![EffectPlan {
+                ordinal: 0,
+                target: standalone_target,
+                expected_old: standalone_old,
+                expected_new: EffectValue::Absent,
+            }],
+            actor(),
+            90,
+        )
+        .unwrap();
+    assert!(prepared
+        .backup_root()
+        .join("entries/0000000000/value")
+        .is_dir());
+    // Roll back the standalone prepared op before testing real view switch.
+    repo.recover_incomplete_operation(&lock).unwrap();
+    drop(lock);
+
+    // Part B: real `switch_view` shelves `node_modules/` and `dist/` in O(1)
+    // WITHOUT deep-copying them into `operation-recovery/<op>/entries/*/value`.
+    repo.switch_view("feature").unwrap();
+    assert!(!repo.root().join("node_modules").exists());
+    assert!(!repo.root().join("dist").exists());
+    let shelved_link = repo
+        .dot_dir()
+        .join("working-copies")
+        .join(working_copy.to_string())
+        .join("workspaces")
+        .join(&base_view)
+        .join("node_modules/.bin/pkg");
+    assert!(std::fs::symlink_metadata(&shelved_link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Verify the switch operation used O(1) `moved` markers and did NOT copy
+    // `node_modules` or `dist` into `operation-recovery/`.
+    let switch_op_id = {
+        let txn = repo.pristine.read_txn().unwrap();
+        let heads = txn
+            .get_operation_heads(atomic_core::operation::OperationScope::WorkingCopy(
+                working_copy,
+            ))
+            .unwrap();
+        heads.as_slice()[0]
+    };
+    let switch_op = {
+        let txn = repo.pristine.read_txn().unwrap();
+        txn.get_operation(switch_op_id).unwrap().unwrap()
+    };
+    let switch_backup = repo
+        .dot_dir()
+        .join("working-copies")
+        .join(working_copy.to_string())
+        .join("operation-recovery")
+        .join(switch_op_id.to_string())
+        .join("entries");
+    for effect in &switch_op.payload().delta.effects {
+        if matches!(
+            &effect.target,
+            EffectTarget::WorkspacePath { path, .. }
+                if (path == "node_modules" || path == "dist")
+                    && effect.expected_new == EffectValue::Absent
+        ) {
+            let entry_dir = switch_backup.join(format!("{:010}", effect.ordinal));
+            assert!(
+                entry_dir.join("moved").is_file(),
+                "expected O(1) paired-move marker for {effect:?}"
+            );
+            assert!(
+                !entry_dir.join("value").exists(),
+                "paired shelf transfer must not deep-copy '{:?}' into operation-recovery",
+                effect.target
+            );
+        }
+    }
+
+    // Part C: `atomic op undo` of the switch restores `node_modules/` (with symlink)
+    // and `dist/` back to the working copy via atomic paired rename!
+    repo.undo_operation(working_copy, Some(switch_op_id))
+        .unwrap();
+    assert_eq!(repo.current_view(), base_view);
+    assert!(std::fs::symlink_metadata(&link_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(repo.root().join("dist/bundle.js")).unwrap(),
+        "export const x = 1;\n"
+    );
+
+    // Switching to feature and back to base restores shelves cleanly too.
+    repo.switch_view("feature").unwrap();
+    assert!(!repo.root().join("node_modules").exists());
+    repo.switch_view(&base_view).unwrap();
+    assert!(std::fs::symlink_metadata(&link_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(repo.root().join("dist/bundle.js")).unwrap(),
+        "export const x = 1;\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_shelf_transfer_crash_recovery_moves_directory_back_without_deep_copy() {
+    let (_temp, mut repo) = create_temp_repo();
+    let working_copy = repo.working_copy();
+    let relative = "node_modules";
+    let workspace_dir = repo.root().join(relative);
+    let shelf_dir = repo
+        .dot_dir()
+        .join("working-copies")
+        .join(working_copy.to_string())
+        .join("workspaces/dev")
+        .join(relative);
+    std::fs::create_dir_all(workspace_dir.join(".bin")).unwrap();
+    std::fs::write(workspace_dir.join("index.js"), "module.exports = 1;\n").unwrap();
+    std::os::unix::fs::symlink("../index.js", workspace_dir.join(".bin/tool")).unwrap();
+
+    let workspace = EffectTarget::WorkspacePath {
+        working_copy,
+        path: relative.to_string(),
+    };
+    let shelf = EffectTarget::ShelfPath {
+        working_copy,
+        view: "dev".to_string(),
+        path: relative.to_string(),
+    };
+    let workspace_old = repo
+        .observe_filesystem_effect(working_copy, &workspace)
+        .unwrap();
+    let effects = vec![
+        EffectPlan {
+            ordinal: 0,
+            target: workspace,
+            expected_old: workspace_old.clone(),
+            expected_new: EffectValue::Absent,
+        },
+        EffectPlan {
+            ordinal: 1,
+            target: shelf,
+            expected_old: EffectValue::Absent,
+            expected_new: workspace_old,
+        },
+    ];
+    let state = operation_state(&repo);
+    let lock = repo.try_lock_operation(working_copy).unwrap();
+    let prepared = repo
+        .prepare_switch_operation(&lock, state.clone(), state, effects, actor(), 91)
+        .unwrap();
+    assert!(prepared
+        .backup_root()
+        .join("entries/0000000000/moved")
+        .is_file());
+    assert!(!prepared
+        .backup_root()
+        .join("entries/0000000000/value")
+        .exists());
+
+    // Simulate crash right after `rename(workspace_dir, shelf_dir)` before receipts commit.
+    std::fs::create_dir_all(shelf_dir.parent().unwrap()).unwrap();
+    std::fs::rename(&workspace_dir, &shelf_dir).unwrap();
+    assert!(!workspace_dir.exists());
+
+    repo.recover_incomplete_operation(&lock).unwrap();
+    assert!(!shelf_dir.exists());
+    assert_eq!(
+        std::fs::read_to_string(workspace_dir.join("index.js")).unwrap(),
+        "module.exports = 1;\n"
+    );
+    assert!(std::fs::symlink_metadata(workspace_dir.join(".bin/tool"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }

@@ -154,6 +154,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -206,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-agent"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atomic-canonical",
@@ -242,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-audit"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-semantic",
  "serde",
@@ -252,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-canonical"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-audit",
  "atomic-identity",
@@ -271,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-cli"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atomic-agent",
@@ -334,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-client"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-repository",
  "hyper-util",
@@ -347,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-config"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -361,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-core"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -395,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-identity"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atomic-config",
@@ -417,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-insights"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-core",
  "atomic-repository",
@@ -432,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-objects"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -444,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-remote"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atomic-canonical",
@@ -472,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-repository"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atomic-canonical",
@@ -499,6 +505,7 @@ dependencies = [
  "reflink-copy",
  "regex",
  "reqwest",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "sha1",
@@ -519,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-semantic"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -536,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-shacl"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-canonical",
  "atomic-core",
@@ -556,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-teams"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-remote",
  "chrono",
@@ -576,7 +583,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atomic-wasm"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "atomic-canonical",
  "atomic-identity",
@@ -2297,7 +2304,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libatomic"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atomic-agent",
@@ -3882,6 +3889,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c6220586c3dacac54bfddec87af86ddb31862d29666e7e35cf4baf70a25d387"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -55,11 +55,18 @@ impl Rule {
         match self {
             Self::Syntax => true,
             Self::RustPlaceholder => language == Language::Rust,
-            Self::EmptyCatch => matches!(language, Language::TypeScript | Language::Tsx),
+            Self::EmptyCatch => matches!(
+                language,
+                Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+            ),
             Self::FailureMasking | Self::DuplicatedBehavior | Self::AsyncResourceSafety => {
                 matches!(
                     language,
-                    Language::Rust | Language::TypeScript | Language::Tsx
+                    Language::Rust
+                        | Language::TypeScript
+                        | Language::Tsx
+                        | Language::JavaScript
+                        | Language::Jsx
                 )
             }
             Self::UnnecessaryMachinery | Self::WeakVerification | Self::UnsafeShortcuts => {
@@ -96,12 +103,20 @@ impl Rule {
         match self {
             Self::Syntax => "Registered-language syntax error/missing nodes",
             Self::RustPlaceholder => "Rust todo!/unimplemented! AST invocations",
-            Self::EmptyCatch => "TypeScript/TSX catch bodies without behavior or comments",
-            Self::FailureMasking => "Rust Err-pattern branches returning Ok; TypeScript/TSX catch returning true",
-            Self::DuplicatedBehavior => "Rust/TypeScript/TSX identical nonempty if/else token bodies, excluding Rust if-let bindings",
+            Self::EmptyCatch => {
+                "TypeScript/TSX/JavaScript/JSX catch bodies without behavior or comments"
+            }
+            Self::FailureMasking => {
+                "Rust Err-pattern branches returning Ok; TypeScript/TSX/JavaScript/JSX catch returning true"
+            }
+            Self::DuplicatedBehavior => {
+                "Rust/TypeScript/TSX/JavaScript/JSX identical nonempty if/else token bodies, excluding Rust if-let bindings"
+            }
             Self::UnnecessaryMachinery => "Rust same-module private unchanged forwarding chains; excludes public/attributed/generic/adapter boundaries",
             Self::Manageability => "Unique named bodies with >=100 code lines AND complexity >=15 or nesting >=4; existing concerns need >=3 additional decisions or a new nesting level",
-            Self::AsyncResourceSafety => "Rust same-block known synchronous guards across await; TypeScript/TSX unshadowed async Promise executors",
+            Self::AsyncResourceSafety => {
+                "Rust same-block known synchronous guards across await; TypeScript/TSX/JavaScript/JSX unshadowed async Promise executors"
+            }
             Self::WeakVerification => "Rust empty tests (except should_panic) and test assertions of true or pure self-comparisons",
             Self::UnsafeShortcuts => "Rust selected qualified unsafe memory operations without local SAFETY argument, or unexplained blanket warnings/clippy::all suppression",
         }
@@ -188,8 +203,10 @@ pub fn inspect(
                     )
                 })
                 .map(|_| Rule::RustPlaceholder)
-        } else if matches!(language, Language::TypeScript | Language::Tsx)
-            && node.kind() == "catch_clause"
+        } else if matches!(
+            language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) && node.kind() == "catch_clause"
         {
             // A comment may explain intentional suppression. Leave that case to
             // substantive review rather than calling it an undocumented discard.
@@ -262,9 +279,11 @@ mod tests {
     #[test]
     fn empty_catch_does_not_flag_handler_logic_or_explanatory_comments() {
         let mut registry = ParserRegistry::new();
-        let result = inspect(&mut registry, "app.ts", "try { work(); } catch (e) {}\ntry { work(); } catch { throw Error(); }\ntry { optional(); } catch { /* explicitly optional */ }").unwrap();
-        assert_eq!(result.issues.len(), 1);
-        assert_eq!(result.issues[0].rule, Rule::EmptyCatch);
+        for path in ["app.ts", "app.js", "app.mjs", "app.cjs", "app.jsx"] {
+            let result = inspect(&mut registry, path, "try { work(); } catch (e) {}\ntry { work(); } catch { throw Error(); }\ntry { optional(); } catch { /* explicitly optional */ }").unwrap();
+            assert_eq!(result.issues.len(), 1, "{path}");
+            assert_eq!(result.issues[0].rule, Rule::EmptyCatch, "{path}");
+        }
     }
 
     #[test]
@@ -279,11 +298,33 @@ mod tests {
     }
 
     #[test]
+    fn jsx_in_a_plain_javascript_file_is_valid_syntax() {
+        // React projects commonly keep JSX in `.js` files; that is not a syntax error.
+        let mut registry = ParserRegistry::new();
+        let component = "import React from 'react';\n\nexport function Button({ label, onClick }) {\n  return <button className=\"btn\" onClick={onClick}>{label}</button>;\n}\n";
+        for path in ["Button.js", "Button.mjs", "Button.cjs", "Button.jsx"] {
+            let result = inspect(&mut registry, path, component).unwrap();
+            assert!(!result.has_syntax_errors, "{path}");
+            assert_eq!(result.issues.len(), 0, "{path}");
+        }
+        // Comparisons that resemble type arguments still parse as JavaScript.
+        let comparisons = "export const inRange = (a, b, c) => a < b && b > (c);\nexport const pick = (f, a, b, c, d) => f(a < b, c > (d));\n";
+        for path in ["range.js", "range.mjs", "range.cjs", "range.jsx"] {
+            let result = inspect(&mut registry, path, comparisons).unwrap();
+            assert!(!result.has_syntax_errors, "{path}");
+        }
+    }
+
+    #[test]
     fn existing_grammar_registry_handles_every_supported_language() {
         let mut registry = ParserRegistry::new();
         for (path, source) in [
             ("app.ts", "const x = 1;"),
             ("app.tsx", "const x = <div />;"),
+            ("app.js", "const x = 1;"),
+            ("app.mjs", "export const x = 1;"),
+            ("app.cjs", "const x = 1;"),
+            ("app.jsx", "export const App = () => <div />;"),
             ("app.py", "x = 1\n"),
             ("lib.rs", "fn main() {}"),
             ("main.go", "package main\nfunc main() {}"),

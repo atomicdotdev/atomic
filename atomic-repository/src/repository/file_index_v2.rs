@@ -3,10 +3,12 @@
 use super::*;
 
 use atomic_core::output::project_inode_attributes;
+use atomic_core::output::repo::OutputItem;
 use atomic_core::pristine::{
     FileIndexTimestamp, FileIndexV2Entry, FileIndexV2Key, FileIndexV2MutTxnT, FileIndexV2TxnT,
     WorkingCopyTxnT,
 };
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Result of a legacy FILE_INDEX to FILE_INDEX_V2 backfill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +22,35 @@ pub struct FileIndexV2SeedOutcome {
     pub seeded: usize,
     /// Canonical files without a stable, clean filesystem observation.
     pub uncached: usize,
+}
+
+/// The graph state a publication was verified against. It is rechecked under
+/// the publication transaction, so rows verified against one graph can never
+/// be filed under a view that moved on meanwhile.
+#[derive(Clone, Copy)]
+struct FileIndexV2Identity {
+    view: u64,
+    state: Merkle,
+    set_id: atomic_core::SetId,
+}
+
+/// One verified FILE_INDEX_V2 publication.
+struct FileIndexV2Publication<'a> {
+    /// Names the publishing boundary in error messages.
+    label: &'static str,
+    /// Paths whose on-disk bytes are compared with `expected`.
+    tracked: Vec<crate::change_source::CanonicalTrackedPath>,
+    /// The canonical content id of every tracked path, read from the graph.
+    expected: &'a dyn Fn(&RepoPath) -> Result<Hash, crate::change_source::ChangeSourceError>,
+    /// The tracked set whose `.gitattributes` ancestors define the conversion
+    /// policy. Rows are only useful to an unfiltered status, so this is the
+    /// whole canonical set even when `tracked` is a handful of paths.
+    policy_paths: Vec<RepoPath>,
+    /// Rows removed in the publication transaction.
+    deletions: Vec<RepoPath>,
+    /// Also remove every existing row that is not (re)published here.
+    retire_unlisted: bool,
+    identity: FileIndexV2Identity,
 }
 
 impl Repository {
@@ -56,10 +87,7 @@ impl Repository {
         proof: &VerifiedProspectiveEquivalence,
         provider: &dyn crate::change_source::FilesystemProvider,
     ) -> Result<FileIndexV2SeedOutcome, RepositoryError> {
-        use crate::change_source::{
-            conversion_policy_fingerprint, now_timestamp, verify_candidates_with_provider,
-            CanonicalTrackedPath, ChangeSourceRequest, ScanChangeSource,
-        };
+        use crate::change_source::CanonicalTrackedPath;
         let invalid = |message: &str| RepositoryError::InvalidOperation {
             message: message.into(),
         };
@@ -109,9 +137,239 @@ impl Repository {
             });
         }
         tracked.sort_by(|a, b| a.path.cmp(&b.path));
-        let paths: Vec<_> = tracked.iter().map(|entry| entry.path.clone()).collect();
-        let policy = conversion_policy_fingerprint(&self.root, &paths)
+        let policy_paths: Vec<_> = tracked.iter().map(|entry| entry.path.clone()).collect();
+        self.publish_verified_file_index_v2(
+            working_copy,
+            FileIndexV2Publication {
+                label: "V2 import seed",
+                tracked,
+                expected: &|path: &RepoPath| {
+                    expected.get(path).copied().ok_or_else(|| {
+                        crate::change_source::ChangeSourceError::CanonicalContent {
+                            path: path.escaped(),
+                            message: "path absent from verified import manifest".into(),
+                        }
+                    })
+                },
+                policy_paths,
+                deletions: Vec::new(),
+                // Every path of the canonical view is re-seeded here, so any
+                // other row, including one for a path no longer in the view,
+                // is stale.
+                retire_unlisted: true,
+                identity: FileIndexV2Identity {
+                    view: baseline.desired_view,
+                    state: baseline.desired_state,
+                    set_id: project.manifest.set_id,
+                },
+            },
+            provider,
+        )
+    }
+
+    /// Publish clean leases for the files a record just landed on its view.
+    ///
+    /// `record` refreshes only the legacy index, so a file it recorded had no
+    /// V2 row until a writable status happened to re-verify it. One missing row
+    /// invalidates every lease, and a read-only status cannot repair that. This
+    /// runs once the change is applied. Each recorded path's canonical bytes are
+    /// rendered from the new graph and a fresh filesystem observation is verified
+    /// against them by [`Self::publish_verified_file_index_v2`]. The leases the
+    /// other canonical paths already hold are then measured against the
+    /// conversion policy this record leaves behind, and the ones that no longer
+    /// match are re-verified the same way: adding or removing the first file of
+    /// a directory changes the policy fingerprint, and a stale lease would make
+    /// the next status re-render every file again. Rows for recorded deletions
+    /// and move sources are removed. Racy, unstable or dirty entries stay
+    /// uncached for a later status to verify.
+    pub(super) fn publish_recorded_file_index_v2(
+        &self,
+        working_copy: WorkingCopyId,
+        view_name: &str,
+        recorded_state: Merkle,
+        recorded_paths: &[&str],
+        removed_paths: &[&str],
+    ) -> Result<FileIndexV2SeedOutcome, RepositoryError> {
+        self.publish_recorded_file_index_v2_with_provider(
+            working_copy,
+            view_name,
+            recorded_state,
+            recorded_paths,
+            removed_paths,
+            &crate::change_source::RealFilesystemProvider,
+        )
+    }
+
+    fn publish_recorded_file_index_v2_with_provider(
+        &self,
+        working_copy: WorkingCopyId,
+        view_name: &str,
+        recorded_state: Merkle,
+        recorded_paths: &[&str],
+        removed_paths: &[&str],
+        provider: &dyn crate::change_source::FilesystemProvider,
+    ) -> Result<FileIndexV2SeedOutcome, RepositoryError> {
+        use crate::change_source::{conversion_policy_fingerprint, CanonicalTrackedPath};
+        type CanonicalPath = (String, CanonicalTrackedPath, OutputItem);
+        // Recorded directory entries carry a display suffix that is not part
+        // of their path.
+        fn clean(path: &str) -> &str {
+            path.strip_suffix("/ (directory)").unwrap_or(path)
+        }
+        fn publication<'a>(
+            paths: &[CanonicalPath],
+            deletions: Vec<RepoPath>,
+            policy_paths: &[RepoPath],
+            expected: &'a dyn Fn(
+                &RepoPath,
+            )
+                -> Result<Hash, crate::change_source::ChangeSourceError>,
+            identity: FileIndexV2Identity,
+        ) -> FileIndexV2Publication<'a> {
+            FileIndexV2Publication {
+                label: "recorded file index",
+                tracked: paths.iter().map(|(_, entry, _)| entry.clone()).collect(),
+                expected,
+                policy_paths: policy_paths.to_vec(),
+                deletions,
+                // Other paths keep the leases a status already verified for
+                // them: this record changed none of their bytes, and a lease
+                // that no longer serves the next status is re-verified against
+                // the graph rather than trusted.
+                retire_unlisted: false,
+                identity,
+            }
+        }
+        let invalid = |message: &str| RepositoryError::InvalidOperation {
+            message: message.into(),
+        };
+        if self.pristine.is_read_only() {
+            return Ok(FileIndexV2SeedOutcome::default());
+        }
+        let txn = self.pristine.read_txn().map_err(map_file_index_error)?;
+        let deletions = removed_paths
+            .iter()
+            .map(|path| self.worktree_repo_path(&txn, clean(path)))
+            .collect::<Result<Vec<_>, RepositoryError>>()?;
+        let view = ViewTxnT::get_view(&txn, view_name)
+            .map_err(map_file_index_error)?
+            .ok_or_else(|| invalid("recorded file index view disappeared"))?;
+        if view.state != recorded_state {
+            return Err(invalid(
+                "recorded file index view changed before its rows were published",
+            ));
+        }
+        let visibility = graph_visibility_closure(&txn, &view)?;
+        let canonical = self.canonical_tracked_paths(&txn, &visibility)?;
+        let identity = FileIndexV2Identity {
+            view: view.id,
+            state: recorded_state,
+            set_id: effective_projection_identity(&txn, &view)?.set_id,
+        };
+        let policy_paths: Vec<_> = canonical
+            .iter()
+            .map(|(_, entry, _)| entry.path.clone())
+            .collect();
+        let policy = conversion_policy_fingerprint(&self.root, &policy_paths)
             .map_err(|error| RepositoryError::Output(error.to_string()))?;
+        // Paths this record made canonical, and the rest of the canonical set.
+        // Directories, gitlinks and conflicted attributes are never
+        // content-verified by status, so they are not in it.
+        let recorded_keys: BTreeSet<&str> = recorded_paths.iter().map(|path| clean(path)).collect();
+        let (recorded, retained): (Vec<CanonicalPath>, Vec<CanonicalPath>) = canonical
+            .into_iter()
+            .partition(|(key, _, _)| recorded_keys.contains(key.as_str()));
+
+        // A lease status wrote under an older policy cannot serve the next
+        // status, and a read-only status cannot replace it. Re-verify every
+        // retained path whose row is missing, incomplete, or no longer matches
+        // the policy or the attributes the graph now projects.
+        let keys = retained
+            .iter()
+            .map(|(_, entry, _)| FileIndexV2Key::new(working_copy, entry.path.as_bytes().to_vec()))
+            .collect::<Result<Vec<_>, atomic_core::pristine::PristineError>>()?;
+        let mut stale = Vec::new();
+        for ((key, entry, item), row) in retained.iter().zip(txn.get_file_index_v2_batch(&keys)?) {
+            let serves = row.is_some_and(|row| {
+                row.is_complete()
+                    && row.conversion_policy == Some(policy)
+                    && row.canonical_mode == Some(entry.canonical_mode)
+                    && row.canonical_kind == Some(entry.canonical_kind)
+            });
+            if !serves {
+                stale.push((key.clone(), entry.clone(), item.clone()));
+            }
+        }
+        let mut expected = BTreeMap::new();
+        if !recorded.is_empty() || !stale.is_empty() {
+            let content = StatusCanonicalContent::new(&txn, &self.change_store, &visibility)?;
+            for (_, entry, item) in recorded.iter().chain(stale.iter()) {
+                expected.insert(entry.path.clone(), content.content_id(item)?);
+            }
+        }
+        let lookup = |path: &RepoPath| {
+            expected.get(path).copied().ok_or_else(|| {
+                crate::change_source::ChangeSourceError::CanonicalContent {
+                    path: path.escaped(),
+                    message: "path absent from the recorded canonical projection".into(),
+                }
+            })
+        };
+        drop(txn);
+        let published = self.publish_verified_file_index_v2(
+            working_copy,
+            publication(&recorded, deletions, &policy_paths, &lookup, identity),
+            provider,
+        )?;
+        if stale.is_empty() {
+            return Ok(published);
+        }
+        let reverified = self.publish_verified_file_index_v2(
+            working_copy,
+            publication(&stale, Vec::new(), &policy_paths, &lookup, identity),
+            provider,
+        )?;
+        Ok(FileIndexV2SeedOutcome {
+            seeded: published.seeded + reverified.seeded,
+            uncached: published.uncached + reverified.uncached,
+        })
+    }
+
+    /// Verify tracked paths against canonical bytes and publish clean leases.
+    ///
+    /// The verifier starts cold deliberately: an existing row may describe a
+    /// different canonical state even when the current disk metadata is
+    /// unchanged. Each observation is cleaned and compared with the canonical
+    /// content id, never trusted as authority itself. Only a clean file whose
+    /// metadata is unchanged by a second observation, and which is not racy,
+    /// gets a row. The batch lands in one transaction that first rechecks the
+    /// working copy and the view identity.
+    fn publish_verified_file_index_v2(
+        &self,
+        working_copy: WorkingCopyId,
+        publication: FileIndexV2Publication<'_>,
+        provider: &dyn crate::change_source::FilesystemProvider,
+    ) -> Result<FileIndexV2SeedOutcome, RepositoryError> {
+        use crate::change_source::{
+            conversion_policy_fingerprint, now_timestamp, verify_candidates_with_provider,
+            ChangeSourceRequest, ScanChangeSource,
+        };
+        let invalid = |message: String| RepositoryError::InvalidOperation { message };
+        let FileIndexV2Publication {
+            label,
+            tracked,
+            expected,
+            policy_paths,
+            deletions,
+            retire_unlisted,
+            identity,
+        } = publication;
+        let paths: Vec<_> = tracked.iter().map(|entry| entry.path.clone()).collect();
+        let fingerprint = || {
+            conversion_policy_fingerprint(&self.root, &policy_paths)
+                .map_err(|error| RepositoryError::Output(error.to_string()))
+        };
+        let policy = fingerprint()?;
         let request = || ChangeSourceRequest {
             root: &self.root,
             tracked_paths: &paths,
@@ -120,48 +378,36 @@ impl Repository {
         let observed = ScanChangeSource
             .changes_with_provider(request(), provider)
             .map_err(|error| RepositoryError::Output(error.to_string()))?;
-        let before: std::collections::BTreeMap<_, _> = observed
+        let before: BTreeMap<_, _> = observed
             .candidates
             .iter()
             .map(|candidate| (candidate.path.clone(), candidate.observation.clone()))
             .collect();
         let filter = crate::content_filter::GitAttributesFilter::for_repository(&self.root);
-        // Start cold deliberately: a pre-import V2 row may describe a different
-        // canonical state even when the current disk metadata is unchanged.
         let verified = verify_candidates_with_provider(
             observed,
             &tracked,
-            &Default::default(),
+            &BTreeMap::new(),
             policy,
             now_timestamp(),
             &filter,
             provider,
-            |path| {
-                expected.get(path).copied().ok_or_else(|| {
-                    crate::change_source::ChangeSourceError::CanonicalContent {
-                        path: path.escaped(),
-                        message: "path absent from verified import manifest".into(),
-                    }
-                })
-            },
+            expected,
         )
         .map_err(|error| RepositoryError::Output(error.to_string()))?;
         let after = ScanChangeSource
             .changes_with_provider(request(), provider)
             .map_err(|error| RepositoryError::Output(error.to_string()))?;
-        let stable: std::collections::BTreeSet<_> = after
+        let stable: BTreeSet<_> = after
             .candidates
             .iter()
             .filter(|candidate| before.get(&candidate.path) == Some(&candidate.observation))
             .map(|candidate| candidate.path.clone())
             .collect();
-        if conversion_policy_fingerprint(&self.root, &paths)
-            .map_err(|error| RepositoryError::Output(error.to_string()))?
-            != policy
-        {
-            return Err(invalid(
-                "V2 import seed conversion policy changed during verification",
-            ));
+        if fingerprint()? != policy {
+            return Err(invalid(format!(
+                "{label} conversion policy changed during verification"
+            )));
         }
         let now = now_timestamp();
         let updates: Vec<_> = verified
@@ -169,39 +415,46 @@ impl Repository {
             .into_iter()
             .filter(|(path, row)| stable.contains(path) && !row.is_racy(now))
             .collect();
-        let seeded: std::collections::BTreeSet<_> =
-            updates.iter().map(|(path, _)| path.as_bytes()).collect();
+        let seeded: BTreeSet<_> = updates.iter().map(|(path, _)| path.as_bytes()).collect();
         let mut txn = self.pristine.write_txn().map_err(map_file_index_error)?;
         let current = txn
             .get_working_copy(working_copy)?
-            .ok_or_else(|| invalid("V2 import seed working copy disappeared"))?;
-        if current.desired_view != baseline.desired_view
-            || current.desired_state != baseline.desired_state
-        {
-            return Err(invalid(
-                "V2 import seed working copy changed during verification",
-            ));
+            .ok_or_else(|| invalid(format!("{label} working copy disappeared")))?;
+        if current.desired_view != identity.view || current.desired_state != identity.state {
+            return Err(invalid(format!(
+                "{label} working copy changed during verification"
+            )));
         }
-        let view = ViewTxnT::get_view_by_id(&txn, baseline.desired_view)?
-            .ok_or_else(|| invalid("V2 import seed view disappeared"))?;
-        if view.state != baseline.desired_state
-            || effective_projection_identity(&txn, &view)?.set_id != project.manifest.set_id
+        let view = ViewTxnT::get_view_by_id(&txn, identity.view)
+            .map_err(map_file_index_error)?
+            .ok_or_else(|| invalid(format!("{label} view disappeared")))?;
+        if view.state != identity.state
+            || effective_projection_identity(&txn, &view)?.set_id != identity.set_id
         {
-            return Err(invalid(
-                "V2 import seed projection changed during verification",
-            ));
+            return Err(invalid(format!(
+                "{label} projection changed during verification"
+            )));
         }
-        let mut deletions: std::collections::BTreeSet<Vec<u8>> = paths
+        let mut removed: BTreeSet<Vec<u8>> = deletions
             .iter()
-            .filter(|path| !seeded.contains(path.as_bytes()))
             .map(|path| path.as_bytes().to_vec())
             .collect();
-        // Retire stale rows, including paths no longer in the canonical view.
-        for (path, _) in txn.iter_file_index_v2(working_copy)? {
-            if !seeded.contains(path.as_slice()) {
-                deletions.insert(path);
+        if retire_unlisted {
+            removed.extend(
+                paths
+                    .iter()
+                    .filter(|path| !seeded.contains(path.as_bytes()))
+                    .map(|path| path.as_bytes().to_vec()),
+            );
+            // Retire stale rows, including paths no longer in the canonical view.
+            for (path, _) in txn.iter_file_index_v2(working_copy)? {
+                if !seeded.contains(path.as_slice()) {
+                    removed.insert(path);
+                }
             }
         }
+        // A path both deleted and re-added by one record keeps its fresh lease.
+        removed.retain(|path| !seeded.contains(path.as_slice()));
         let updates = updates
             .iter()
             .map(|(path, row)| {
@@ -211,17 +464,98 @@ impl Repository {
                 ))
             })
             .collect::<Result<Vec<_>, atomic_core::pristine::PristineError>>()?;
-        let deletions = deletions
+        let removed = removed
             .into_iter()
             .map(|path| FileIndexV2Key::new(working_copy, path))
             .collect::<Result<Vec<_>, _>>()?;
         txn.put_file_index_v2_batch(&updates)?;
-        txn.del_file_index_v2_batch(&deletions)?;
+        txn.del_file_index_v2_batch(&removed)?;
         txn.commit()?;
         Ok(FileIndexV2SeedOutcome {
             seeded: updates.len(),
             uncached: paths.len() - updates.len(),
         })
+    }
+
+    /// The files the canonical scan in `status_inner` verifies by content,
+    /// each with its stored TREE path: present in the projection, carrying
+    /// graph content visible on this view, and neither a directory, a gitlink
+    /// nor conflicted in its attributes. Membership must stay identical: it
+    /// defines the conversion policy every lease is published under.
+    fn canonical_tracked_paths(
+        &self,
+        txn: &atomic_core::pristine::ReadTxn,
+        visibility: &GraphVisibilityClosure,
+    ) -> Result<
+        Vec<(
+            String,
+            crate::change_source::CanonicalTrackedPath,
+            OutputItem,
+        )>,
+        RepositoryError,
+    > {
+        let cached =
+            atomic_core::pristine::CachedGraphTxn::new(txn).map_err(map_file_index_error)?;
+        let projection = self.project_tree_for_visibility(&cached, visibility)?;
+        let mut canonical = Vec::new();
+        for result in txn.iter_tree()? {
+            let (path, inode) = result?;
+            if txn.is_directory(inode).unwrap_or(false) {
+                continue;
+            }
+            // Staged paths have no graph bytes yet; a position outside this
+            // view's closure belongs to another view's file.
+            let Some(position) = txn.inode_position(inode)? else {
+                continue;
+            };
+            if !position.change.is_root() && !visibility.contains(position.change) {
+                continue;
+            }
+            let normalized = super::status::normalize_tracked_path(&path, &self.root);
+            let Some(item) = normalized
+                .to_str()
+                .and_then(|path| projection.present.get(path))
+            else {
+                continue;
+            };
+            let projected =
+                project_inode_attributes(txn, position, visibility.attribute_visibility())?;
+            if projected.is_conflicted()
+                || projected.materialization.kind == atomic_core::change::InodeKind::Gitlink
+            {
+                continue;
+            }
+            canonical.push((
+                normalized.to_string_lossy().into_owned(),
+                crate::change_source::CanonicalTrackedPath {
+                    path: self.worktree_repo_path(txn, &path)?,
+                    canonical_mode: projected.materialization.mode,
+                    canonical_kind: projected.materialization.kind,
+                },
+                item.clone(),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    /// The physical path status verifies for a stored TREE path. Imported Git
+    /// identities are escaped in TREE and decoded only here, under the same
+    /// condition as the canonical scan in `status_inner`.
+    fn worktree_repo_path(
+        &self,
+        txn: &atomic_core::pristine::ReadTxn,
+        path: &str,
+    ) -> Result<RepoPath, RepositoryError> {
+        use atomic_core::pristine::GitShaIndexTxnT;
+        let decode = self.root.join(".git").symlink_metadata().is_ok()
+            && (self.shim_workspace_active()? || !txn.list_git_shas()?.is_empty());
+        let normalized = super::status::normalize_tracked_path(path, &self.root);
+        let worktree = if decode {
+            super::status::tracked_worktree_path(&normalized)
+        } else {
+            normalized
+        };
+        RepoPath::from_native(&worktree).map_err(|error| RepositoryError::Output(error.to_string()))
     }
 
     /// Read one V2 index row. `None` means the caller must rebuild or verify.
@@ -340,10 +674,46 @@ impl Repository {
             .map(|path| FileIndexV2Key::new(working_copy, path.as_bytes().to_vec()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_file_index_error)?;
+        self.delete_file_index_v2_keys(keys)
+    }
+
+    fn delete_file_index_v2_keys(&self, keys: Vec<FileIndexV2Key>) -> Result<(), RepositoryError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let mut txn = self.pristine.write_txn().map_err(map_file_index_error)?;
         txn.del_file_index_v2_batch(&keys)
             .map_err(map_file_index_error)?;
         txn.commit().map_err(map_file_index_error)
+    }
+
+    /// Drop the leases of stored `paths` in every working copy.
+    ///
+    /// Unrecording, reinserting or undoing a change rewrites those paths'
+    /// canonical bytes without touching them on disk. A lease whose metadata
+    /// still matches would let status report the retained bytes as clean, so
+    /// the paths stay uncached until a status verifies them against the new
+    /// graph. This mirrors the legacy `FILE_INDEX` cleanup at the same sites.
+    pub(super) fn delete_file_index_v2_paths(&self, paths: &[&str]) -> Result<(), RepositoryError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let txn = self.pristine.read_txn().map_err(map_file_index_error)?;
+        let paths = paths
+            .iter()
+            .map(|path| self.worktree_repo_path(&txn, path))
+            .collect::<Result<Vec<_>, RepositoryError>>()?;
+        let keys = txn
+            .list_working_copies()?
+            .into_iter()
+            .flat_map(|record| {
+                paths
+                    .iter()
+                    .map(move |path| FileIndexV2Key::new(record.id, path.as_bytes().to_vec()))
+            })
+            .collect::<Result<Vec<_>, atomic_core::pristine::PristineError>>()?;
+        drop(txn);
+        self.delete_file_index_v2_keys(keys)
     }
 
     /// Backfill scoped legacy FILE_INDEX rows without modifying legacy storage.
@@ -458,6 +828,88 @@ impl Repository {
         outcome.migrated = entries.len();
         self.put_file_index_v2_batch(working_copy, &entries)?;
         Ok(outcome)
+    }
+}
+
+/// Renders tracked files exactly as the canonical scan in `status_inner`
+/// does, so a lease published here carries the content id status compares
+/// against: a file's span rendering when it is span-rooted on this view,
+/// otherwise its graph rendering.
+struct StatusCanonicalContent<'a> {
+    txn: &'a atomic_core::pristine::ReadTxn,
+    store: &'a ChangeStore,
+    visibility: &'a GraphVisibilityClosure,
+    external_hashes: HashMap<NodeId, Hash>,
+    spans: Option<
+        atomic_core::pristine::span_patch_storage::SpanRenderContext<
+            'a,
+            atomic_core::pristine::ReadTxn,
+        >,
+    >,
+}
+
+impl<'a> StatusCanonicalContent<'a> {
+    fn new(
+        txn: &'a atomic_core::pristine::ReadTxn,
+        store: &'a ChangeStore,
+        visibility: &'a GraphVisibilityClosure,
+    ) -> Result<Self, RepositoryError> {
+        use atomic_core::pristine::{CapabilityTxnT, SPAN_RANGE_CAPABILITY};
+        let spans = if txn
+            .required_capability_version(SPAN_RANGE_CAPABILITY.id())?
+            .is_some()
+        {
+            Some(
+                atomic_core::pristine::span_patch_storage::SpanRenderContext::new(
+                    txn, store, visibility,
+                )
+                .map_err(|error| RepositoryError::Database(error.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let mut external_hashes = HashMap::new();
+        for id in visibility
+            .iter_dependency_first()
+            .copied()
+            .filter(|id| !id.is_root())
+        {
+            let hash = txn.get_external(id)?.ok_or_else(|| {
+                RepositoryError::Database(format!("visible change {} has no hash", id.get()))
+            })?;
+            external_hashes.insert(id, hash);
+        }
+        Ok(Self {
+            txn,
+            store,
+            visibility,
+            external_hashes,
+            spans,
+        })
+    }
+
+    fn content_id(&self, item: &OutputItem) -> Result<Hash, RepositoryError> {
+        if let Some(context) = &self.spans {
+            match context.render_if_visible(item.inode) {
+                Ok(Some(bytes)) => return Ok(Hash::of(&bytes)),
+                Ok(None) => {}
+                Err(error) => return Err(RepositoryError::Database(error.to_string())),
+            }
+        }
+        let inode_graph_table = self.txn.open_inode_graph_table()?;
+        super::materialize::render_name_conflict_side(
+            self.txn,
+            self.store,
+            &inode_graph_table,
+            self.visibility,
+            &self.external_hashes,
+            None,
+            &item.path,
+            item.inode,
+            item.position,
+        )
+        .map(|bytes| Hash::of(&bytes))
+        .map_err(RepositoryError::Database)
     }
 }
 
@@ -828,6 +1280,269 @@ mod tests {
         assert!(repo.iter_file_index_v2(wc).unwrap().is_empty());
     }
 
+    fn record_all(repo: &Repository, working_copy: WorkingCopyId, message: &str) -> RecordOutcome {
+        repo.record(
+            working_copy,
+            ChangeHeader::new(message),
+            RecordOptions::new()
+                .with_all(true)
+                .save_to_store(true)
+                .apply_after_record(true),
+        )
+        .unwrap()
+    }
+
+    /// The first status after a record must find every canonical file leased.
+    fn assert_fully_leased(repo: &Repository, working_copy: WorkingCopyId, tracked: usize) {
+        let status = repo
+            .status(working_copy, StatusOptions::tracked_only())
+            .unwrap();
+        assert!(status.entries().is_empty(), "{:?}", status.entries());
+        let metrics = status.change_source_metrics().unwrap();
+        assert_eq!(
+            metrics.content_reads, 0,
+            "the first status after a record must not read unchanged files"
+        );
+        assert_eq!(metrics.valid_lease_hits, tracked);
+    }
+
+    #[test]
+    fn record_publishes_clean_leases_for_the_files_it_records() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        for (path, bytes) in [
+            ("a.txt", &b"alpha\n"[..]),
+            ("src/b.txt", &b"beta\n"[..]),
+            ("src/c.txt", &b"gamma\n"[..]),
+        ] {
+            std::fs::write(dir.path().join(path), bytes).unwrap();
+            repo.add(working_copy, path, TrackingOptions::default())
+                .unwrap();
+        }
+
+        // A record is the first writable command after `init`; nothing else
+        // has had a chance to seed V2 rows for these files.
+        record_all(&repo, working_copy, "seed");
+        assert_eq!(repo.iter_file_index_v2(working_copy).unwrap().len(), 3);
+        assert_fully_leased(&repo, working_copy, 3);
+
+        // A newly recorded file had no row, and one missing row invalidates
+        // every lease until a writable status happens to run.
+        std::fs::write(dir.path().join("src/new.txt"), b"new\n").unwrap();
+        repo.add(working_copy, "src/new.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "add new.txt");
+        let added = RepoPath::from_bytes(b"src/new.txt").unwrap();
+        assert!(
+            repo.file_index_v2(working_copy, &added).unwrap().is_some(),
+            "record must publish the added file's row itself"
+        );
+        assert_fully_leased(&repo, working_copy, 4);
+
+        // An edited file's row described the pre-record bytes; the record
+        // that made it clean must replace it.
+        std::fs::write(dir.path().join("a.txt"), b"alpha edited\n").unwrap();
+        record_all(&repo, working_copy, "edit a.txt");
+        assert_fully_leased(&repo, working_copy, 4);
+    }
+
+    /// Every lease `record` publishes must be the row status itself would
+    /// write: the same canonical content id, attributes and policy. Perturb
+    /// the file's metadata so the next status re-verifies it, then compare.
+    #[test]
+    fn record_publishes_the_rows_status_verifies() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/kept.txt"), b"kept\n").unwrap();
+        repo.add(working_copy, "src/kept.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "seed");
+        std::fs::write(dir.path().join("src/added.txt"), b"added\n").unwrap();
+        repo.add(working_copy, "src/added.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "add");
+        let path = RepoPath::from_bytes(b"src/added.txt").unwrap();
+        let published = repo.file_index_v2(working_copy, &path).unwrap().unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("src/added.txt"))
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)),
+        )
+        .unwrap();
+        let status = repo
+            .status(working_copy, StatusOptions::tracked_only())
+            .unwrap();
+        assert!(status.entries().is_empty());
+        assert_eq!(status.change_source_metrics().unwrap().content_reads, 1);
+        let verified = repo.file_index_v2(working_copy, &path).unwrap().unwrap();
+        assert_eq!(verified.content_id, published.content_id);
+        assert_eq!(verified.canonical_mode, published.canonical_mode);
+        assert_eq!(verified.canonical_kind, published.canonical_kind);
+        assert_eq!(verified.conversion_policy, published.conversion_policy);
+    }
+
+    /// A lease may only cover bytes that match the recorded content.
+    #[test]
+    fn record_never_publishes_a_lease_for_dirty_or_unstable_bytes() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        let native = dir.path().join("tracked.txt");
+        std::fs::write(&native, b"canonical").unwrap();
+        repo.add(working_copy, "tracked.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "seed");
+        let path = RepoPath::from_bytes(b"tracked.txt").unwrap();
+        let state = repo.view_identity(repo.current_view()).unwrap().merkle;
+        let publish = |provider: &dyn crate::change_source::FilesystemProvider| {
+            repo.delete_file_index_v2_batch(working_copy, std::slice::from_ref(&path))
+                .unwrap();
+            repo.publish_recorded_file_index_v2_with_provider(
+                working_copy,
+                repo.current_view(),
+                state,
+                &["tracked.txt"],
+                &[],
+                provider,
+            )
+            .unwrap()
+        };
+
+        // Edited after the record: the bytes no longer match the graph.
+        std::fs::write(&native, b"edited after record").unwrap();
+        assert_eq!(
+            publish(&crate::change_source::RealFilesystemProvider),
+            FileIndexV2SeedOutcome {
+                seeded: 0,
+                uncached: 1
+            }
+        );
+        assert!(repo.file_index_v2(working_copy, &path).unwrap().is_none());
+        let status = repo
+            .status(working_copy, StatusOptions::tracked_only())
+            .unwrap();
+        assert_eq!(
+            status
+                .get(std::path::Path::new("tracked.txt"))
+                .unwrap()
+                .status(),
+            FileStatus::Modified
+        );
+
+        // Replaced while being hashed: the bytes are canonical again, but the
+        // observation is unstable, so it stays uncached.
+        std::fs::write(&native, b"canonical").unwrap();
+        let provider = MutatingSeedProvider {
+            mutate: native,
+            policy: false,
+            replace: true,
+            advance: None,
+            done: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            publish(&provider),
+            FileIndexV2SeedOutcome {
+                seeded: 0,
+                uncached: 1
+            }
+        );
+        assert!(repo.file_index_v2(working_copy, &path).unwrap().is_none());
+        let status = repo
+            .status(working_copy, StatusOptions::tracked_only())
+            .unwrap();
+        assert!(status.entries().is_empty());
+        assert!(repo.file_index_v2(working_copy, &path).unwrap().is_some());
+    }
+
+    #[test]
+    fn recorded_deletion_removes_the_file_lease() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        std::fs::write(dir.path().join("gone.txt"), b"gone\n").unwrap();
+        repo.add(working_copy, "gone.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "seed");
+        let path = RepoPath::from_bytes(b"gone.txt").unwrap();
+        assert!(repo.file_index_v2(working_copy, &path).unwrap().is_some());
+
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        record_all(&repo, working_copy, "delete");
+        assert!(repo.file_index_v2(working_copy, &path).unwrap().is_none());
+        assert_fully_leased(&repo, working_copy, 0);
+    }
+
+    /// The first file of a new directory adds a `.gitattributes` input to the
+    /// conversion policy, so every lease written before it no longer matches
+    /// the fingerprint the next status computes.
+    #[test]
+    fn record_reverifies_leases_the_new_conversion_policy_invalidates() {
+        let dir = tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        std::fs::write(dir.path().join("kept.txt"), b"kept\n").unwrap();
+        repo.add(working_copy, "kept.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "seed");
+        assert_fully_leased(&repo, working_copy, 1);
+
+        std::fs::create_dir(dir.path().join("new")).unwrap();
+        std::fs::write(dir.path().join("new/added.txt"), b"added\n").unwrap();
+        repo.add(working_copy, "new/added.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "add in a new directory");
+        assert_eq!(repo.iter_file_index_v2(working_copy).unwrap().len(), 2);
+        assert_fully_leased(&repo, working_copy, 2);
+    }
+
+    /// Unrecording or undoing a record changes canonical bytes without touching
+    /// the file, which keeps holding the edit: its fresh lease must not survive.
+    #[test]
+    fn unrecord_and_undo_drop_the_lease_of_retained_bytes() {
+        let dir = tempdir().unwrap();
+        let mut repo = Repository::init(dir.path()).unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), b"one\n").unwrap();
+        repo.add(working_copy, "tracked.txt", TrackingOptions::default())
+            .unwrap();
+        record_all(&repo, working_copy, "seed");
+        let path = RepoPath::from_bytes(b"tracked.txt").unwrap();
+
+        for (message, undo) in [("edit a", false), ("edit b", true)] {
+            std::fs::write(dir.path().join("tracked.txt"), b"one\ntwo\n").unwrap();
+            let outcome = record_all(&repo, working_copy, message);
+            assert!(repo.file_index_v2(working_copy, &path).unwrap().is_some());
+            if undo {
+                repo.undo_operation(working_copy, None).unwrap();
+            } else {
+                repo.unrecord(outcome.hash(), UnrecordOptions::default())
+                    .unwrap();
+            }
+            assert!(
+                repo.file_index_v2(working_copy, &path).unwrap().is_none(),
+                "the retained edit must not keep a clean lease (undo={undo})"
+            );
+            let status = repo
+                .status(working_copy, StatusOptions::tracked_only())
+                .unwrap();
+            assert_eq!(
+                status
+                    .get(std::path::Path::new("tracked.txt"))
+                    .unwrap()
+                    .status(),
+                FileStatus::Modified
+            );
+        }
+    }
+
     #[test]
     fn status_cold_backfills_v2_and_warm_status_stays_clean() {
         let dir = tempdir().unwrap();
@@ -847,6 +1562,11 @@ mod tests {
         .unwrap();
 
         let path = RepoPath::from_bytes(b"tracked.txt").unwrap();
+        // The record above published this file's lease itself; remove it to
+        // exercise status's own cold backfill, which older repositories and
+        // leases a record could not verify still rely on.
+        repo.delete_file_index_v2_batch(working_copy, std::slice::from_ref(&path))
+            .unwrap();
         assert!(repo.file_index_v2(working_copy, &path).unwrap().is_none());
         let cold = repo
             .status(working_copy, StatusOptions::tracked_only())

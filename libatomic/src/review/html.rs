@@ -2,7 +2,7 @@
 //! and exported text is data, never trusted HTML or executable JavaScript.
 
 use super::error::{ReviewError as CliError, ReviewResult as CliResult};
-use super::{incremental::IncrementalReport, presentation};
+use super::{incremental::IncrementalReport, presentation, visuals};
 use atomic_canonical::review_finding::SourceSide;
 use atomic_canonical::review_graph::ReviewGraph;
 use atomic_core::types::{Base32, Hash};
@@ -63,6 +63,8 @@ fn render_with_decision(
     super::view_snapshot::verify(repo, report)?;
     let graph = report.graph.as_ref().expect("resolved review graph");
     let regions = presentation::regions(graph);
+    let radar = super::collision::analyze(repo, report);
+    let visual_models = visuals::build(report, graph, &regions, radar);
     let sources = sources(repo, report, &regions);
     super::view_snapshot::verify(repo, report)?;
     let patterns: BTreeMap<_, _> = atomic_audit::structural::Rule::ALL
@@ -102,7 +104,7 @@ fn render_with_decision(
         .transpose()
         .map_err(|error| CliError::Internal(error.into()))?;
     emit(
-        json!({"schema":"atomic.review-viewer.v1","local_only":true,"view":view,"review_decision":decision.map(|decision|json!({"id":decision.artifact_hash(),"report_hash":decision.report_hash,"readiness":decision.readiness,"disposition":decision.evaluation.insertion_disposition(),"signer":decision.attributed_to,"public_key":decision.public_key,"proof":decision.proof,"issues":decision.issues,"evaluation":decision.evaluation})),"report_archive":{"encoding":"gzip+base64","data":archive},"profile_json":profile_json,"regions":regions,"sources":sources,"audit_cards":atomic_audit::AUDIT_CARDS,"metric_cards":atomic_audit::METRIC_CARDS,"patterns":patterns}),
+        json!({"schema":"atomic.review-viewer.v1","local_only":true,"view":view,"review_decision":decision.map(|decision|json!({"id":decision.artifact_hash(),"report_hash":decision.report_hash,"readiness":decision.readiness,"disposition":decision.evaluation.insertion_disposition(),"signer":decision.attributed_to,"public_key":decision.public_key,"proof":decision.proof,"issues":decision.issues,"evaluation":decision.evaluation})),"report_archive":{"encoding":"gzip+base64","data":archive},"profile_json":profile_json,"regions":regions,"sources":sources,"visuals":visual_models,"audit_cards":atomic_audit::AUDIT_CARDS,"metric_cards":atomic_audit::METRIC_CARDS,"patterns":patterns}),
         &super::terminal::render(graph, false),
     )
 }
@@ -409,6 +411,15 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn compact_script(script: &str) -> String {
+    script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn emit(document: Value, fallback: &str) -> CliResult<String> {
     let data = serde_json::to_string(&document)
         .map_err(|error| CliError::Internal(error.into()))?
@@ -423,7 +434,7 @@ fn emit(document: Value, fallback: &str) -> CliResult<String> {
         nonce = nonce,
         logo = data_encoding::BASE64.encode(include_bytes!("assets/atomic-logo.png")),
         css = include_str!("viewer.css"),
-        script = include_str!("viewer.js"),
+        script = compact_script(include_str!("viewer.js")),
         data = data,
         fallback = escape(fallback)
     ))

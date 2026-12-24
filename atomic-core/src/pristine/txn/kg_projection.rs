@@ -36,6 +36,21 @@ fn serialization(error: impl std::fmt::Display) -> PristineError {
     }
 }
 
+/// Keep asserted classes identical across stored and in-memory projections.
+pub(super) fn validate_kg_node_classes(node: &KgNode) -> PristineResult<()> {
+    if node.types.is_empty()
+        || node
+            .types
+            .iter()
+            .any(|iri| !crate::kg::iri::is_asserted_class(iri))
+    {
+        return Err(serialization(
+            "node must have canonical or extension asserted classes",
+        ));
+    }
+    Ok(())
+}
+
 /// What a projection of the knowledge graph writes to and reads from.
 pub trait KgProjectionTxn: KgMutTxnT {
     /// Whether graph writes take effect here. A stale graph that is not being
@@ -252,16 +267,7 @@ impl KgTxnT for KgOverlay<'_> {
 
 impl KgMutTxnT for KgOverlay<'_> {
     fn upsert_kg_node(&mut self, node: &KgNode) -> PristineResult<()> {
-        if node.types.is_empty()
-            || node
-                .types
-                .iter()
-                .any(|iri| crate::kg::ontology::Class::from_iri(iri).is_none())
-        {
-            return Err(PristineError::Serialization {
-                message: "node must have canonical asserted classes".into(),
-            });
-        }
+        validate_kg_node_classes(node)?;
         self.nodes.insert(
             node.id.clone(),
             serde_json::to_vec(node).map_err(serialization)?,
@@ -372,5 +378,51 @@ impl KgProjectionTxn for KgOverlay<'_> {
     }
     fn all_kg_edges(&self) -> PristineResult<Vec<KgEdge>> {
         self.edges.values().map(|bytes| Self::edge(bytes)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kg::iri::{mint_concept, mint_kind_class};
+    use crate::kg::ontology::Class;
+    use crate::kg::project_id::ProjectId;
+    use crate::pristine::Pristine;
+    use tempfile::tempdir;
+
+    #[test]
+    fn overlay_upsert_kg_node_accepts_kind_extension_and_rejects_unknown_class() {
+        let dir = tempdir().unwrap();
+        let pristine = Pristine::open(dir.path().join("db")).unwrap();
+        let read_txn = pristine.read_txn().unwrap();
+        let mut overlay = KgOverlay::new(&read_txn);
+
+        let project = ProjectId::generate();
+        let kind_class = mint_kind_class(&project, "adr");
+        let node_id = mint_concept(&project, "adr.01ARZ3NDEKTSV4RRFFQ69G5FAV");
+
+        let mut custom = KgNode::new(&node_id, Class::Concept, "ADR 1", "vault");
+        custom.types.push(kind_class.clone());
+        overlay.upsert_kg_node(&custom).unwrap();
+
+        let stored = overlay.get_kg_node(&node_id).unwrap().unwrap();
+        assert_eq!(
+            stored.types,
+            vec![Class::Concept.iri().to_owned(), kind_class]
+        );
+
+        let mut invalid = KgNode::new("concept:invalid", Class::Concept, "Invalid", "vault");
+        invalid
+            .types
+            .push("https://example.com/ns#NotAnAssertedClass".to_owned());
+        let err = overlay.upsert_kg_node(&invalid).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PristineError::Serialization { ref message }
+                    if message == "node must have canonical or extension asserted classes"
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

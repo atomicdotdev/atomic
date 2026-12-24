@@ -123,6 +123,10 @@ message RecordRequest {
   optional RecordAiAuthorship ai_authorship = 8;
   optional bool skip_binary = 9;
   optional uint64 max_file_size = 10;
+  // The usage context whose default identity authors and signs the change
+  // when neither an author nor an identity is named (`--usage`, add-only).
+  // Resolved on the serving host with the CLI's own precedence.
+  optional string usage = 11;
 }
 
 // One record's AI authorship (add-only): the string vocabularies
@@ -195,6 +199,16 @@ message ContentRevise {
 }
 message ReviseResponse {
   ChangeInfo change = 1;
+  // True when the revised change is unsigned because its author claims a key
+  // the serving host does not hold (add-only): the author is preserved from
+  // the revised change, or named with --author, and a host never signs as an
+  // identity whose key it lacks. Meaningful only when `change.has_signature`
+  // is false.
+  bool author_key_unavailable = 2;
+  // The changes re-applied above the revised one that were re-recorded
+  // without a signature (add-only): no identity on the host can sign as their
+  // author. They keep their author and their content.
+  repeated Hash unsigned_reinserted = 3;
   ResponseMeta meta = 100;
 }
 

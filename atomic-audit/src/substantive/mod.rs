@@ -137,7 +137,11 @@ pub(crate) fn inspect(
     for &node in nodes {
         if matches!(
             language,
-            Language::Rust | Language::TypeScript | Language::Tsx
+            Language::Rust
+                | Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Jsx
         ) {
             branching::inspect(node, &mut context, issues)?;
         }

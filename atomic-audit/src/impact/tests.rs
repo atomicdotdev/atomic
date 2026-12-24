@@ -104,6 +104,42 @@ fn rust_parent_visibility_and_explicit_module_aliases_bind_to_the_declared_paren
 }
 
 #[test]
+fn javascript_esm_imports_functions_and_direct_calls_detect_arity_regressions() {
+    for (api_path, user_path, import_stmt) in [
+        (
+            "src/tracks.mjs",
+            "src/app.mjs",
+            "import { compute as run } from './tracks.mjs'; export function main() { return run(1); }",
+        ),
+        (
+            "src/tracks.js",
+            "src/app.js",
+            "import * as tracks from './tracks'; export function main() { return tracks.compute(1); }",
+        ),
+        (
+            "src/tracks.mjs",
+            "src/Board.jsx",
+            "import { compute } from './tracks.mjs'; export function Board() { return <div>{compute(1)}</div>; }",
+        ),
+    ] {
+        let report = compare(
+            &[
+                (api_path, "export function compute(x) { return x; }"),
+                (user_path, import_stmt),
+            ],
+            &[
+                (api_path, "export function compute(x, y) { return x + y; }"),
+                (user_path, import_stmt),
+            ],
+            &[api_path],
+        );
+        assert_eq!(report.changed_functions.len(), 1, "{api_path} -> {user_path}");
+        assert_eq!(report.callers_after.len(), 1, "{api_path} -> {user_path}");
+        assert_eq!(report.issues.len(), 1, "{api_path} -> {user_path}");
+    }
+}
+
+#[test]
 fn typescript_explicit_relative_alias_and_namespace_calls_bind_exported_functions() {
     for import in [
         "import { work as invoke } from './api'; function consumer() { invoke(1); }",

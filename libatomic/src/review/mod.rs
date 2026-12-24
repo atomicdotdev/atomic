@@ -2,6 +2,7 @@
 //! CLI and service callers use this implementation; generation never approves work.
 
 mod analysis;
+mod collision;
 mod error;
 pub mod graph;
 pub mod html;
@@ -15,6 +16,7 @@ mod risk_facts;
 mod terminal;
 mod view_comparison;
 mod view_snapshot;
+mod visuals;
 pub mod workflow;
 
 pub use atomic_canonical::{review_finding::AnalysisReport, review_graph::ReviewGraph};

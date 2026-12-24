@@ -103,12 +103,47 @@ try {
      const over = (a,b) => a.slice(0,3).map((channel,index)=>channel*(a[3]??1)+b[index]*(1-(a[3]??1)));
      function background(element) { if(!element)return [7,4,26]; return over(rgba(getComputedStyle(element).backgroundColor),background(element.parentElement)); }
      const luminance = color => color.map(value=>{value/=255;return value<=.04045?value/12.92:((value+.055)/1.055)**2.4}).reduce((sum,value,index)=>sum+value*[.2126,.7152,.0722][index],0);
-     return ['body','.region-meta','.overview p','a','.badge','.source-toolbar button[aria-pressed=true]'].flatMap(selector=>Array.from(document.querySelectorAll(selector)).slice(0,12).filter(node=>node.getClientRects().length).map(node=>{
+     return ['body','.region-meta','.overview p','a','.badge','.source-toolbar button[aria-pressed=true]','.kpi-pill','.verify-title','.verify-detail','.viz-title','.viz-caption','.gauge-label','.jump-chip','.radar-step','.radar-inspector h4','.radar-cell.semantic','.radar-cell.conflict','.radar-cell.shared','.radar-cell.clean','.diff-line.diff-add','.diff-line.diff-del','.diff-line.diff-hunk','.focus-label','.focus-chip','.file-stat-add','.file-stat-del','.metric-stat-val','.metric-stat-note','.intent-card-title','.intent-card-desc','.slop-triage-title','.slop-clean','.anomaly-summary','.anomaly-why'].flatMap(selector=>Array.from(document.querySelectorAll(selector)).slice(0,12).filter(node=>node.getClientRects().length).map(node=>{
        const bg=background(node), fg=over(rgba(getComputedStyle(node).color),bg), a=luminance(fg), b=luminance(bg);
        return {selector,ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05)};
      }));
    })()`);
    assert(contrasts.every(item=>item.ratio>=4.5),'Review text must meet AA contrast: '+JSON.stringify(contrasts));
+   const vizCheck = await evaluate(`(()=>{
+     const d = JSON.parse(document.getElementById('review-data').textContent);
+     const v = d.visuals;
+     if (!v) return { present: false };
+     const out = {
+       present: true,
+       heroPills: document.querySelectorAll('#summary-hero .kpi-pill').length,
+       unsupportedBadge: !v.hero?.unsupported_languages?.files_count || (!!document.querySelector('#summary-hero [data-badge="unsupported-language"]') && !!document.querySelector('#summary-hero [data-viz="unsupported-language-notice"]')),
+       treemapSvg: !v.treemap.tiles.length || document.querySelectorAll('[data-viz="component-treemap"] svg rect').length > 0,
+       metricSvg: !v.metric_deltas.length || document.querySelectorAll('[data-viz="metric-deltas"] svg').length > 0,
+       gaugeSvgs: document.querySelectorAll('[data-viz="risk-gauges"] .gauge-card svg').length === v.risk_gauges.length,
+       noSummaryCallFlow: !document.querySelector('#risk-overview [data-viz="call-flow"]'),
+       summaryOrder: Array.from(document.querySelectorAll('#panel-summary > div[id$="-overview"]')).map(el => el.id).join(','),
+       traceSvg: !(v.conformance_trace.intents.length || v.conformance_trace.criteria.length) || document.querySelectorAll('[data-viz="conformance-trace"] svg .svg-node').length > 0,
+       radarCard: !v.collision_radar || document.querySelectorAll('[data-viz="collision-radar"] .radar-cell[data-pair-status]').length === v.collision_radar.total_pairs * 2
+     };
+     const picker = document.querySelector('[data-viz="metric-deltas"] select');
+     if (picker && picker.options.length > 1) { picker.selectedIndex = 1; picker.dispatchEvent(new Event('change')); picker.selectedIndex = 0; picker.dispatchEvent(new Event('change')); }
+     const radarCells = document.querySelectorAll('[data-viz="collision-radar"] .radar-cell[data-pair-status]');
+     if (radarCells.length) { radarCells[0].click(); }
+     const radarFilters = document.querySelectorAll('[data-viz="collision-radar"] .radar-filter');
+     if (radarFilters.length > 1) { radarFilters[1].click(); radarFilters[0].click(); }
+     return out;
+   })()`);
+   if (vizCheck.present) {
+     assert(vizCheck.heroPills >= 3, 'Summary hero KPI strip must render');
+     assert(vizCheck.unsupportedBadge, 'Unsupported language badge & notice must render when visuals.hero.unsupported_languages is present');
+     assert(vizCheck.treemapSvg, 'Component treemap SVG must render when files exist');
+     assert(vizCheck.metricSvg, 'Metric delta SVG must render when metrics exist');
+     assert(vizCheck.gaugeSvgs, 'Risk policy threshold gauges must match visuals.risk_gauges');
+     assert(vizCheck.noSummaryCallFlow, 'Direct-call blast radius belongs on the Blast radius tab, not Summary');
+     assert.equal(vizCheck.summaryOrder, 'conformance-overview,risk-overview,audit-overview', 'Summary order must be Intent conformance → Risk gauges → Footprint & Metric deltas');
+     assert(vizCheck.traceSvg, 'Conformance traceability SVG must render when intents/criteria exist');
+     assert(vizCheck.radarCard, 'Collision radar matrix cells must match symmetric pairs');
+   }
    if (expected.comparison) {
       assert(await evaluate(`document.querySelector('.comparison-direction').textContent.includes('From · source (after)') && document.querySelector('.comparison-direction').textContent.includes('To · target (before)')`));
      assert.equal(await evaluate(`document.querySelectorAll('[data-file-comparison]').length`),expected.comparison.files.length);
@@ -148,26 +183,42 @@ try {
    if (expected.findings) {
      const auditRendered=await evaluate(`(()=>{
        const d=JSON.parse(document.getElementById('review-data').textContent),numbers=new Set(d.view.graph.findings.filter(f=>f.passes.includes('anti_slop')).map(f=>f.number)),seen=new Set();
-       for(const region of d.regions.filter(region=>region.findings.some(number=>numbers.has(number)))) {
-         const control=Array.from(document.querySelectorAll('#files .region-button')).find(button=>button.dataset.region===region.id);if(!control)continue;control.click();
+       const fileButtons=Array.from(document.querySelectorAll('#files .file-button'));
+       const uniqueKeys=new Set(fileButtons.map(b=>b.dataset.file));
+       if(uniqueKeys.size!==fileButtons.length)throw new Error('Left navigation must list unique files, not duplicate regions');
+       for(const control of fileButtons) {
+         control.click();
          for(const finding of document.querySelectorAll('#slop-selection .finding'))seen.add(Number(finding.dataset.finding));
        }
        return {seen:[...seen].sort((a,b)=>a-b),expected:[...numbers].sort((a,b)=>a-b)};
      })()`);
      assert.deepEqual(auditRendered.seen,auditRendered.expected,'Every JSON audit finding must be renderable in HTML');
-      assert(await evaluate(`document.querySelectorAll('#files .region-button').length > 0`));
-     const selectedRegion=await evaluate(`document.querySelector('#files .region-button[aria-current=true]').dataset.region`);
+      assert(await evaluate(`document.querySelectorAll('#files .file-button').length > 0`));
+     const selectedFile=await evaluate(`document.querySelector('#files .file-button[aria-current=true]').dataset.file`);
      await evaluate(`document.getElementById('tab-summary').click();document.getElementById('tab-slop').click()`);
-     assert.equal(await evaluate(`document.querySelector('#files .region-button[aria-current=true]').dataset.region`),selectedRegion,'Returning from Summary must retain the selected region');
+     assert.equal(await evaluate(`document.querySelector('#files .file-button[aria-current=true]').dataset.file`),selectedFile,'Returning from Summary must retain the selected file');
      assert.equal(await evaluate(`document.getElementById('card-coverage').dataset.renderProbe`),'stable','Summary tables must not be rebuilt on each file selection');
     assert(await evaluate(`document.querySelector('#slop-selection .finding').textContent.includes('F')`));
     await evaluate(`document.querySelector('#slop-selection .finding .card-callout').click()`);
     assert(await evaluate(`document.getElementById('card-content').textContent.includes('Supported patterns')`));
-    if (await evaluate(`!!document.querySelector('.metrics-block .card-callout')`)) {
-      await evaluate(`for(const item of document.querySelectorAll('#slop-selection details')){if(item.querySelector('summary').textContent.includes('measurements & metric cards'))item.open=true}`);
-      await evaluate(`document.querySelector('.metrics-block .card-callout').click()`);
+    if (await evaluate(`!!document.querySelector('#slop-selection .metrics-block .card-callout')`)) {
+      await evaluate(`document.querySelector('#slop-selection .metrics-block .card-callout').click()`);
       assert(await evaluate(`document.getElementById('card-content').textContent.includes('Definition')`));
-      await evaluate(`for(const item of document.querySelectorAll('#slop-selection details')){if(item.querySelector('summary').textContent.includes('measurements & metric cards'))item.open=false}`);
+      const scopeTest = await evaluate(`(()=>{
+        const sel = document.querySelector('#slop-selection .metric-scope-select');
+        if (!sel) return { ok: false, reason: 'missing metric-scope-select' };
+        const initialVal = sel.value;
+        if (sel.options.length < 2) return { ok: true, initialVal, switched: false };
+        sel.selectedIndex = 1;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        const afterCards = document.querySelectorAll('#slop-selection .metric-stat-card').length;
+        const focusBar = !!document.querySelector('#slop-selection .focus-bar');
+        const selAfter = document.querySelector('#slop-selection .metric-scope-select');
+        selAfter.value = '__file__';
+        selAfter.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: afterCards > 0 && focusBar, initialVal, switched: true, afterCards };
+      })()`);
+      assert(scopeTest.ok, 'Top metric scope dropdown must default to file measurements and switch cleanly to method measurements: ' + JSON.stringify(scopeTest));
     }
     if (expected.snapshot) {
       assert(await evaluate(`document.querySelector('#slop-selection .source-toolbar button').hidden`));
@@ -180,19 +231,21 @@ try {
       assert(await evaluate(`document.querySelector('#slop-selection .source-toolbar button').getAttribute('aria-pressed')==='true'`));
       await evaluate(`document.querySelectorAll('#slop-selection .source-toolbar button')[1].click()`);
       assert(await evaluate(`document.querySelectorAll('#slop-selection .source-toolbar button')[1].getAttribute('aria-pressed')==='true'`));
+      await evaluate(`document.querySelectorAll('#slop-selection .source-toolbar button')[2].click()`);
+      assert(await evaluate(`document.querySelectorAll('#slop-selection .source-toolbar button')[2].getAttribute('aria-pressed')==='true'`));
     }
     await evaluate(`document.getElementById('search').value='NO_MATCH_FOR_REVIEW_VIEWER_TEST';document.getElementById('search').dispatchEvent(new Event('input',{bubbles:true}))`);
-    assert.equal(await evaluate(`document.querySelectorAll('#files .region-button').length`), 0);
+    assert.equal(await evaluate(`document.querySelectorAll('#files .file-button').length`), 0);
     await evaluate(`document.getElementById('search').value='';document.getElementById('search').dispatchEvent(new Event('input',{bubbles:true}))`);
-    const comparable = await evaluate(`(()=>{const d=JSON.parse(document.getElementById('review-data').textContent);const nodes=new Map(d.view.graph.nodes.map(n=>[n.id,n]));for(const r of d.regions){if(!r.findings.length||r.side!=='after')continue;for(const id of r.metrics){const n=nodes.get(id);if(n?.properties.before_location&&n.properties.observation.before.status==='measured'&&n.properties.observation.after.status==='measured')return{id:r.id,start:n.properties.before_location.start_line};}}return null;})()`);
+    const comparable = await evaluate(`(()=>{const d=JSON.parse(document.getElementById('review-data').textContent);const nodes=new Map(d.view.graph.nodes.map(n=>[n.id,n]));for(const r of d.regions){if(!r.findings.length||r.side!=='after')continue;for(const id of r.metrics){const n=nodes.get(id);if(n?.properties.before_location&&n.properties.observation.before.status==='measured'&&n.properties.observation.after.status==='measured')return{id:r.id,fileKey:r.path+'\\0'+r.change,start:n.properties.before_location.start_line};}}return null;})()`);
     if (comparable) {
-      await evaluate(`Array.from(document.querySelectorAll('#files .region-button')).find(button=>button.dataset.region===${JSON.stringify(comparable.id)}).click();document.querySelector('#slop-selection .source-toolbar button').click()`);
+      await evaluate(`(()=>{const btn=Array.from(document.querySelectorAll('#files .file-button')).find(button=>button.dataset.file===${JSON.stringify(comparable.fileKey)});if(btn)btn.click();const locBtn=Array.from(document.querySelectorAll('#slop-selection .finding .callouts button')).find(b=>b.textContent.startsWith('Locate L'));if(locBtn)locBtn.click();document.querySelector('#slop-selection .source-toolbar button').click();})()`);
       assert.equal(await evaluate(`document.querySelector('#slop-selection .source-line.highlight .line-number').textContent`), String(comparable.start));
       assert(await evaluate(`document.querySelector('#slop-selection .source-caption').textContent.includes('Matched recorded subject') || document.querySelector('#slop-selection .source-caption').textContent.includes('Matched local observation')`));
     }
   }
   await evaluate(`document.getElementById('region-filter').value='all';document.getElementById('region-filter').dispatchEvent(new Event('change',{bubbles:true}))`);
-  assert.equal(await evaluate(`document.querySelectorAll('#files .region-button').length>0`), expected.observations > 0);
+  assert.equal(await evaluate(`document.querySelectorAll('#files .file-button').length>0`), expected.observations > 0);
   await evaluate(`document.getElementById('region-filter').value='concerns';document.getElementById('region-filter').dispatchEvent(new Event('change',{bubbles:true}))`);
    await evaluate(`document.getElementById('tab-conformance').click()`);
    assert(await evaluate(`!document.getElementById('panel-conformance').hidden && document.getElementById('panel-slop').hidden`));
@@ -244,8 +297,8 @@ try {
    if(expected.riskFindings.length) {
      const rendered=await evaluate(`(()=>{
        const d=JSON.parse(document.getElementById('review-data').textContent),numbers=new Set(d.view.graph.findings.filter(f=>f.passes.includes('blast_radius_risk')).map(f=>f.number)),seen=new Set();
-       for(const region of d.regions.filter(region=>region.findings.some(number=>numbers.has(number)))) {
-         const control=Array.from(document.querySelectorAll('#files .region-button')).find(button=>button.dataset.region===region.id);if(!control)continue;control.click();
+       for(const control of Array.from(document.querySelectorAll('#files .file-button'))) {
+         control.click();
           for(const finding of document.querySelectorAll('#risk-selection .finding')) {
             const number=Number(finding.dataset.finding);seen.add(number);
             if(d.review_decision) {
@@ -262,6 +315,28 @@ try {
        return [...seen].sort((a,b)=>a-b);
      })()`);
      assert.deepEqual(rendered,expected.riskFindings.sort((a,b)=>a-b),'Every JSON risk finding must be renderable in HTML, including finding 101 and beyond');
+   }
+   const callFlowClickCheck = await evaluate(`(()=>{
+     const d = JSON.parse(document.getElementById('review-data').textContent);
+     const toggles = document.querySelectorAll('#risk-selection [data-viz="call-flow"] .viz-toggle button');
+     if (toggles.length === 3) { toggles[1].click(); toggles[2].click(); toggles[0].click(); }
+     const changed = d.visuals?.call_flow?.changed || [];
+     if (changed.length < 2) return { skipped: true };
+     const results = [];
+     for (const fn of changed.slice(0, 3)) {
+       const node = document.querySelector('#risk-selection [data-viz="call-flow"] .svg-node[data-node-id="' + CSS.escape(fn.id) + '"]');
+       if (!node) continue;
+       node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+       const bar = document.querySelector('#risk-selection .focus-bar');
+       const diffLines = document.querySelectorAll('#risk-selection [data-view="file-diff"] .diff-line').length;
+       results.push({ id: fn.id, focus: bar?.dataset.focus || null, text: bar?.textContent || '', diffLines });
+     }
+     return { skipped: false, results };
+   })()`);
+   if (!callFlowClickCheck.skipped && callFlowClickCheck.results.length >= 2) {
+     const distinct = new Set(callFlowClickCheck.results.map(r => r.focus).filter(Boolean));
+     assert(distinct.size >= 2, 'Clicking distinct nodes in the changed functions graph must focus distinct methods: ' + JSON.stringify(callFlowClickCheck.results));
+     assert(callFlowClickCheck.results.some(r => r.diffLines > 0), 'File diff must render unified diff lines for modified/added files: ' + JSON.stringify(callFlowClickCheck.results));
    }
   await page('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
   await page('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 });
@@ -314,6 +389,12 @@ try {
    fixture.audit_cards[0].title = hostile;
    const scoped=fixture.view.view_comparison?.conformance || fixture.view.view_snapshot?.conformance;
    if(scoped?.intents?.length){scoped.intents[0].title=hostile;scoped.intents[0].human_key=hostile;}
+   if(fixture.visuals?.treemap?.tiles?.length){fixture.visuals.treemap.tiles[0].label=hostile;fixture.visuals.treemap.tiles[0].component=hostile;}
+   if(fixture.visuals?.verify_items?.length){fixture.visuals.verify_items[0].title=hostile;fixture.visuals.verify_items[0].detail=hostile;}
+   if(fixture.visuals?.call_flow?.changed?.length){fixture.visuals.call_flow.changed[0].label=hostile;}
+   if(fixture.visuals?.conformance_trace?.intents?.length){fixture.visuals.conformance_trace.intents[0].title=hostile;fixture.visuals.conformance_trace.intents[0].description=hostile;}
+   if(fixture.visuals?.collision_radar?.pairs?.length){fixture.visuals.collision_radar.headline=hostile;if(fixture.visuals.collision_radar.pairs[0].evidence.length)fixture.visuals.collision_radar.pairs[0].evidence[0].detail=hostile;}
+   if(fixture.visuals?.hero){fixture.visuals.hero.unsupported_languages={files_count:1,extensions:[hostile],sample_paths:[hostile],omitted_paths:0};}
   const reportText = gunzipSync(Buffer.from(fixture.report_archive.data,'base64')).toString('utf8');
   fixture.report_archive.data = gzipSync(reportText.slice(0,-1) + ',"precision_probe":18446744073709551615}',{level:1}).toString('base64');
   const encoded = JSON.stringify(fixture).replace(/[<>&\u2028\u2029]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));

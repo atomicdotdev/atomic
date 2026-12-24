@@ -1,6 +1,67 @@
 use crate::{relationships::SourceGraph, ParserRegistry, Reference};
 
 #[test]
+fn module_arrow_functions_own_calls_and_can_be_called() {
+    let mut parser = ParserRegistry::new();
+    let files = [
+        ("load.mjs", "export const load = value => value;"),
+        ("screen.jsx", "import { load } from './load.mjs';\nconst Badge = ({ value }) => <span>{value}</span>;\nexport const Screen = () => <Badge value={load(1)} />;"),
+    ];
+    let analyzed: Vec<_> = files
+        .iter()
+        .map(|(path, source)| parser.analyze_source(path, source).unwrap())
+        .collect();
+    let graph = SourceGraph::new(analyzed, files.map(|(path, _)| path.to_owned()), true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 2);
+    assert!(calls
+        .iter()
+        .all(|call| call.call.caller == "screen.jsx#Screen"));
+    assert!(calls
+        .iter()
+        .any(|call| call.symbol.id == "screen.jsx#Badge"));
+    let load = calls
+        .iter()
+        .find(|call| call.symbol.id == "load.mjs#load")
+        .unwrap();
+    assert!(load.symbol.arity_known);
+    assert_eq!((load.expected_min, load.expected_max), (1, Some(1)));
+}
+
+#[test]
+fn javascript_closure_bindings_only_shadow_in_their_lexical_scope() {
+    let source = "function load() { return 1; }\nexport function run() {\n  return () => {\n    if (true) { const load = () => 2; load(); }\n    return load();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("scope.mjs", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["scope.mjs".into()], true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].symbol.id, "scope.mjs#load");
+    assert_eq!(calls[0].call.location.start_line, 5);
+}
+
+#[test]
+fn javascript_callback_var_shadows_outside_its_block() {
+    let source = "function load() { return 1; }\nexport function run() {\n  return () => {\n    if (true) { var load = () => 2; }\n    return load();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("scope.mjs", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["scope.mjs".into()], true);
+    assert!(graph.bind_calls(None).is_empty());
+}
+
+#[test]
+fn typescript_receiver_type_is_used_only_when_its_binding_is_visible() {
+    let source = "class Client { send() {} }\nexport function run(client: Client) {\n  return () => {\n    { const client = { send() {} }; client.send(); }\n    client.send();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("client.ts", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["client.ts".into()], true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].symbol.id, "client.ts#Client::send");
+    assert_eq!(calls[0].call.location.start_line, 5);
+}
+
+#[test]
 fn rust_module_candidates_use_repository_separators_on_every_host() {
     use crate::relationships::module_candidates;
     assert_eq!(
@@ -10,6 +71,26 @@ fn rust_module_candidates_use_repository_separators_on_every_host() {
     assert_eq!(
         module_candidates("src/service.rs", &["inner".into()]),
         ["src/service/inner.rs", "src/service/inner/mod.rs",]
+    );
+}
+
+#[test]
+fn rust_context_paths_find_module_roots_and_imports_in_repository_inventory() {
+    use crate::relationships::context_paths;
+    use std::collections::BTreeSet;
+
+    let file = ParserRegistry::new()
+        .analyze_source(
+            "src/cli.rs",
+            "use crate::api::fetch as load;\nfn run() { load(); }",
+        )
+        .unwrap();
+    let inventory = ["src/lib.rs", "src/api.rs", "src/cli.rs", "src/unrelated.rs"]
+        .map(str::to_owned)
+        .into();
+    assert_eq!(
+        context_paths(&file, &inventory),
+        BTreeSet::from(["src/api.rs".into(), "src/lib.rs".into()]),
     );
 }
 
@@ -208,6 +289,144 @@ fn custom_visibility_remains_explicit_context_not_a_guessed_access_failure() {
         .any(|module| module.visibility.as_deref() == Some("pub(in crate)")));
     let graph = SourceGraph::new(vec![file], ["lib.rs".into()], true);
     assert!(graph.bind_calls(None).is_empty());
+}
+
+#[test]
+fn javascript_esm_imports_functions_and_direct_calls_bind_across_mjs_js_cjs_and_jsx() {
+    let mut parser = ParserRegistry::new();
+    let files = [
+        (
+            "src/tracks.mjs",
+            "export function schedule(line, stop = 0) { return line + stop; }\nexport const tag = name => name;\n",
+        ),
+        (
+            "src/dispatch.mjs",
+            "import { schedule as plan } from './tracks.mjs';\nexport function run(line) { return plan(line, 1); }\nclass Controller { emit(x) { return x; } dispatch(v) { return this.emit(v); } }\n",
+        ),
+        (
+            "src/legacy.cjs",
+            "function compute(a, b) { return a + b; }\nfunction runCjs() { return compute(1, 2); }\n",
+        ),
+        (
+            "src/view.jsx",
+            "import { schedule } from './tracks.mjs';\nexport function Board() { return <div>{schedule(1)}</div>; }\n",
+        ),
+    ];
+    let analyzed: Vec<_> = files
+        .iter()
+        .map(|(path, source)| parser.analyze_source(path, source).unwrap())
+        .collect();
+    let graph = SourceGraph::new(
+        analyzed,
+        files.iter().map(|(path, _)| (*path).to_owned()),
+        true,
+    );
+    let calls = graph.bind_calls(None);
+    let bindings: std::collections::BTreeSet<_> = calls
+        .iter()
+        .map(|call| (call.call.caller.as_str(), call.symbol.id.as_str()))
+        .collect();
+    assert_eq!(
+        bindings,
+        std::collections::BTreeSet::from([
+            ("src/dispatch.mjs#run", "src/tracks.mjs#schedule"),
+            (
+                "src/dispatch.mjs#Controller::dispatch",
+                "src/dispatch.mjs#Controller::emit"
+            ),
+            ("src/legacy.cjs#runCjs", "src/legacy.cjs#compute"),
+            ("src/view.jsx#Board", "src/tracks.mjs#schedule"),
+        ])
+    );
+    assert!(calls.iter().all(|call| call.present && call.accessible));
+    let refs = parser.extract_references(files[1].0, files[1].1);
+    assert!(refs.iter().any(|reference| reference
+        .call
+        .as_ref()
+        .is_some_and(|call| call.target == "plan" && call.caller == "src/dispatch.mjs#run")));
+}
+
+#[test]
+fn typescript_mixed_inline_type_and_value_imports_preserve_value_bindings() {
+    let mut parser = ParserRegistry::new();
+    let files = [
+        (
+            "src/puzzle.ts",
+            "export type Tile = { kind: string };\nexport function createInitialBoard() { return []; }\nexport function placePiece(x: number) { return x; }\n",
+        ),
+        (
+            "src/App.tsx",
+            "import { type Tile, createInitialBoard, placePiece } from './puzzle';\nimport type { Tile as OnlyType } from './puzzle';\nexport function Game() {\n  const init = () => createInitialBoard();\n  return placePiece(init().length);\n}\n",
+        ),
+    ];
+    let analyzed: Vec<_> = files
+        .iter()
+        .map(|(path, source)| parser.analyze_source(path, source).unwrap())
+        .collect();
+    let app_imports: Vec<_> = analyzed[1]
+        .imports
+        .iter()
+        .map(|i| i.local.as_str())
+        .collect();
+    assert_eq!(app_imports, vec!["createInitialBoard", "placePiece"]);
+    let graph = SourceGraph::new(
+        analyzed,
+        files.iter().map(|(path, _)| (*path).to_owned()),
+        true,
+    );
+    let calls = graph.bind_calls(None);
+    let bindings: std::collections::BTreeSet<_> = calls
+        .iter()
+        .map(|call| (call.call.caller.as_str(), call.symbol.id.as_str()))
+        .collect();
+    assert_eq!(
+        bindings,
+        std::collections::BTreeSet::from([
+            ("src/App.tsx#Game", "src/puzzle.ts#createInitialBoard"),
+            ("src/App.tsx#Game", "src/puzzle.ts#placePiece"),
+        ])
+    );
+}
+
+#[test]
+fn react_tsx_arrow_callbacks_and_jsx_component_tags_bind_without_shadowed_false_positives() {
+    let mut parser = ParserRegistry::new();
+    let files = [
+        (
+            "src/puzzle.ts",
+            "export function createInitialBoard() { return []; }\nexport function countPlacedPieces(b: number[]) { return b.length; }\n",
+        ),
+        (
+            "src/App.tsx",
+            "import { createInitialBoard, countPlacedPieces } from './puzzle';\nfunction TrackPieces(props: { count: number }) { return <div>{props.count}</div>; }\nexport function Game() {\n  const init = () => createInitialBoard();\n  const shadowed = (createInitialBoard: () => void) => createInitialBoard();\n  const placed = (() => countPlacedPieces(init()))();\n  return <TrackPieces count={placed} />;\n}\n",
+        ),
+    ];
+    let analyzed: Vec<_> = files
+        .iter()
+        .map(|(path, source)| parser.analyze_source(path, source).unwrap())
+        .collect();
+    let graph = SourceGraph::new(
+        analyzed,
+        files.iter().map(|(path, _)| (*path).to_owned()),
+        true,
+    );
+    let calls = graph.bind_calls(None);
+    let bindings: Vec<_> = calls
+        .iter()
+        .map(|call| (call.call.caller.as_str(), call.symbol.id.as_str()))
+        .collect();
+    assert_eq!(
+        bindings
+            .iter()
+            .filter(|&&(caller, callee)| {
+                caller == "src/App.tsx#Game" && callee == "src/puzzle.ts#createInitialBoard"
+            })
+            .count(),
+        1,
+        "only the unshadowed arrow callback call should bind, not the shadowed param call: {bindings:?}"
+    );
+    assert!(bindings.contains(&("src/App.tsx#Game", "src/puzzle.ts#countPlacedPieces")));
+    assert!(bindings.contains(&("src/App.tsx#Game", "src/App.tsx#TrackPieces")));
 }
 
 #[test]

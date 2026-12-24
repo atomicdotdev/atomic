@@ -41,6 +41,12 @@ pub struct SourceGraph {
     complete: bool,
 }
 
+fn repository_path(path: &Path) -> String {
+    // Source inventories use repository-relative '/' paths on every host.
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 pub fn module_candidates(file: &str, scope: &[String]) -> Vec<String> {
     let path = Path::new(file);
     let mut base = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
@@ -53,13 +59,9 @@ pub fn module_candidates(file: &str, scope: &[String]) -> Vec<String> {
     for name in scope {
         base.push(name);
     }
-    // Source inventories use repository-relative '/' paths on every host.
     [base.with_extension("rs"), base.join("mod.rs")]
         .into_iter()
-        .map(|path| {
-            path.to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/")
-        })
+        .map(|path| repository_path(&path))
         .collect()
 }
 
@@ -110,7 +112,7 @@ pub fn context_paths(file: &SourceAnalysis, paths: &BTreeSet<String>) -> BTreeSe
                 directory.join("mod.rs"),
                 directory.with_extension("rs"),
             ] {
-                let candidate = candidate.to_string_lossy().into_owned();
+                let candidate = repository_path(&candidate);
                 if paths.contains(&candidate) {
                     result.insert(candidate);
                 }
@@ -169,7 +171,7 @@ pub fn context_paths(file: &SourceAnalysis, paths: &BTreeSet<String>) -> BTreeSe
                 module.push(part);
             }
             for candidate in [module.with_extension("rs"), module.join("mod.rs")] {
-                let candidate = candidate.to_string_lossy().into_owned();
+                let candidate = repository_path(&candidate);
                 if paths.contains(&candidate) {
                     result.insert(candidate);
                 }
@@ -381,7 +383,11 @@ impl SourceGraph {
         let caller = self.symbol(&call.caller, None)?;
         if !matches!(
             file.language,
-            Language::Rust | Language::TypeScript | Language::Tsx
+            Language::Rust
+                | Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Jsx
         ) && (call.receiver.is_some() || caller.owner.is_some())
         {
             return None;
