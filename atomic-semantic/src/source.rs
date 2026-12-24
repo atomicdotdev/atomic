@@ -162,6 +162,78 @@ fn enclosing_callable(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+fn enclosing_callable_with_closure_shadows<'a>(
+    mut node: Node<'a>,
+    source: &str,
+) -> Option<(Node<'a>, BTreeSet<String>)> {
+    let mut closure_shadows = BTreeSet::new();
+    while let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "closure_expression"
+                | "arrow_function"
+                | "lambda_expression"
+                | "lambda"
+                | "lambda_literal"
+        ) {
+            if let Some(params) = parent
+                .child_by_field_name("parameters")
+                .or_else(|| parent.child_by_field_name("parameter"))
+            {
+                binding_names(params, source, &mut closure_shadows);
+            }
+            if let Some(body) = parent.child_by_field_name("body") {
+                let mut stack = vec![body];
+                while let Some(item) = stack.pop() {
+                    if item.id() != body.id()
+                        && (callable(item)
+                            || matches!(
+                                item.kind(),
+                                "closure_expression"
+                                    | "arrow_function"
+                                    | "lambda_expression"
+                                    | "lambda"
+                                    | "lambda_literal"
+                            ))
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        item.kind(),
+                        "let_declaration"
+                            | "variable_declarator"
+                            | "assignment"
+                            | "augmented_assignment"
+                            | "assignment_expression"
+                            | "augmented_assignment_expression"
+                            | "for_expression"
+                            | "for_in_statement"
+                            | "catch_clause"
+                            | "let_condition"
+                    ) {
+                        if let Some(pattern) = item
+                            .child_by_field_name("pattern")
+                            .or_else(|| item.child_by_field_name("name"))
+                            .or_else(|| item.child_by_field_name("left"))
+                            .or_else(|| item.child_by_field_name("parameter"))
+                        {
+                            binding_names(pattern, source, &mut closure_shadows);
+                        }
+                    }
+                    stack.extend(children(item));
+                }
+            }
+            node = parent;
+            continue;
+        }
+        if callable(parent) {
+            return Some((parent, closure_shadows));
+        }
+        node = parent;
+    }
+    None
+}
+
 fn lexical_container(mut node: Node<'_>) -> Node<'_> {
     while let Some(parent) = node.parent() {
         if matches!(
@@ -500,7 +572,11 @@ impl SourceAnalysis {
             let mut arity_known = parameters.is_some()
                 && matches!(
                     language,
-                    Language::Rust | Language::TypeScript | Language::Tsx
+                    Language::Rust
+                        | Language::TypeScript
+                        | Language::Tsx
+                        | Language::JavaScript
+                        | Language::Jsx
                 );
             if node.kind() == "method_definition" {
                 let mut cursor = node.walk();
@@ -679,10 +755,14 @@ impl SourceAnalysis {
         for node in &nodes {
             match node.kind() {
                 "call_expression" | "call" | "method_invocation" => {
-                    let caller_index = if let Some(index) = enclosing_callable(*node)
-                        .and_then(|node| symbol_nodes.get(&node.id()))
-                        .copied()
+                    let mut closure_shadows = BTreeSet::new();
+                    let caller_index = if let Some((owner_node, shadows)) =
+                        enclosing_callable_with_closure_shadows(*node, source)
                     {
+                        let Some(&index) = symbol_nodes.get(&owner_node.id()) else {
+                            continue;
+                        };
+                        closure_shadows = shadows;
                         index
                     } else {
                         let mut parent = node.parent();
@@ -790,6 +870,12 @@ impl SourceAnalysis {
                         },
                     )
                     .unwrap_or_default();
+                    if target
+                        .first()
+                        .is_some_and(|head| closure_shadows.contains(head))
+                    {
+                        continue;
+                    }
                     let arguments = node.child_by_field_name("arguments").and_then(|arguments| {
                         let args: Vec<_> = children(arguments)
                             .into_iter()
@@ -811,6 +897,48 @@ impl SourceAnalysis {
                         column: node.start_position().column as u32,
                     });
                 }
+                "jsx_self_closing_element" | "jsx_opening_element"
+                    if matches!(language, Language::Tsx | Language::Jsx) =>
+                {
+                    let Some(name_node) = node.child_by_field_name("name") else {
+                        continue;
+                    };
+                    if name_node.kind() != "identifier" {
+                        continue;
+                    }
+                    let name = text(name_node, source);
+                    if !name
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_uppercase())
+                    {
+                        continue;
+                    }
+                    let Some((owner_node, closure_shadows)) =
+                        enclosing_callable_with_closure_shadows(*node, source)
+                    else {
+                        continue;
+                    };
+                    let Some(&caller_index) = symbol_nodes.get(&owner_node.id()) else {
+                        continue;
+                    };
+                    if closure_shadows.contains(name) {
+                        continue;
+                    }
+                    let caller = &result.symbols[caller_index];
+                    result.calls.push(CallSite {
+                        caller: caller.id.clone(),
+                        scope: caller.scope.clone(),
+                        expression: name.to_owned(),
+                        target: vec![name.to_owned()],
+                        receiver: None,
+                        arguments: None,
+                        location: span(*node, path),
+                        tokens: tokens(*node, source, None, false),
+                        start_byte: node.start_byte(),
+                        column: node.start_position().column as u32,
+                    });
+                }
                 "use_declaration" => {
                     if let Some(argument) = node.child_by_field_name("argument") {
                         rust_import(
@@ -824,9 +952,12 @@ impl SourceAnalysis {
                 }
                 "import_statement" => {
                     let (scope, _) = scope(*node, source);
-                    if tokens(*node, source, None, false)
-                        .iter()
-                        .any(|token| token == "type")
+                    // Skip statement-level `import type ...` / `import typeof ...`,
+                    // but do NOT drop value specifiers in mixed `import { type Foo, bar } from './mod'`.
+                    let mut stmt_cursor = node.walk();
+                    if node
+                        .children(&mut stmt_cursor)
+                        .any(|child| matches!(child.kind(), "type" | "typeof"))
                     {
                         continue;
                     }
@@ -843,6 +974,13 @@ impl SourceAnalysis {
                         item.start_byte() >= node.start_byte() && item.end_byte() <= node.end_byte()
                     }) {
                         if item.kind() == "import_specifier" {
+                            let mut spec_cursor = item.walk();
+                            if item
+                                .children(&mut spec_cursor)
+                                .any(|child| matches!(child.kind(), "type" | "typeof"))
+                            {
+                                continue;
+                            }
                             if let Some(name) = item.child_by_field_name("name") {
                                 result.imports.push(ImportBinding {
                                     scope: scope.clone(),

@@ -139,6 +139,34 @@ fn joint_manageability_reuses_all_registered_language_conventions() {
             "}\n",
         ),
         (
+            "app.js",
+            "function large(x) {\n",
+            "if(x===0){work();}\n",
+            "work();\n",
+            "}\n",
+        ),
+        (
+            "app.mjs",
+            "export const large = (x) => {\n",
+            "if(x===0){work();}\n",
+            "work();\n",
+            "};\n",
+        ),
+        (
+            "app.cjs",
+            "function large(x) {\n",
+            "if(x===0){work();}\n",
+            "work();\n",
+            "}\n",
+        ),
+        (
+            "app.jsx",
+            "export function large(x) {\n",
+            "if(x===0){work();}\n",
+            "work();\n",
+            "}\n",
+        ),
+        (
             "app.py",
             "def large(x):\n",
             "    if x == 0:\n        work()\n",
@@ -229,21 +257,23 @@ fn safety_justifications_and_narrow_suppressions_are_not_blanket_bypasses() {
 
 #[test]
 fn typescript_audits_execute_and_exclude_shadowed_promise() {
-    for (rule, source) in [
-        (
-            Rule::FailureMasking,
-            "function f() { try { work(); } catch(e) { return true; } }",
-        ),
-        (
-            Rule::DuplicatedBehavior,
-            "function f(b:boolean) { if(b) { work(1); } else { work(1); } }",
-        ),
-        (
-            Rule::AsyncResourceSafety,
-            "const result = new Promise(async (resolve,reject) => { await work(); resolve(1); });",
-        ),
-    ] {
-        assert!(rules("app.ts", source).contains(&rule), "{rule:?}");
+    for path in ["app.ts", "app.js", "app.mjs", "app.cjs", "app.jsx"] {
+        for (rule, source) in [
+            (
+                Rule::FailureMasking,
+                "function f() { try { work(); } catch(e) { return true; } }",
+            ),
+            (
+                Rule::DuplicatedBehavior,
+                "function f(b) { if(b) { work(1); } else { work(1); } }",
+            ),
+            (
+                Rule::AsyncResourceSafety,
+                "const result = new Promise(async (resolve,reject) => { await work(); resolve(1); });",
+            ),
+        ] {
+            assert!(rules(path, source).contains(&rule), "{path}: {rule:?}");
+        }
     }
     assert!(!rules(
         "app.ts",

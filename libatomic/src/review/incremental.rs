@@ -2109,7 +2109,7 @@ mod tests {
         )
         .unwrap();
         let (repo, before) = readonly_snapshot(repo);
-        let archive_only = "selected patch archive probe ".repeat(20_000);
+        let archive_only = "selected patch archive probe ".repeat(30_000);
         report.changes[0].recorded_patch["archive_only_probe"] =
             json!({"payload":&archive_only,"id":u64::MAX});
         let html = super::super::html::render(&repo, &report).unwrap();
@@ -2579,7 +2579,7 @@ fn large(x:i32) {
             ("package.json", "{}\n"),
             ("package-lock.json", "{}\n"),
             ("tsconfig.json", "{}\n"),
-            ("test/cli.test.mjs", "console.log('test');\n"),
+            ("test/cli.test.rb", "puts 'test'\n"),
         ] {
             let absolute = repo.root().join(path);
             std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
@@ -2616,7 +2616,7 @@ fn large(x:i32) {
             1
         );
         assert!(text.contains("5 path(s), 50 observation(s)"));
-        assert!(text.contains("test/cli.test.mjs"));
+        assert!(text.contains("test/cli.test.rb"));
         assert!(text.contains("Metric changes (subject counts, not findings)"));
         assert!(text.contains("Risk: Medium") && text.contains("Declared public surface"));
         let duplication_row = text
@@ -2670,6 +2670,97 @@ fn large(x:i32) {
             .iter()
             .all(|check| check.status == CheckStatus::Skipped
                 && check.detail.contains("Unsupported language")));
+    }
+
+    #[test]
+    fn html_review_lights_up_mjs_and_badges_unregistered_code_languages() {
+        let (_dir, repo) = fixture();
+        let wc = repo.require_working_copy_id().unwrap();
+        let tracks_path = repo.root().join("src/tracks.mjs");
+        std::fs::create_dir_all(tracks_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tracks_path,
+            "export function schedule(line) { return line + 1; }\nexport const tag = x => x;\n",
+        )
+        .unwrap();
+        repo.add(wc, "src/tracks.mjs", TrackingOptions::default())
+            .unwrap();
+        let mjs_hash = record_path(
+            &repo,
+            "src/dispatch.mjs",
+            "import { schedule } from './tracks.mjs';\nexport function run(line) { return schedule(line); }\n",
+        );
+        let mjs_report = inspect(
+            &repo,
+            IncrementalArgs {
+                change: Some(mjs_hash.to_base32()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mjs_html = super::super::html::render(&repo, &mjs_report).unwrap();
+        let mjs_doc: serde_json::Value = serde_json::from_str(
+            mjs_html
+                .split("id=\"review-data\"")
+                .nth(1)
+                .unwrap()
+                .split_once('>')
+                .unwrap()
+                .1
+                .split("</script>")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(mjs_doc["visuals"]["hero"]
+            .get("unsupported_languages")
+            .is_none());
+        assert!(
+            !mjs_doc["visuals"]["call_flow"]["changed"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "mjs functions should populate call_flow"
+        );
+        assert!(
+            !mjs_doc["visuals"]["metric_deltas"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "mjs files should populate metric_deltas"
+        );
+
+        let rb_hash = record_path(&repo, "src/worker.rb", "def run(x)\n  x + 1\nend\n");
+        let rb_report = inspect(
+            &repo,
+            IncrementalArgs {
+                change: Some(rb_hash.to_base32()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rb_html = super::super::html::render(&repo, &rb_report).unwrap();
+        let rb_doc: serde_json::Value = serde_json::from_str(
+            rb_html
+                .split("id=\"review-data\"")
+                .nth(1)
+                .unwrap()
+                .split_once('>')
+                .unwrap()
+                .1
+                .split("</script>")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let unsupported = &rb_doc["visuals"]["hero"]["unsupported_languages"];
+        assert_eq!(unsupported["files_count"], 1);
+        assert_eq!(unsupported["extensions"], serde_json::json!([".rb"]));
+        assert_eq!(
+            unsupported["sample_paths"],
+            serde_json::json!(["src/worker.rb"])
+        );
+        assert!(rb_html.contains("data-badge") || rb_html.contains("unsupported-language"));
     }
 
     #[test]

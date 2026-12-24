@@ -241,12 +241,12 @@ fn renewal_retains_history_and_cannot_suppress_a_different_scope() {
             &f.review,
             IntentUpdateOptions {
                 title: Some("renewed exact review".into()),
-                status: Some("done".into()),
                 force: true,
                 ..Default::default()
             },
         )
         .unwrap();
+    mark_fixture_done(&f.repo, &f.review);
     sign_intent(&f.repo, &f.review, &f.reviewer, &f.reviewer_key);
     let mut renewed = f.signed();
     renewed.supersedes = vec![old.artifact_hash()];

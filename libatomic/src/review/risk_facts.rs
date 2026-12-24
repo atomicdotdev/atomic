@@ -11,12 +11,6 @@ use atomic_canonical::review_graph::GraphNode;
 
 fn code(path: &str) -> bool {
     atomic_semantic::is_supported(path)
-        || matches!(
-            std::path::Path::new(path)
-                .extension()
-                .and_then(|ext| ext.to_str()),
-            Some("js" | "jsx" | "mjs" | "cjs")
-        )
 }
 
 fn reference(evidence: &mut BTreeMap<String, BTreeSet<String>>, dimension: &str, value: String) {

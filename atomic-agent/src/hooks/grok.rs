@@ -300,6 +300,15 @@ impl AgentHook for GrokHook {
         ]
     }
 
+    fn turn_context_stdout(
+        &self,
+        hook_type: HookType,
+        _session_id: &str,
+        context: &str,
+    ) -> Option<String> {
+        super::claude_compatible_turn_context_stdout(hook_type, context)
+    }
+
     fn repo_root_hints(&self, event: &TurnEvent) -> Option<Vec<PathBuf>> {
         let raw = event.raw_json.as_ref()?;
         let mut paths = Vec::new();

@@ -36,6 +36,10 @@ fn all_ten_metrics_have_automatic_results_across_registered_languages() {
         ("lib.rs", "use std::fs;\npub fn work(x: i32) -> i32 { if x > 0 { x } else { 0 } }", false),
         ("app.ts", "import { x } from './dep';\nexport class C { run(x: number) { if (x > 0) { return x; } return 0; } }", true),
         ("app.tsx", "import { x } from './dep';\nexport class C { run(x: number) { if (x > 0) { return <div />; } return null; } }", true),
+        ("app.js", "import { x } from './dep.js';\nexport class C { run(x) { if (x > 0) { return x; } return 0; } }", true),
+        ("app.mjs", "import { x } from './dep.mjs';\nexport class C { run(x) { if (x > 0) { return x; } return 0; } }", true),
+        ("app.cjs", "class C { run(x) { if (x > 0) { return x; } return 0; } }", true),
+        ("app.jsx", "import { x } from './dep.jsx';\nexport class C { run(x) { if (x > 0) { return <div />; } return null; } }", true),
         ("app.py", "from pathlib import Path\nclass C:\n    def run(self, x):\n        if x > 0:\n            return x\n        return 0\n", true),
         ("C.java", "import java.util.List;\npublic class C { public int run(int x) { if (x > 0) { return x; } return 0; } }", true),
         ("app.go", "package p\nimport \"fmt\"\nfunc Work(x int) int { if x > 0 { return x }; return 0 }", false),
@@ -537,6 +541,94 @@ fn branch_and_nesting_conventions_cover_chains_switches_matches_and_expressions(
 }
 
 #[test]
+fn javascript_esm_functions_arrows_and_commonjs_exports_follow_extraction_conventions() {
+    let mjs = r#"
+import { loadTrack } from './tracks.mjs';
+import { formatTrack } from './tracks.mjs';
+export { renderMap } from './map.mjs';
+
+export function buildRoute(origin, destination = 'central') {
+    if (origin && destination) {
+        return loadTrack(origin, destination);
+    }
+    return null;
+}
+
+export const formatStep = step => (step ? formatTrack(step) : '');
+const helper = (a, b) => a + b;
+"#;
+    let result = run(vec![added("src/route.mjs", mjs)]);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        value(&result, Metric::DependencyFanOut, "src/route.mjs"),
+        measured(2)
+    );
+    assert_eq!(
+        value(&result, Metric::PublicSurface, "src/route.mjs"),
+        measured(3)
+    );
+    assert_eq!(
+        value(&result, Metric::ParameterCount, "function:buildRoute:1"),
+        measured(2)
+    );
+    assert_eq!(
+        value(
+            &result,
+            Metric::CyclomaticComplexity,
+            "function:buildRoute:1"
+        ),
+        measured(3)
+    );
+    assert_eq!(
+        value(&result, Metric::ParameterCount, "function:formatStep:1"),
+        measured(1)
+    );
+    assert_eq!(
+        value(
+            &result,
+            Metric::CyclomaticComplexity,
+            "function:formatStep:1"
+        ),
+        measured(2)
+    );
+    assert_eq!(
+        value(&result, Metric::ParameterCount, "function:helper:1"),
+        measured(2)
+    );
+
+    let cjs = "function run(x) { return x + 1; }\nmodule.exports = { run };\n";
+    let cjs_result = run(vec![added("src/legacy.cjs", cjs)]);
+    assert_eq!(
+        value(&cjs_result, Metric::ParameterCount, "function:run:1"),
+        measured(1)
+    );
+    assert!(matches!(
+        value(&cjs_result, Metric::PublicSurface, "src/legacy.cjs"),
+        Measurement::Unavailable { .. }
+    ));
+
+    let jsx = "import { Badge } from './Badge.jsx';\nexport const Card = ({ title }) => <section><Badge text={title} /></section>;\n";
+    let jsx_result = run(vec![added("src/Card.jsx", jsx)]);
+    assert!(
+        jsx_result.diagnostics.is_empty(),
+        "{:?}",
+        jsx_result.diagnostics
+    );
+    assert_eq!(
+        value(&jsx_result, Metric::DependencyFanOut, "src/Card.jsx"),
+        measured(1)
+    );
+    assert_eq!(
+        value(&jsx_result, Metric::PublicSurface, "src/Card.jsx"),
+        measured(1)
+    );
+    assert_eq!(
+        value(&jsx_result, Metric::ParameterCount, "function:Card:1"),
+        measured(1)
+    );
+}
+
+#[test]
 fn real_extractor_source_runs_without_repository_materialization() {
     let source = include_str!("languages.rs");
     let start = std::time::Instant::now();
@@ -554,5 +646,20 @@ fn real_extractor_source_runs_without_repository_materialization() {
         "metric extraction over real source: {} observations in {:?}",
         result.metrics.len(),
         start.elapsed()
+    );
+}
+
+#[test]
+fn jsx_in_a_plain_js_file_is_measured_like_a_jsx_file() {
+    let source = "import { Badge } from './Badge.js';\nexport const Card = ({ title }) => <section><Badge text={title} /></section>;\n";
+    let result = run(vec![added("src/Card.js", source)]);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        value(&result, Metric::DependencyFanOut, "src/Card.js"),
+        measured(1)
+    );
+    assert_eq!(
+        value(&result, Metric::PublicSurface, "src/Card.js"),
+        measured(1)
     );
 }

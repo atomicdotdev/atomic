@@ -803,7 +803,7 @@ pub(crate) fn vendor_from_agent_name(agent_name: &str) -> &'static str {
         "claude-code" => "anthropic",
         "cline" => "unknown", // Cline supports multiple providers; real vendor comes from hook payload
         "copilot" => "github",
-        "cursor" => "anthropic",
+        "cursor" => "unknown", // Cursor supports multiple providers; real vendor is inferred from model
         "gemini-cli" => "google",
         "agy" => "google",
         "codex" => "openai",

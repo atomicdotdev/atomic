@@ -910,12 +910,33 @@ impl Repository {
         changes: &[VaultFileChange],
     ) -> Result<Vec<String>, RepositoryError> {
         let mut updated_paths = Vec::new();
+        // Intents the unsigned-done guard refused. Each is left as the vault
+        // last accepted it; the rest of the working copy still syncs, and the
+        // refusals are returned together once it has.
+        let mut refused: Vec<String> = Vec::new();
 
-        for change in changes {
+        // Apply non-intent entries (including review approval artifacts) before
+        // intent entries so clone/bootstrap deflations see signed approvals
+        // before validating any `status: done` intent.
+        let mut ordered: Vec<&VaultFileChange> = changes.iter().collect();
+        ordered.sort_by_key(|change| infer_entry_type(&change.path) == VaultEntryType::Intent);
+
+        for change in ordered {
             match change.change_type {
                 VaultChangeType::New | VaultChangeType::Modified => {
                     // Infer entry type from path
                     let entry_type = infer_entry_type(&change.path);
+
+                    if entry_type == VaultEntryType::Intent {
+                        match self.guard_sync_unsigned_done_intent(change) {
+                            Ok(()) => {}
+                            Err(RepositoryError::InvalidOperation { message }) => {
+                                refused.push(message);
+                                continue;
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
 
                     // T5b record-time grant-lapse (gap #2): a raw on-disk
                     // substance edit to a `done` Draft intent reaches the vault
@@ -970,6 +991,11 @@ impl Repository {
 
         self.vault_reembed_changed_kinds(changes);
 
+        if !refused.is_empty() {
+            return Err(RepositoryError::InvalidOperation {
+                message: refused.join("\n"),
+            });
+        }
         Ok(updated_paths)
     }
 
@@ -998,6 +1024,46 @@ impl Repository {
                 Err(e) => log::warn!("Failed to re-embed kind {kind}: {e}"),
             }
         }
+    }
+
+    /// Reject manual on-disk frontmatter edits that transition a review intent
+    /// or a source intent under an active review workflow into `status: done`
+    /// without a matching verified signed review approval.
+    fn guard_sync_unsigned_done_intent(
+        &self,
+        change: &VaultFileChange,
+    ) -> Result<(), RepositoryError> {
+        let new_fm: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&change.frontmatter_json).unwrap_or_default();
+        if new_fm.get("status").and_then(|v| v.as_str()) != Some("done") {
+            return Ok(());
+        }
+        let prior_status = if matches!(change.change_type, VaultChangeType::Modified) {
+            self.vault_retrieve(&change.path)
+                .ok()
+                .flatten()
+                .and_then(|entry| {
+                    serde_json::from_str::<serde_json::Value>(&entry.frontmatter_json)
+                        .ok()
+                        .and_then(|fm| fm.get("status").and_then(|v| v.as_str()).map(str::to_owned))
+                })
+        } else {
+            None
+        };
+        if prior_status.as_deref() == Some("done") {
+            // Already `done` prior to this sync (handled by T5b lapse if substance drifted).
+            return Ok(());
+        }
+        let intent_key = new_fm
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&change.path);
+        let kind = new_fm
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("feature");
+        let body = String::from_utf8_lossy(&change.content).into_owned();
+        self.guard_done_without_signed_review(intent_key, kind, &new_fm, &body)
     }
 
     /// Record-time T5b grant-lapse for an intent deflated from disk (gap #2).

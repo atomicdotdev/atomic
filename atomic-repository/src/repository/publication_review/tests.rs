@@ -32,6 +32,30 @@ struct Fixture {
     review: String,
 }
 
+pub(super) fn mark_fixture_done(repo: &Repository, id: &str) {
+    // Synthetic SHACL publication-review fixtures pre-sign intents directly;
+    // update status in storage without relaxing the production guard on
+    // `vault_intent_update`.
+    use atomic_core::pristine::{MutTxnT, VaultMutTxnT, VaultTxnT};
+    let key = repo.resolve_intent_key(id).unwrap();
+    let path = repo.vault_intent_path(&key).unwrap().unwrap();
+    let mut entry = repo.vault_retrieve(&path).unwrap().unwrap();
+    let mut fm: serde_json::Value = serde_json::from_str(&entry.frontmatter_json).unwrap();
+    fm["status"] = json!("done");
+    entry.frontmatter_json = serde_json::to_string(&fm).unwrap();
+    {
+        let mut txn = repo.pristine.write_txn().unwrap();
+        txn.put_vault_entry(&path, &entry).unwrap();
+        let mut manifest = txn.get_vault_manifest().unwrap();
+        if let Some(summary) = manifest.intents.get_mut(&key) {
+            summary.status = "done".into();
+        }
+        txn.put_vault_manifest(&manifest).unwrap();
+        txn.commit().unwrap();
+    }
+    repo.vault_materialize(&path).unwrap();
+}
+
 fn signed_intent(
     repo: &Repository,
     signer: &Identity,
@@ -71,13 +95,13 @@ fn signed_intent(
     repo.vault_intent_update(
         &created.id,
         IntentUpdateOptions {
-            status: Some("done".into()),
             content: Some(body),
             force: true,
             ..Default::default()
         },
     )
     .unwrap();
+    mark_fixture_done(repo, &created.id);
     sign_intent(repo, &created.uid, signer, pair);
     created.uid
 }

@@ -138,7 +138,7 @@ fn repository_wide_ancestor_is_reference_only_in_json_and_html() {
         json.len()
     );
     assert!(
-        html.len() < payload.len() * 16,
+        html.len() < payload.len() * 24,
         "{} bytes of HTML",
         html.len()
     );
@@ -152,6 +152,11 @@ fn repository_wide_ancestor_is_reference_only_in_json_and_html() {
         .split("</script>")
         .next()
         .unwrap();
+    assert!(
+        data.len() < payload.len() * 16,
+        "{} bytes of embedded review-data JSON",
+        data.len()
+    );
     let document: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(document["local_only"], true);
     assert_eq!(document["audit_cards"].as_array().unwrap().len(), 10);

@@ -465,11 +465,23 @@ impl Command for Hooks {
             log::debug!("Hook response: {}", message);
         }
 
-        // Some agents (e.g., Antigravity) read a JSON object from hook stdout
-        // as part of their hook contract. Explicit --json selects the bridge
-        // result instead, so stdout always contains at most one document.
+        // Some agents read a JSON object from hook stdout to inject Atomic
+        // turn-governance context (only after `repo_root` was confirmed to be
+        // an Atomic repository) or to satisfy a static hook contract (e.g.,
+        // Antigravity's `{}`). Explicit --json selects the bridge result
+        // instead, so stdout always contains at most one document.
         if !self.json {
-            if let Some(response) = agent.stdout_response(hook_type) {
+            let turn_context = if result.incomplete.is_none()
+                && matches!(hook_type, HookType::SessionStart | HookType::TurnStart)
+            {
+                let ctx = atomic_agent::hooks::load_turn_context(&result.session_id);
+                agent.turn_context_stdout(hook_type, &result.session_id, &ctx)
+            } else {
+                None
+            };
+            if let Some(response) = turn_context {
+                println!("{}", response);
+            } else if let Some(response) = agent.stdout_response(hook_type) {
                 println!("{}", response);
             }
         }

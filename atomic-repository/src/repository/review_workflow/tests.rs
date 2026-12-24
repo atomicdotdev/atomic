@@ -1602,3 +1602,415 @@ fn recorded_code_drift_blocks_completion() {
         "in_progress"
     );
 }
+
+fn force_unsigned_done(repo: &Repository, key: &str) {
+    use atomic_core::pristine::{MutTxnT, VaultMutTxnT, VaultTxnT};
+
+    let path = repo.vault_intent_path(key).unwrap().unwrap();
+    let entry = repo.vault_intent_show(key).unwrap();
+    let mut fm: serde_json::Map<String, Value> =
+        serde_json::from_str(&entry.frontmatter_json).unwrap();
+    fm.insert("status".into(), json!("done"));
+    fm.insert("doneSubstanceHash".into(), json!("blake3:deadbeef"));
+    let new_fm = serde_json::to_string(&fm).unwrap();
+    repo.vault_store(&path, VaultEntryType::Intent, entry.content_bytes, new_fm)
+        .unwrap();
+    {
+        let mut txn = repo.pristine.write_txn().unwrap();
+        let mut manifest = txn.get_vault_manifest().unwrap();
+        if let Some(summary) = manifest.intents.get_mut(key) {
+            summary.status = "done".into();
+            summary.done_substance_hash = Some("blake3:deadbeef".into());
+        }
+        txn.put_vault_manifest(&manifest).unwrap();
+        txn.commit().unwrap();
+    }
+    repo.vault_materialize(&path).unwrap();
+}
+
+#[test]
+fn a_done_status_edited_on_disk_cannot_ride_in_on_an_update_that_names_no_status() {
+    let (repo, _dir, _identity, _pair, subject) = setup(1, false);
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let source_key = subject.work[0].key.clone();
+    finish_agent_checks(&repo, &opened);
+
+    // The file says `done`, but no gate has seen that transition yet.
+    for (key, path, from) in [
+        (&source_key, &subject.work[0].path, "status: needs-review"),
+        (&opened.intent, &opened.path, "status: in_progress"),
+    ] {
+        let disk = repo.vault_dir().join(path);
+        let original = std::fs::read_to_string(&disk).unwrap();
+        std::fs::write(&disk, original.replacen(from, "status: done", 1)).unwrap();
+
+        let err = repo
+            .vault_intent_update(
+                key,
+                IntentUpdateOptions {
+                    priority: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--approve"),
+            "an update without a status must not store an unsigned done for {key}: {err}"
+        );
+        assert_ne!(
+            repo.vault_manifest().unwrap().intents[key].status,
+            "done",
+            "{key}"
+        );
+        let stored = repo.vault_intent_show(key).unwrap();
+        assert!(
+            !stored.frontmatter_json.contains("\"status\":\"done\""),
+            "{key}: {}",
+            stored.frontmatter_json
+        );
+        std::fs::write(&disk, &original).unwrap();
+    }
+}
+
+#[test]
+fn one_refused_intent_does_not_stop_the_rest_of_the_vault_from_syncing() {
+    let (repo, _dir, _identity, _pair, subject) = setup(1, false);
+    let opened = repo.open_review_intent(&subject).unwrap();
+    finish_agent_checks(&repo, &opened);
+    let refused_key = subject.work[0].key.clone();
+
+    // The source intent is marked done by hand; the review intent gets an ordinary edit.
+    let refused_disk = repo.vault_dir().join(&subject.work[0].path);
+    let refused_text = std::fs::read_to_string(&refused_disk).unwrap();
+    std::fs::write(
+        &refused_disk,
+        refused_text.replacen("status: needs-review", "status: done", 1),
+    )
+    .unwrap();
+    let other_disk = repo.vault_dir().join(&opened.path);
+    let other_text = std::fs::read_to_string(&other_disk).unwrap();
+    assert!(other_text.contains("priority: medium"), "{other_text}");
+    std::fs::write(
+        &other_disk,
+        other_text.replacen("priority: medium", "priority: high", 1),
+    )
+    .unwrap();
+
+    // The refusal is still reported, and names the intent.
+    let err = repo.vault_record_working_copy().unwrap_err().to_string();
+    assert!(
+        err.contains(&refused_key) && err.contains("--approve"),
+        "{err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&refused_key].status,
+        "needs-review"
+    );
+    // The ordinary edit reached the vault whichever order the two were scanned in.
+    let stored = repo.vault_intent_show(&opened.intent).unwrap();
+    assert!(
+        stored.frontmatter_json.contains("\"priority\":\"high\""),
+        "{}",
+        stored.frontmatter_json
+    );
+}
+
+#[test]
+fn unsigned_done_transitions_are_refused_by_update_and_vault_sync() {
+    let (repo, _dir, _identity, _pair, subject) = setup(1, false);
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let source_key = subject.work[0].key.clone();
+    finish_agent_checks(&repo, &opened);
+
+    // `atomic intent update <REVIEW> --status done` is refused.
+    let err = repo
+        .vault_intent_update(
+            &opened.intent,
+            IntentUpdateOptions {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--approve"),
+        "expected approval guidance for review intent: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&opened.intent].status,
+        "in_progress"
+    );
+
+    // `atomic intent update <SOURCE> --status done` is refused while review workflow is active.
+    let err = repo
+        .vault_intent_update(
+            &source_key,
+            IntentUpdateOptions {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--approve") && err.contains(&source_key),
+        "expected approval guidance for source intent: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&source_key].status,
+        "needs-review"
+    );
+
+    // Manual edit of review intent `.vault/.../intent.md` to `status: done` + `vault sync` is refused.
+    let rev_disk = repo.vault_dir().join(&opened.path);
+    let original_rev = std::fs::read_to_string(&rev_disk).unwrap();
+    let edited_rev = original_rev.replacen("status: in_progress", "status: done", 1);
+    std::fs::write(&rev_disk, &edited_rev).unwrap();
+    let err = repo.vault_record_working_copy().unwrap_err().to_string();
+    assert!(
+        err.contains("--approve"),
+        "manual disk edit of review intent to done must be refused by vault sync: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&opened.intent].status,
+        "in_progress"
+    );
+    std::fs::write(&rev_disk, &original_rev).unwrap();
+
+    // Manual edit of source intent `.vault/.../intent.md` to `status: done` + `vault sync` is refused.
+    let src_disk = repo.vault_dir().join(&subject.work[0].path);
+    let original_src = std::fs::read_to_string(&src_disk).unwrap();
+    let edited_src = original_src.replacen("status: needs-review", "status: done", 1);
+    std::fs::write(&src_disk, &edited_src).unwrap();
+    let err = repo.vault_record_working_copy().unwrap_err().to_string();
+    assert!(
+        err.contains("--approve"),
+        "manual disk edit of source intent to done must be refused by vault sync: {err}"
+    );
+    assert_eq!(
+        repo.vault_manifest().unwrap().intents[&source_key].status,
+        "needs-review"
+    );
+}
+
+#[test]
+fn reopen_recovers_unsigned_done_review_and_source_and_unblocks_approve_and_insert() {
+    let (repo, _dir, identity, pair, subject) = setup_fixture(1, false, true);
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let opened = repo.open_review_intent(&subject).unwrap();
+    let source_key = subject.work[0].key.clone();
+    finish_agent_checks(&repo, &opened);
+
+    // Simulate a pre-existing deadlocked repository where BOTH review and source
+    // intents were marked `done` unsigned.
+    force_unsigned_done(&repo, &source_key);
+    force_unsigned_done(&repo, &opened.intent);
+
+    // All three workflow endpoints refuse with explicit `--reopen` guidance.
+    let approve_err = repo
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        approve_err.contains(&format!("--reopen {}", opened.intent)),
+        "expected reopen hint from approve: {approve_err}"
+    );
+
+    let source_err = repo
+        .prepare_source_review_subject(&source_key, subject.report.clone())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        source_err.contains(&format!("--reopen {source_key}")),
+        "expected reopen hint from prepare_source_review_subject: {source_err}"
+    );
+
+    let insert_err = repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        insert_err.contains("--reopen"),
+        "expected reopen hint from insert_from_view: {insert_err}"
+    );
+
+    // Reopen the source intent first: returns to needs-review, clears doneSubstanceHash,
+    // restores attestation freshness, and points to reopening the review intent.
+    let reopened_src = repo.reopen_unsigned_done_intent(&source_key).unwrap();
+    assert_eq!(reopened_src.status, "needs-review");
+    assert!(
+        reopened_src.attestation_fresh,
+        "reopening an untouched unsigned-done source must restore fresh attestation"
+    );
+    assert!(
+        reopened_src
+            .next_steps
+            .iter()
+            .any(|s| s.contains(&format!("--reopen {}", opened.intent))),
+        "expected next step to reopen review: {:?}",
+        reopened_src.next_steps
+    );
+    let src_inputs = bridge::read_intent(&repo, &source_key).unwrap();
+    assert!(src_inputs.frontmatter.get("doneSubstanceHash").is_none());
+
+    // Reopen the review intent: returns to in_progress and points straight to --approve.
+    let reopened_rev = repo.reopen_unsigned_done_intent(&opened.intent).unwrap();
+    assert_eq!(reopened_rev.status, "in_progress");
+    assert!(
+        reopened_rev
+            .next_steps
+            .iter()
+            .any(|s| s.contains(&format!("{} --approve", opened.intent))),
+        "expected next step to approve review: {:?}",
+        reopened_rev.next_steps
+    );
+
+    // Approval and cross-view insertion now both succeed cleanly.
+    let approved = repo
+        .approve_review_intent(&opened.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(approved.completed.len(), 2);
+    repo.insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+
+    // Legitimately signed-approved intents can NEVER be reopened.
+    let err = repo
+        .reopen_unsigned_done_intent(&opened.intent)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("verified signed review approval"),
+        "signed-approved review must not reopen: {err}"
+    );
+    let err = repo
+        .reopen_unsigned_done_intent(&source_key)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("verified signed review approval"),
+        "signed-approved source must not reopen: {err}"
+    );
+}
+
+#[test]
+fn sequential_intent_modifying_same_file_after_insertion_is_not_blocked_by_historical_done_intent()
+{
+    // Round 1: approve and insert source intent 1 (which created/modified lib.rs) into target.
+    let (repo, dir, identity, pair, first_subject) = setup_fixture(1, false, true);
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let first_review = repo.open_review_intent(&first_subject).unwrap();
+    finish_agent_checks(&repo, &first_review);
+    repo.approve_review_intent(&first_review.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    record_path(&repo, ".vault");
+    repo.insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+
+    // Round 2: create a second intent on the same view that modifies lib.rs again.
+    let second = repo
+        .vault_intent_create(IntentCreateOptions {
+            title: "Follow-up edit to lib.rs".into(),
+            priority: None,
+            assignee: None,
+            labels: vec![],
+            session_id: None,
+            turn_id: None,
+            kind: None,
+        })
+        .unwrap();
+    let first_inputs = bridge::read_intent(&repo, &first_subject.work[0].key).unwrap();
+    let first_uid = first_inputs.frontmatter["uid"].as_str().unwrap();
+    repo.vault_intent_update(
+        &second.id,
+        IntentUpdateOptions {
+            content: Some(first_inputs.body.replace(first_uid, &second.uid)),
+            status: Some("needs-review".into()),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let second_inputs = bridge::read_intent(&repo, &second.id).unwrap();
+    let signed = atomic_canonical::lift_and_attest(
+        &second_inputs.frontmatter,
+        &second_inputs.body,
+        &identity,
+        &pair,
+    )
+    .unwrap();
+    let att_path = bridge::attestation_vault_path(&repo, &second.id).unwrap();
+    repo.vault_store(
+        &att_path,
+        VaultEntryType::Attestation,
+        serde_json::to_vec(&signed).unwrap(),
+        json!({"sourceContentHash": bridge::source_content_hash(&second_inputs)}).to_string(),
+    )
+    .unwrap();
+    repo.vault_materialize(&att_path).unwrap();
+
+    std::fs::write(dir.path().join("lib.rs"), "pub fn answer() -> u8 { 43 }\n").unwrap();
+    record_path(&repo, "lib.rs");
+    record_path(&repo, ".vault");
+
+    // Prepare, judge, approve, and record review for intent 2.
+    let mut report = first_subject.report.clone();
+    let target_members: Vec<_> = repo
+        .effective_history(Some(&target))
+        .unwrap()
+        .iter()
+        .map(|entry| entry.hash.to_base32())
+        .collect();
+    let source_members: Vec<_> = repo
+        .effective_history(None)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.hash.to_base32())
+        .collect();
+    let latest_hash = source_members.last().cloned().unwrap();
+    report["graph"]["scope"]["selected_roots"] = json!([latest_hash]);
+    report["graph"]["scope"]["dependency_closure"] = json!(source_members);
+    report["graph"]["scope"]["source_membership_hash"] = json!(digest(&source_members).unwrap());
+    report["graph"]["scope"]["view_state"] =
+        json!(repo.get_view_info("candidate").unwrap().state.to_base32());
+    report["view_comparison"] = json!({
+        "to": {
+            "view": target,
+            "state": repo.get_view_info(&target).unwrap().state.to_base32(),
+            "membership_hash": digest(&target_members).unwrap(),
+        }
+    });
+    report["graph"]["criteria"][0]["id"] = json!(format!("urn:atomic:ac:{}-ac-1", second.uid));
+    report["graph"]["criteria"][0]["intent"] = json!(signed.id);
+    report["graph"]["scope"]["intent_sources"] = json!({
+        signed.id.as_str(): bridge::source_content_hash(&second_inputs)
+    });
+    let second_subject = repo
+        .prepare_source_review_subject(&second.id, report)
+        .unwrap();
+    let second_review = repo.open_review_intent(&second_subject).unwrap();
+    finish_agent_checks(&repo, &second_review);
+    let second_approval = repo
+        .approve_review_intent(&second_review.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+    record_path(&repo, ".vault");
+
+    // Inserting round 2 into target must succeed; already-inserted round 1 intent
+    // must NOT be falsely rejected as unsigned or uncovered due to round 2's edit to lib.rs.
+    let inserted = repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+    assert_eq!(
+        inserted.review_approval.unwrap().approval,
+        second_approval.approval
+    );
+}

@@ -875,6 +875,22 @@ impl Repository {
             .get("status")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // The status the vault last accepted for this intent. The file on disk
+        // can already say `done` before any gate has seen that transition, and
+        // an update that names no status would otherwise store it as it is.
+        let stored_status = self.vault_retrieve(&intent_file)?.and_then(|entry| {
+            serde_json::from_str::<serde_json::Value>(&entry.frontmatter_json)
+                .ok()
+                .and_then(|stored| {
+                    stored
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+        });
+        let carries_unsynced_done = options.status.is_none()
+            && prior_status.as_deref() == Some("done")
+            && stored_status.as_deref() != Some("done");
         // The authoring view is frozen in frontmatter at create time.
         // TODO(T5b-follow-up): scope-gating uses this frozen authoring `view`
         // (recon gaps #3/#4). A Draft-authored intent whose changes were already
@@ -904,6 +920,45 @@ impl Repository {
                         full_id
                     ),
                 });
+            }
+        }
+
+        let intent_kind = fm
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("feature")
+            .to_string();
+        if options.status.as_deref() == Some("done") {
+            self.guard_unsigned_done_transition(&full_id, &intent_kind)?;
+        } else if carries_unsynced_done {
+            let current_body = String::from_utf8_lossy(&content_bytes).into_owned();
+            self.guard_done_without_signed_review(&full_id, &intent_kind, &fm, &current_body)?;
+        } else if prior_status.as_deref() == Some("done")
+            && options.status.as_deref().is_some_and(|s| s != "done")
+        {
+            let current_body = String::from_utf8_lossy(&content_bytes).into_owned();
+            if let Ok(prior_node) = atomic_canonical::lift::lift_intent(&fm, &current_body) {
+                let prior_inputs = crate::intent_bridge::LiftInputs {
+                    frontmatter: fm.clone(),
+                    body: current_body,
+                };
+                let prior_hash = crate::intent_bridge::source_content_hash(&prior_inputs);
+                if self.has_signed_review_approval(&full_id, &prior_node, Some(&prior_hash))? {
+                    return Err(RepositoryError::InvalidOperation {
+                        message: format!(
+                            "review workflow: intent '{}' already has a verified signed review approval and cannot be reopened",
+                            full_id
+                        ),
+                    });
+                }
+            }
+            // Reopening an unsigned done intent clears stale done-pin metadata
+            // (and unsigned approvedBy on review intents) so it does not taint
+            // source_content_hash or fresh attestations.
+            fm.remove("doneSubstanceHash");
+            fm.remove("doneLapsedReason");
+            if intent_kind == "review" {
+                fm.remove("approvedBy");
             }
         }
 
@@ -983,8 +1038,9 @@ impl Repository {
         // leaves an already-done intent done is NOT a fresh grant — it flows to
         // the lapse check below instead.
         let explicit_grant = options.status.as_deref() == Some("done");
-        let asserting_done =
-            explicit_grant || (options.content.is_some() && resulting_status == "done");
+        let asserting_done = explicit_grant
+            || (options.content.is_some() && resulting_status == "done")
+            || carries_unsynced_done;
 
         // A `needs-review` flip is the review handoff — implementation
         // complete, awaiting independent review. It is NOT a grant (no

@@ -15,7 +15,7 @@ pub(super) fn literal(node: Node<'_>) -> bool {
 
 pub(super) fn class_like(node: Node<'_>, language: Language) -> bool {
     match language {
-        Language::TypeScript | Language::Tsx => matches!(
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => matches!(
             node.kind(),
             "class_declaration" | "abstract_class_declaration" | "class"
         ),
@@ -56,7 +56,7 @@ pub(crate) fn callable(node: Node<'_>, language: Language) -> bool {
             node.kind(),
             "function_item" | "function_signature_item" | "closure_expression"
         ),
-        Language::TypeScript | Language::Tsx => matches!(
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => matches!(
             node.kind(),
             "function_declaration"
                 | "generator_function_declaration"
@@ -280,10 +280,12 @@ pub(super) fn parameters(node: Node<'_>, source: &str, language: Language) -> Me
             && parameter
                 .child_by_field_name("pattern")
                 .is_some_and(|pattern| text(pattern, source) == "self"))
-            && !(matches!(language, Language::TypeScript | Language::Tsx)
-                && parameter
-                    .child_by_field_name("pattern")
-                    .is_some_and(|pattern| text(pattern, source) == "this"))
+            && !(matches!(
+                language,
+                Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+            ) && parameter
+                .child_by_field_name("pattern")
+                .is_some_and(|pattern| text(pattern, source) == "this"))
     });
     if language == Language::Python && method(node, language) {
         let is_static = node
@@ -544,7 +546,10 @@ pub(super) fn dependencies(nodes: &[Node<'_>], source: &str, language: Language)
     let mut incomplete = false;
     for &node in nodes {
         let path = match (language, node.kind()) {
-            (Language::TypeScript | Language::Tsx, "import_statement" | "export_statement") => node
+            (
+                Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx,
+                "import_statement" | "export_statement",
+            ) => node
                 .child_by_field_name("source")
                 .map(|path| text(path, source).to_owned()),
             (Language::Python, "import_from_statement") => node
@@ -611,8 +616,10 @@ pub(super) fn dependencies(nodes: &[Node<'_>], source: &str, language: Language)
                 incomplete = true;
             }
         }
-        if matches!(language, Language::TypeScript | Language::Tsx)
-            && node.kind() == "import_require_clause"
+        if matches!(
+            language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) && node.kind() == "import_require_clause"
         {
             if let Some(path) = named(node)
                 .into_iter()
@@ -851,8 +858,10 @@ pub(super) fn public_surface(nodes: &[Node<'_>], source: &str, language: Languag
     }
     let mut result = BTreeSet::new();
     for &node in nodes {
-        if matches!(language, Language::TypeScript | Language::Tsx)
-            && matches!(node.kind(), "required_parameter" | "optional_parameter")
+        if matches!(
+            language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) && matches!(node.kind(), "required_parameter" | "optional_parameter")
             && (named(node)
                 .iter()
                 .any(|child| child.kind() == "accessibility_modifier")
@@ -886,7 +895,10 @@ pub(super) fn public_surface(nodes: &[Node<'_>], source: &str, language: Languag
         if in_function(node, language) {
             continue;
         }
-        if matches!(language, Language::TypeScript | Language::Tsx) {
+        if matches!(
+            language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        ) {
             if matches!(node.kind(), "internal_module" | "module") {
                 return unavailable(
                     "Namespace/module export expansion is not resolved by this convention",
@@ -977,22 +989,24 @@ pub(super) fn public_surface(nodes: &[Node<'_>], source: &str, language: Languag
                     | "field_declaration"
                     | "enum_variant"
             ),
-            Language::TypeScript | Language::Tsx => matches!(
-                node.kind(),
-                "function_declaration"
-                    | "generator_function_declaration"
-                    | "class_declaration"
-                    | "abstract_class_declaration"
-                    | "interface_declaration"
-                    | "type_alias_declaration"
-                    | "enum_declaration"
-                    | "variable_declarator"
-                    | "method_definition"
-                    | "abstract_method_signature"
-                    | "public_field_definition"
-                    | "method_signature"
-                    | "property_signature"
-            ),
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                matches!(
+                    node.kind(),
+                    "function_declaration"
+                        | "generator_function_declaration"
+                        | "class_declaration"
+                        | "abstract_class_declaration"
+                        | "interface_declaration"
+                        | "type_alias_declaration"
+                        | "enum_declaration"
+                        | "variable_declarator"
+                        | "method_definition"
+                        | "abstract_method_signature"
+                        | "public_field_definition"
+                        | "method_signature"
+                        | "property_signature"
+                )
+            }
             Language::Python => matches!(
                 node.kind(),
                 "function_definition"
@@ -1075,7 +1089,9 @@ pub(super) fn public_surface(nodes: &[Node<'_>], source: &str, language: Languag
                 }
                 modifier(node, source, "pub") || implicit
             }
-            Language::TypeScript | Language::Tsx => exported_ts(node, source),
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                exported_ts(node, source)
+            }
             Language::Python => declared_names.iter().any(|name| {
                 if owner_class(node, language).is_none() {
                     explicit_python
