@@ -139,23 +139,47 @@ fn callable(node: Node<'_>) -> bool {
             | "method_declaration"
             | "constructor_declaration"
             | "init_declaration"
+    ) || module_arrow_declarator(node).is_some()
+}
+
+fn script_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
     )
+}
+
+fn closure(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "closure_expression" | "arrow_function" | "lambda_expression" | "lambda" | "lambda_literal"
+    )
+}
+
+// The entity extractor recognizes module-level variable-bound arrows. Keep
+// nested callbacks attributed to their enclosing callable as before.
+fn module_arrow_declarator(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "arrow_function" {
+        return None;
+    }
+    let declarator = node.parent()?;
+    let statement = declarator.parent()?;
+    let container = statement.parent()?;
+    (declarator.kind() == "variable_declarator"
+        && declarator.child_by_field_name("value") == Some(node)
+        && declarator.child_by_field_name("name")?.kind() == "identifier"
+        && (container.kind() == "program"
+            || (container.kind() == "export_statement" && container.parent()?.kind() == "program")))
+        .then_some(declarator)
 }
 
 fn enclosing_callable(mut node: Node<'_>) -> Option<Node<'_>> {
     while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            "closure_expression"
-                | "arrow_function"
-                | "lambda_expression"
-                | "lambda"
-                | "lambda_literal"
-        ) {
-            return None;
-        }
         if callable(parent) {
             return Some(parent);
+        }
+        if closure(parent) {
+            return None;
         }
         node = parent;
     }
@@ -168,14 +192,10 @@ fn enclosing_callable_with_closure_shadows<'a>(
 ) -> Option<(Node<'a>, BTreeSet<String>)> {
     let mut closure_shadows = BTreeSet::new();
     while let Some(parent) = node.parent() {
-        if matches!(
-            parent.kind(),
-            "closure_expression"
-                | "arrow_function"
-                | "lambda_expression"
-                | "lambda"
-                | "lambda_literal"
-        ) {
+        if callable(parent) {
+            return Some((parent, closure_shadows));
+        }
+        if closure(parent) {
             if let Some(params) = parent
                 .child_by_field_name("parameters")
                 .or_else(|| parent.child_by_field_name("parameter"))
@@ -185,17 +205,7 @@ fn enclosing_callable_with_closure_shadows<'a>(
             if let Some(body) = parent.child_by_field_name("body") {
                 let mut stack = vec![body];
                 while let Some(item) = stack.pop() {
-                    if item.id() != body.id()
-                        && (callable(item)
-                            || matches!(
-                                item.kind(),
-                                "closure_expression"
-                                    | "arrow_function"
-                                    | "lambda_expression"
-                                    | "lambda"
-                                    | "lambda_literal"
-                            ))
-                    {
+                    if item.id() != body.id() && (callable(item) || closure(item)) {
                         continue;
                     }
                     if matches!(
@@ -223,15 +233,14 @@ fn enclosing_callable_with_closure_shadows<'a>(
                     stack.extend(children(item));
                 }
             }
-            node = parent;
-            continue;
-        }
-        if callable(parent) {
-            return Some((parent, closure_shadows));
         }
         node = parent;
     }
     None
+}
+
+fn enclosing_script_callable(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(node.parent(), Node::parent).find(|node| callable(*node))
 }
 
 fn lexical_container(mut node: Node<'_>) -> Node<'_> {
@@ -257,9 +266,137 @@ fn parameters(mut node: Node<'_>) -> Option<Node<'_>> {
         if let Some(parameters) = node.child_by_field_name("parameters") {
             return Some(parameters);
         }
+        if node.kind() == "arrow_function" {
+            return node.child_by_field_name("parameter");
+        }
         node = node.child_by_field_name("declarator")?;
     }
     None
+}
+
+fn parameter_nodes(parameters: Node<'_>) -> Vec<Node<'_>> {
+    if parameters.kind() == "identifier" {
+        vec![parameters]
+    } else {
+        children(parameters)
+    }
+}
+
+fn script_function(node: Node<'_>) -> bool {
+    callable(node)
+        || matches!(
+            node.kind(),
+            "arrow_function"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+        )
+}
+
+fn script_function_scope(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(Some(node), Node::parent)
+        .find(|scope| scope.kind() == "program" || script_function(*scope))
+        .map(|scope| scope.child_by_field_name("body").unwrap_or(scope))
+}
+
+fn script_block_scope(node: Node<'_>) -> Option<Node<'_>> {
+    std::iter::successors(Some(node), Node::parent).find(|scope| {
+        matches!(
+            scope.kind(),
+            "program" | "statement_block" | "switch_body" | "for_statement" | "for_in_statement"
+        )
+    })
+}
+
+fn script_binding_names(node: Node<'_>, source: &str, names: &mut BTreeSet<String>) {
+    match node.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => {
+            names.insert(text(node, source).into());
+        }
+        "assignment_pattern" | "object_assignment_pattern" | "pair_pattern" => {
+            if let Some(binding) = node
+                .child_by_field_name("left")
+                .or_else(|| node.child_by_field_name("value"))
+            {
+                script_binding_names(binding, source, names);
+            }
+        }
+        _ => {
+            for child in children(node) {
+                script_binding_names(child, source, names);
+            }
+        }
+    }
+}
+
+fn script_bindings(nodes: &[Node<'_>], source: &str) -> BTreeMap<usize, BTreeSet<String>> {
+    let mut scopes = BTreeMap::new();
+    for &node in nodes {
+        if script_function(node) {
+            if let Some(params) = parameters(node) {
+                for param in parameter_nodes(params) {
+                    let binding = param.child_by_field_name("pattern").unwrap_or(param);
+                    script_binding_names(binding, source, scopes.entry(node.id()).or_default());
+                }
+            }
+        }
+        let Some(parent) = node.parent() else {
+            continue;
+        };
+        let (binding, scope) = match node.kind() {
+            "variable_declarator" => {
+                if node
+                    .child_by_field_name("value")
+                    .and_then(module_arrow_declarator)
+                    .is_some()
+                {
+                    continue;
+                }
+                let scope = if parent.kind() == "variable_declaration" {
+                    // `var` belongs to the function (or program), not the block.
+                    script_function_scope(parent)
+                } else {
+                    script_block_scope(parent)
+                };
+                (node.child_by_field_name("name"), scope)
+            }
+            // An implementation alone is not enough to resolve an overloaded call.
+            "function_signature" => (node.child_by_field_name("name"), script_block_scope(parent)),
+            "catch_clause" => (
+                node.child_by_field_name("parameter"),
+                node.child_by_field_name("body"),
+            ),
+            "for_in_statement" => {
+                let kind = node.child_by_field_name("kind").map(|kind| kind.kind());
+                let scope = match kind {
+                    Some("var") => script_function_scope(parent),
+                    Some("let" | "const") => node.child_by_field_name("body"),
+                    _ => None,
+                };
+                (node.child_by_field_name("left"), scope)
+            }
+            _ => continue,
+        };
+        if let (Some(binding), Some(scope)) = (binding, scope) {
+            script_binding_names(binding, source, scopes.entry(scope.id()).or_default());
+        }
+    }
+    scopes
+}
+
+fn script_shadowed(
+    node: Node<'_>,
+    name: &str,
+    bindings: &BTreeMap<usize, BTreeSet<String>>,
+    typed_receiver_owner: Option<usize>,
+) -> bool {
+    std::iter::successors(node.parent(), Node::parent)
+        .find(|scope| {
+            bindings
+                .get(&scope.id())
+                .is_some_and(|names| names.contains(name))
+        })
+        .is_some_and(|scope| Some(scope.id()) != typed_receiver_owner)
 }
 
 fn owner(node: Node<'_>, source: &str) -> Option<String> {
@@ -306,7 +443,8 @@ fn scope(mut node: Node<'_>, source: &str) -> (Vec<String>, Option<String>) {
                 "mod_item" | "namespace_definition" | "internal_module"
             )
         {
-            if let Some(name) = parent.child_by_field_name("name") {
+            let declaration = module_arrow_declarator(parent).unwrap_or(parent);
+            if let Some(name) = declaration.child_by_field_name("name") {
                 parts.push(text(name, source).into());
             }
             if callable(parent) {
@@ -514,21 +652,29 @@ impl SourceAnalysis {
             exports_complete: true,
         };
         let mut used = BTreeSet::new();
+        let script = script_language(language);
+        let script_bindings = if script {
+            script_bindings(&nodes, source)
+        } else {
+            BTreeMap::new()
+        };
         let mut declarations = BTreeMap::<(u32, String), Vec<Node<'_>>>::new();
         let mut declarations_by_line = BTreeMap::<u32, Vec<Node<'_>>>::new();
-        for node in nodes.iter().filter(|node| callable(**node)) {
-            declarations_by_line
-                .entry(node.start_position().row as u32 + 1)
-                .or_default()
-                .push(*node);
-            if let Some(name) = node.child_by_field_name("name") {
+        for &node in nodes.iter().filter(|node| callable(**node)) {
+            let arrow = module_arrow_declarator(node);
+            let declaration = arrow.unwrap_or(node);
+            let anchor = arrow
+                .and_then(|declarator| declarator.parent())
+                .unwrap_or(node);
+            let line = anchor.start_position().row as u32 + 1;
+            if arrow.is_none() {
+                declarations_by_line.entry(line).or_default().push(node);
+            }
+            if let Some(name) = declaration.child_by_field_name("name") {
                 declarations
-                    .entry((
-                        node.start_position().row as u32 + 1,
-                        text(name, source).into(),
-                    ))
+                    .entry((line, text(name, source).into()))
                     .or_default()
-                    .push(*node);
+                    .push(node);
             }
         }
         let mut symbol_nodes = BTreeMap::new();
@@ -594,9 +740,10 @@ impl SourceAnalysis {
                 && !tokens(node, source, body.map(|body| body.id()), false)
                     .iter()
                     .any(|token| token == "static");
-            let (mut shadows, mut parameter_types) = (BTreeSet::new(), BTreeMap::new());
+            let mut shadows = script_bindings.get(&node.id()).cloned().unwrap_or_default();
+            let mut parameter_types = BTreeMap::new();
             for parameter in parameters
-                .map(children)
+                .map(parameter_nodes)
                 .unwrap_or_else(|| {
                     children(node)
                         .into_iter()
@@ -645,7 +792,9 @@ impl SourceAnalysis {
                     );
                 }
                 for pattern in patterns {
-                    binding_names(pattern, source, &mut shadows);
+                    if !script {
+                        binding_names(pattern, source, &mut shadows);
+                    }
                     if let Some(kind) = parameter.child_by_field_name("type") {
                         parameter_types.insert(
                             text(pattern, source).into(),
@@ -672,7 +821,8 @@ impl SourceAnalysis {
                 .iter()
                 .take_while(|item| item.start_byte() < node.end_byte())
                 .filter(|item| {
-                    enclosing_callable(**item).is_some_and(|owner| owner.id() == node.id())
+                    !script
+                        && enclosing_callable(**item).is_some_and(|owner| owner.id() == node.id())
                 })
             {
                 if matches!(
@@ -755,34 +905,22 @@ impl SourceAnalysis {
         for node in &nodes {
             match node.kind() {
                 "call_expression" | "call" | "method_invocation" => {
-                    let mut closure_shadows = BTreeSet::new();
-                    let caller_index = if let Some((owner_node, shadows)) =
-                        enclosing_callable_with_closure_shadows(*node, source)
-                    {
+                    let (owner_node, closure_shadows) = if script {
+                        (enclosing_script_callable(*node), BTreeSet::new())
+                    } else {
+                        enclosing_callable_with_closure_shadows(*node, source).map_or_else(
+                            || (None, BTreeSet::new()),
+                            |(owner, shadows)| (Some(owner), shadows),
+                        )
+                    };
+                    let caller_index = if let Some(owner_node) = owner_node {
                         let Some(&index) = symbol_nodes.get(&owner_node.id()) else {
                             continue;
                         };
-                        closure_shadows = shadows;
                         index
                     } else {
-                        let mut parent = node.parent();
-                        let mut nested = false;
-                        while let Some(item) = parent {
-                            if callable(item)
-                                || matches!(
-                                    item.kind(),
-                                    "closure_expression"
-                                        | "arrow_function"
-                                        | "lambda"
-                                        | "lambda_expression"
-                                        | "lambda_literal"
-                                )
-                            {
-                                nested = true;
-                                break;
-                            }
-                            parent = item.parent();
-                        }
+                        let nested = std::iter::successors(node.parent(), Node::parent)
+                            .any(|item| callable(item) || closure(item));
                         let (scope, owner) = scope(*node, source);
                         if nested || owner.is_some() {
                             continue;
@@ -870,10 +1008,24 @@ impl SourceAnalysis {
                         },
                     )
                     .unwrap_or_default();
-                    if target
-                        .first()
-                        .is_some_and(|head| closure_shadows.contains(head))
-                    {
+                    if target.first().is_some_and(|head| {
+                        // Only the current callable's own typed parameter can
+                        // provide receiver type information to the resolver.
+                        let typed_receiver_owner = owner_node
+                            .filter(|_| {
+                                receiver.as_ref() == Some(head)
+                                    && caller.parameter_types.contains_key(head)
+                            })
+                            .map(|owner| owner.id());
+                        closure_shadows.contains(head)
+                            || (script
+                                && script_shadowed(
+                                    *node,
+                                    head,
+                                    &script_bindings,
+                                    typed_receiver_owner,
+                                ))
+                    }) {
                         continue;
                     }
                     let arguments = node.child_by_field_name("arguments").and_then(|arguments| {
@@ -914,15 +1066,13 @@ impl SourceAnalysis {
                     {
                         continue;
                     }
-                    let Some((owner_node, closure_shadows)) =
-                        enclosing_callable_with_closure_shadows(*node, source)
-                    else {
+                    let Some(owner_node) = enclosing_script_callable(*node) else {
                         continue;
                     };
                     let Some(&caller_index) = symbol_nodes.get(&owner_node.id()) else {
                         continue;
                     };
-                    if closure_shadows.contains(name) {
+                    if script_shadowed(*node, name, &script_bindings, None) {
                         continue;
                     }
                     let caller = &result.symbols[caller_index];
@@ -1037,7 +1187,9 @@ impl SourceAnalysis {
                 | "static_item"
                 | "function_signature"
                 | "assignment"
-                | "augmented_assignment" => {
+                | "augmented_assignment"
+                    if !script =>
+                {
                     if let Some(name) = node
                         .child_by_field_name("name")
                         .or_else(|| node.child_by_field_name("left"))

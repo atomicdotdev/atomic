@@ -8,10 +8,7 @@ use atomic_core::{
     types::{Base32, Hash},
 };
 use atomic_repository::Repository;
-use atomic_semantic::{
-    source::{CallSite, Symbol},
-    EntityKind, ParserRegistry,
-};
+use atomic_semantic::{relationships::SourceGraph, source::Symbol, EntityKind, ParserRegistry};
 use serde::Serialize;
 
 use super::incremental::IncrementalReport;
@@ -100,7 +97,7 @@ struct ChangedCallable {
 #[derive(Clone, Debug)]
 struct PeerCall {
     caller: String,
-    target_name: String,
+    target_id: String,
     expression: String,
     arguments: Option<usize>,
     path: String,
@@ -383,13 +380,31 @@ fn build_view_profile(
                 }
             }
 
-            // Collect direct calls from this view's touched files.
-            for file in &head_set.files {
-                for call in &file.calls {
-                    if let Some(peer_call) = to_peer_call(call) {
-                        calls.push(peer_call);
-                    }
+            // Include declarations from unchanged imports/modules, but only report calls
+            // from files touched by this view. Unresolved names are not collision evidence.
+            let context = head_sem.include_declaration_context(head_set, parser);
+            diagnostics.extend(
+                context
+                    .gaps
+                    .iter()
+                    .map(|gap| format!("View '{view_name}': {gap}")),
+            );
+            let graph = SourceGraph::new(context.files, context.paths, context.paths_complete);
+            for bound in graph.bind_calls(None) {
+                let call = bound.call;
+                if !bound.accessible || !edits.contains_key(&call.location.path) {
+                    continue;
                 }
+                calls.push(PeerCall {
+                    caller: call.caller.clone(),
+                    target_id: bound.symbol.id.clone(),
+                    expression: call.expression.clone(),
+                    arguments: call
+                        .arguments
+                        .and_then(|count| count.checked_sub(bound.expected_min - bound.symbol.min)),
+                    path: call.location.path.clone(),
+                    line: call.location.start_line,
+                });
             }
         }
     }
@@ -407,18 +422,6 @@ fn build_view_profile(
 
 fn is_callable(kind: EntityKind) -> bool {
     matches!(kind, EntityKind::Function | EntityKind::Method)
-}
-
-fn to_peer_call(call: &CallSite) -> Option<PeerCall> {
-    let target_name = call.target.last()?.clone();
-    Some(PeerCall {
-        caller: call.caller.clone(),
-        target_name,
-        expression: call.expression.clone(),
-        arguments: call.arguments,
-        path: call.location.path.clone(),
-        line: call.location.start_line,
-    })
 }
 
 /// Deterministic 1-based changed baseline line intervals between `before` and `after`.
@@ -546,7 +549,7 @@ fn compare_pair(a: &ViewProfile, b: &ViewProfile) -> RadarPair {
     for (breaker, caller_view) in [(a, b), (b, a)] {
         for sym in &breaker.changed_callables {
             for call in &caller_view.calls {
-                if call.target_name != sym.name {
+                if call.target_id != sym.id {
                     continue;
                 }
                 let broken = match sym.kind {
@@ -865,7 +868,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(
             dir.path().join("src/lib.rs"),
-            "pub mod api;\npub mod cli;\npub mod shared;\npub mod isolated;\n",
+            "pub mod api;\npub mod cli;\npub mod shared;\npub mod isolated;\npub mod unrelated;\n",
         )
         .unwrap();
         std::fs::write(
@@ -885,7 +888,12 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("src/isolated.rs"),
-            "pub fn alone() -> i32 { 0 }\n",
+            "use crate::unrelated::fetch;\npub fn alone() -> i32 { fetch() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/unrelated.rs"),
+            "pub fn fetch() -> i32 { 0 }\n",
         )
         .unwrap();
         for p in [
@@ -894,6 +902,7 @@ mod tests {
             "src/cli.rs",
             "src/shared.rs",
             "src/isolated.rs",
+            "src/unrelated.rs",
         ] {
             repo.add(wc, p, TrackingOptions::default()).unwrap();
         }
@@ -931,7 +940,7 @@ mod tests {
         repo.switch_view(wc, "draft-caller").unwrap();
         std::fs::write(
             dir.path().join("src/cli.rs"),
-            "use crate::api::fetch;\npub fn run() -> String { fetch(\"b\") }\n",
+            "use crate::api::fetch as load;\npub fn run() -> String { load(\"b\") }\n",
         )
         .unwrap();
         rec(&repo, "call old fetch arity");
@@ -956,12 +965,12 @@ mod tests {
         .unwrap();
         rec(&repo, "edit bottom of shared");
 
-        // Peer 5: edits `isolated.rs` (completely clean!)
+        // Peer 5 calls a different `fetch`, so it does not conflict with Peer 1.
         repo.create_draft_view("draft-clean", &root).unwrap();
         repo.switch_view(wc, "draft-clean").unwrap();
         std::fs::write(
             dir.path().join("src/isolated.rs"),
-            "pub fn alone() -> i32 { 42 }\n",
+            "use crate::unrelated::fetch;\npub fn alone() -> i32 { fetch() + 42 }\n",
         )
         .unwrap();
         rec(&repo, "isolated edit");

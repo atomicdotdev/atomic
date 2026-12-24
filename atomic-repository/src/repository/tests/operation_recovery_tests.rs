@@ -787,6 +787,15 @@ fn cyclic_target_before_first_receipt_is_classified_as_not_started() {
 
 #[test]
 fn shelf_transfer_crash_recovers_both_sides_of_a_chained_rename() {
+    assert_chained_shelf_recovery(false);
+}
+
+#[test]
+fn shelf_transfer_crash_recovers_with_legacy_copied_backup() {
+    assert_chained_shelf_recovery(true);
+}
+
+fn assert_chained_shelf_recovery(legacy_backup: bool) {
     let (_temp, mut repo) = create_temp_repo();
     let working_copy = repo.working_copy();
     let relative = "cache/state.bin";
@@ -842,6 +851,12 @@ fn shelf_transfer_crash_recovers_both_sides_of_a_chained_rename() {
     let prepared = repo
         .prepare_switch_operation(&lock, state.clone(), state, effects, actor(), 79)
         .unwrap();
+    if legacy_backup {
+        // Before paired-move markers, the complete v1 snapshot copied this source.
+        let backup = prepared.backup_root().join("entries/0000000001");
+        std::fs::copy(&workspace_path, backup.join("value")).unwrap();
+        std::fs::remove_file(backup.join("moved")).unwrap();
+    }
 
     let first = &prepared.operation().payload().delta.effects[0];
     let before = repo

@@ -1,6 +1,67 @@
 use crate::{relationships::SourceGraph, ParserRegistry, Reference};
 
 #[test]
+fn module_arrow_functions_own_calls_and_can_be_called() {
+    let mut parser = ParserRegistry::new();
+    let files = [
+        ("load.mjs", "export const load = value => value;"),
+        ("screen.jsx", "import { load } from './load.mjs';\nconst Badge = ({ value }) => <span>{value}</span>;\nexport const Screen = () => <Badge value={load(1)} />;"),
+    ];
+    let analyzed: Vec<_> = files
+        .iter()
+        .map(|(path, source)| parser.analyze_source(path, source).unwrap())
+        .collect();
+    let graph = SourceGraph::new(analyzed, files.map(|(path, _)| path.to_owned()), true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 2);
+    assert!(calls
+        .iter()
+        .all(|call| call.call.caller == "screen.jsx#Screen"));
+    assert!(calls
+        .iter()
+        .any(|call| call.symbol.id == "screen.jsx#Badge"));
+    let load = calls
+        .iter()
+        .find(|call| call.symbol.id == "load.mjs#load")
+        .unwrap();
+    assert!(load.symbol.arity_known);
+    assert_eq!((load.expected_min, load.expected_max), (1, Some(1)));
+}
+
+#[test]
+fn javascript_closure_bindings_only_shadow_in_their_lexical_scope() {
+    let source = "function load() { return 1; }\nexport function run() {\n  return () => {\n    if (true) { const load = () => 2; load(); }\n    return load();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("scope.mjs", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["scope.mjs".into()], true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].symbol.id, "scope.mjs#load");
+    assert_eq!(calls[0].call.location.start_line, 5);
+}
+
+#[test]
+fn javascript_callback_var_shadows_outside_its_block() {
+    let source = "function load() { return 1; }\nexport function run() {\n  return () => {\n    if (true) { var load = () => 2; }\n    return load();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("scope.mjs", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["scope.mjs".into()], true);
+    assert!(graph.bind_calls(None).is_empty());
+}
+
+#[test]
+fn typescript_receiver_type_is_used_only_when_its_binding_is_visible() {
+    let source = "class Client { send() {} }\nexport function run(client: Client) {\n  return () => {\n    { const client = { send() {} }; client.send(); }\n    client.send();\n  };\n}\n";
+    let mut parser = ParserRegistry::new();
+    let analysis = parser.analyze_source("client.ts", source).unwrap();
+    let graph = SourceGraph::new(vec![analysis], ["client.ts".into()], true);
+    let calls = graph.bind_calls(None);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].symbol.id, "client.ts#Client::send");
+    assert_eq!(calls[0].call.location.start_line, 5);
+}
+
+#[test]
 fn rust_module_candidates_use_repository_separators_on_every_host() {
     use crate::relationships::module_candidates;
     assert_eq!(
@@ -10,6 +71,26 @@ fn rust_module_candidates_use_repository_separators_on_every_host() {
     assert_eq!(
         module_candidates("src/service.rs", &["inner".into()]),
         ["src/service/inner.rs", "src/service/inner/mod.rs",]
+    );
+}
+
+#[test]
+fn rust_context_paths_find_module_roots_and_imports_in_repository_inventory() {
+    use crate::relationships::context_paths;
+    use std::collections::BTreeSet;
+
+    let file = ParserRegistry::new()
+        .analyze_source(
+            "src/cli.rs",
+            "use crate::api::fetch as load;\nfn run() { load(); }",
+        )
+        .unwrap();
+    let inventory = ["src/lib.rs", "src/api.rs", "src/cli.rs", "src/unrelated.rs"]
+        .map(str::to_owned)
+        .into();
+    assert_eq!(
+        context_paths(&file, &inventory),
+        BTreeSet::from(["src/api.rs".into(), "src/lib.rs".into()]),
     );
 }
 
