@@ -1062,7 +1062,14 @@ impl view_service_server::ViewService for ViewImpl {
                         dry_run: request.dry_run,
                         materialize: request.materialize,
                     })
-                    .map_err(repository_error)?;
+                    .map_err(|error| match error {
+                        // A user-fixable refusal raised before any mutation,
+                        // not a repository failure.
+                        atomic_repository::RepositoryError::SplitWouldDiscardWork => {
+                            domain_status(ErrorCode::PreconditionFailed, error.to_string())
+                        }
+                        other => repository_error(other),
+                    })?;
                 // A blocked split is a domain refusal carrying the
                 // dependent hashes — never a partial mutation.
                 if outcome.blocked {

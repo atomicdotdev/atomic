@@ -98,6 +98,14 @@ pub enum RepositoryError {
     )]
     ViewSplitHasDependents { view: String, blocking: Vec<String> },
 
+    /// A split out of the checked-out view would reconcile a working copy
+    /// that holds unrecorded changes. Nothing was mutated.
+    #[error(
+        "view split would refresh a working copy with unrecorded changes; \
+         record, stash, or move those files aside before splitting"
+    )]
+    SplitWouldDiscardWork,
+
     /// Working copy has uncommitted changes
     #[error("Working copy has uncommitted changes")]
     UncommittedChanges,
@@ -506,6 +514,7 @@ impl RepositoryError {
                 | RepositoryError::ViewAlreadyExists { .. }
                 | RepositoryError::ChangeNotInView { .. }
                 | RepositoryError::ViewSplitHasDependents { .. }
+                | RepositoryError::SplitWouldDiscardWork
         )
     }
 

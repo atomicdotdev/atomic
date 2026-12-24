@@ -166,10 +166,10 @@ impl Split {
             changes: change_hashes,
             cascade: self.cascade,
             dry_run: self.dry_run,
-            // When switching, the draft is materialized by the switch below, so
-            // there's no need to reconcile the source we're leaving. Otherwise,
-            // refresh the source's working copy in place.
-            materialize: !self.switch,
+            // Reconcile the source's working copy even when a switch follows:
+            // the switch starts from the source's new state, so the moved
+            // changes' files must not linger as unrecorded work.
+            materialize: true,
         };
 
         Ok((working_copy, from_view, options))
