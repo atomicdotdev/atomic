@@ -336,3 +336,39 @@ fn search_kind_with_tiny_pool_returns_the_matching_memory_over_the_service() {
         .join(".atomic/content-index/manifest.json")
         .exists());
 }
+
+#[test]
+fn blame_numbers_only_the_lines_of_the_current_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut repo = Repository::init(dir.path()).unwrap();
+    let wc = repo.require_working_copy_id().unwrap();
+    let file = dir.path().join("f.txt");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    repo.add(wc, "f.txt", TrackingOptions::default()).unwrap();
+    record(&repo, "base");
+    repo.create_draft_view("other", "dev").unwrap();
+    repo.switch_view(wc, "other").unwrap();
+    std::fs::write(&file, "one\ntwo only on other\nthree\n").unwrap();
+    record(&repo, "other");
+    repo.switch_view(wc, "dev").unwrap();
+    std::fs::write(&file, "zero\none\ntwo\nthree\n").unwrap();
+    record(&repo, "insert");
+    drop(repo);
+
+    let output = run(dir.path(), home.path(), &["blame", "--short", "f.txt"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (head, text) = line.split_once(") ").unwrap();
+            format!("{} {text}", head.rsplit(' ').next().unwrap())
+        })
+        .collect();
+    assert_eq!(lines, ["1 zero", "2 one", "3 two", "4 three"]);
+}
