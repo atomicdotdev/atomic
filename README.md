@@ -724,6 +724,11 @@ cargo install --path atomic-cli
 atomic --version
 ```
 
+Cargo runs one job per CPU thread and does not take memory into account. If a
+build runs the machine out of memory, set `CARGO_BUILD_JOBS=4`, or lower.
+Development and test builds carry only enough debug info for backtraces; set
+`CARGO_PROFILE_DEV_DEBUG=2` to see local variables in a debugger.
+
 Local builds include their source commit in the version output, for example
 `atomic 0.19.1 (dev 4b143dfbcad2)`, with `-dirty` appended when a file that goes
 into the binary has uncommitted changes. Docs and tests do not count.
