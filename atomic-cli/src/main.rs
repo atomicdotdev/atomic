@@ -965,6 +965,9 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    // Databases record the build that wrote them, so name it before any opens.
+    atomic_core::pristine::build_metadata::set_build_version(env!("ATOMIC_CLI_VERSION"));
+
     // Initialize logging
     logging::init();
 
