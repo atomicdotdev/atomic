@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use atomic_core::crdt::tables as crdt;
-use atomic_core::pristine::build_metadata::{BUILD_VERSION, CREATED_WITH_KEY, MIGRATED_WITH_KEY};
+use atomic_core::pristine::build_metadata::{build_version, CREATED_WITH_KEY, MIGRATED_WITH_KEY};
 use atomic_core::pristine::merge::{merged_legacy_dir, LegacyDatabases};
 use atomic_core::pristine::schema::{
     BASE_SCHEMA_VERSION, LEGACY_DIR_KEY, PROJECTED_SEMANTICS_SCHEMA_VERSION, SCHEMA_VERSION_KEY,
@@ -145,11 +145,11 @@ fn merge_copies_both_databases_and_records_the_legacy_dir() {
         );
         assert_eq!(
             meta.get(CREATED_WITH_KEY).unwrap().unwrap().value(),
-            BUILD_VERSION.as_bytes()
+            build_version().as_bytes()
         );
         assert_eq!(
             meta.get(MIGRATED_WITH_KEY).unwrap().unwrap().value(),
-            BUILD_VERSION.as_bytes()
+            build_version().as_bytes()
         );
         let external = txn.open_table(EXTERNAL).unwrap();
         assert_eq!(external.len().unwrap(), 1);

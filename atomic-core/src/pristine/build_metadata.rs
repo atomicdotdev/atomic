@@ -1,5 +1,7 @@
 //! Build identities recorded when a repository database is created or migrated.
 
+use std::sync::OnceLock;
+
 use redb::{ReadableTable, TableError, WriteTransaction};
 
 use super::{tables::ATOMIC_META, PristineResult};
@@ -11,22 +13,51 @@ pub const MIGRATED_WITH_KEY: &str = "migrated_with";
 /// The build that last ran the normal writable table-initialization open.
 pub const LAST_WRITABLE_OPEN_WITH_KEY: &str = "last_writable_open_with";
 
-/// Identity of the build containing the repository implementation.
-pub const BUILD_VERSION: &str = env!("ATOMIC_BUILD_VERSION");
+/// Whether this is a published release. `option_env!` rebuilds this crate when
+/// the variable changes, so no build script is needed.
+const RELEASE_CHANNEL: bool = match option_env!("ATOMIC_BUILD_CHANNEL") {
+    Some(channel) => matches!(channel.as_bytes(), b"release"),
+    None => false,
+};
+
+/// Identity of a program that never called [`set_build_version`]. A
+/// development build must not pass for a release, so it says `dev unknown`.
+const UNIDENTIFIED_BUILD: &str = if RELEASE_CHANNEL {
+    env!("CARGO_PKG_VERSION")
+} else {
+    concat!(env!("CARGO_PKG_VERSION"), " (dev unknown)")
+};
+
+static BUILD_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+/// Name the running build, for the databases it creates, opens or migrates.
+///
+/// The program supplies this because looking up its commit here would rebuild
+/// this crate, and everything above it, on every commit. Call it once at
+/// startup, before opening a repository; later calls have no effect.
+pub fn set_build_version(version: &'static str) {
+    let set = BUILD_VERSION.set(version);
+    debug_assert!(set.is_ok(), "the build version was already set");
+}
+
+/// Identity of the running build, as given to [`set_build_version`].
+pub fn build_version() -> &'static str {
+    BUILD_VERSION.get().copied().unwrap_or(UNIDENTIFIED_BUILD)
+}
 
 pub(crate) fn record_open(txn: &WriteTransaction, is_new: bool) -> PristineResult<()> {
     let mut meta = txn.open_table(ATOMIC_META)?;
     if is_new && meta.get(CREATED_WITH_KEY)?.is_none() {
-        meta.insert(CREATED_WITH_KEY, BUILD_VERSION.as_bytes())?;
+        meta.insert(CREATED_WITH_KEY, build_version().as_bytes())?;
     }
-    meta.insert(LAST_WRITABLE_OPEN_WITH_KEY, BUILD_VERSION.as_bytes())?;
+    meta.insert(LAST_WRITABLE_OPEN_WITH_KEY, build_version().as_bytes())?;
     Ok(())
 }
 
 /// Record a completed migration in the same transaction as its schema changes.
 pub fn record_migration(txn: &WriteTransaction) -> PristineResult<()> {
     let mut meta = txn.open_table(ATOMIC_META)?;
-    meta.insert(MIGRATED_WITH_KEY, BUILD_VERSION.as_bytes())?;
+    meta.insert(MIGRATED_WITH_KEY, build_version().as_bytes())?;
     Ok(())
 }
 
@@ -53,6 +84,13 @@ mod tests {
     use redb::ReadableDatabase;
 
     #[test]
+    fn an_unidentified_build_reads_as_a_release_only_on_the_release_channel() {
+        let bare_version = build_version() == env!("CARGO_PKG_VERSION");
+        assert_eq!(bare_version, RELEASE_CHANNEL);
+        assert!(build_version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
     fn creation_is_immutable_and_writable_open_updates_only_its_field() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("atomic.redb");
@@ -61,13 +99,13 @@ mod tests {
         let read = db.begin_read().unwrap();
         assert_eq!(
             read_version(&read, CREATED_WITH_KEY).unwrap().as_deref(),
-            Some(BUILD_VERSION)
+            Some(build_version())
         );
         assert_eq!(
             read_version(&read, LAST_WRITABLE_OPEN_WITH_KEY)
                 .unwrap()
                 .as_deref(),
-            Some(BUILD_VERSION)
+            Some(build_version())
         );
         drop(read);
         drop(db);
@@ -109,7 +147,7 @@ mod tests {
             read_version(&read, LAST_WRITABLE_OPEN_WITH_KEY)
                 .unwrap()
                 .as_deref(),
-            Some(BUILD_VERSION)
+            Some(build_version())
         );
         assert_eq!(read_version(&read, MIGRATED_WITH_KEY).unwrap(), None);
     }
@@ -155,7 +193,7 @@ mod tests {
         let read = db.begin_read().unwrap();
         assert_eq!(
             read_version(&read, MIGRATED_WITH_KEY).unwrap().as_deref(),
-            Some(BUILD_VERSION)
+            Some(build_version())
         );
     }
 }
