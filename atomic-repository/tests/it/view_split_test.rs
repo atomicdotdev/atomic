@@ -263,3 +263,149 @@ fn split_rejects_change_not_in_view() {
         atomic_repository::RepositoryError::ChangeNotFound { .. }
     ));
 }
+
+fn registration_follows(repo: &Repository, view: &str) -> bool {
+    let record = repo
+        .working_copy_record(working_copy(repo))
+        .expect("working-copy record");
+    repo.desired_view_name(record.id).expect("desired view") == view
+        && record.desired_state == repo.get_view_info(view).expect("view info").state
+}
+
+/// Removing changes rewrites the source's Merkle state, so the split must move
+/// this working copy's registration with it — whether or not it also
+/// reconciles the files — and a fresh open must read the moved registration.
+#[test]
+fn split_moves_working_copy_registration_with_the_source() {
+    for materialize in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let repo_path = temp.path().to_path_buf();
+        let mut repo = Repository::init(&repo_path).expect("init");
+        let source = repo.current_view().to_string();
+
+        add_file(&repo, &repo_path, "a.txt", "A\n");
+        let _a = record(&repo, "add a");
+        add_file(&repo, &repo_path, "b.txt", "B\n");
+        let b = record(&repo, "add b");
+        assert!(registration_follows(&repo, &source));
+        let before = repo.get_view_info(&source).expect("view info").state;
+
+        let mut options = SplitOptions::new("wip", vec![b]);
+        options.materialize = materialize;
+        repo.split_view(working_copy(&repo), options)
+            .expect("split");
+
+        assert_ne!(
+            repo.get_view_info(&source).expect("view info").state,
+            before,
+            "the split rewrites the source state"
+        );
+        assert!(registration_follows(&repo, &source));
+        assert_eq!(repo_path.join("b.txt").exists(), !materialize);
+
+        drop(repo);
+        let reopened = Repository::open(&repo_path).expect("reopen");
+        assert!(registration_follows(&reopened, &source));
+    }
+}
+
+/// A split out of a view that is not checked out is membership only: this
+/// working copy's registration and files are not its business.
+#[test]
+fn split_from_another_view_leaves_registration_and_files_alone() {
+    let temp = TempDir::new().unwrap();
+    let repo_path = temp.path().to_path_buf();
+    let mut repo = Repository::init(&repo_path).expect("init");
+    let source = repo.current_view().to_string();
+
+    add_file(&repo, &repo_path, "a.txt", "A\n");
+    let _a = record(&repo, "add a");
+    repo.create_view("side").expect("create side");
+    repo.switch_view(working_copy(&repo), "side")
+        .expect("switch to side");
+    add_file(&repo, &repo_path, "s.txt", "S\n");
+    let s = record(&repo, "add s");
+    repo.switch_view(working_copy(&repo), &source)
+        .expect("switch back");
+    let before = repo
+        .working_copy_record(working_copy(&repo))
+        .expect("working-copy record");
+    // Unrecorded work in the checked-out view must not block or be touched.
+    write_only(&repo_path, "a.txt", "unrecorded\n");
+
+    let mut options = SplitOptions::new("wip", vec![s]);
+    options.from_view = Some("side".to_string());
+    options.materialize = true;
+    let outcome = repo
+        .split_view(working_copy(&repo), options)
+        .expect("split from side");
+
+    assert!(!outcome.working_copy_updated);
+    assert_eq!(log_hashes(&repo, "wip"), vec![s]);
+    assert_eq!(
+        repo.working_copy_record(working_copy(&repo))
+            .expect("working-copy record"),
+        before
+    );
+    assert!(registration_follows(&repo, &source));
+    assert_eq!(
+        fs::read_to_string(repo_path.join("a.txt")).expect("read a"),
+        "unrecorded\n"
+    );
+}
+
+/// Reconciling the checked-out view overwrites files, so unrecorded work
+/// refuses the split before the draft exists or any membership moves.
+#[test]
+fn split_materialize_refuses_unrecorded_work_before_mutating() {
+    let temp = TempDir::new().unwrap();
+    let repo_path = temp.path().to_path_buf();
+    let mut repo = Repository::init(&repo_path).expect("init");
+    let source = repo.current_view().to_string();
+
+    add_file(&repo, &repo_path, "a.txt", "A\n");
+    let a = record(&repo, "add a");
+    add_file(&repo, &repo_path, "b.txt", "B\n");
+    let b = record(&repo, "add b");
+    write_only(&repo_path, "b.txt", "unrecorded edit\n");
+    let before = repo
+        .working_copy_record(working_copy(&repo))
+        .expect("working-copy record");
+
+    let mut options = SplitOptions::new("wip", vec![b]);
+    options.materialize = true;
+    let err = repo
+        .split_view(working_copy(&repo), options.clone())
+        .expect_err("dirty working copy must refuse");
+
+    assert!(matches!(
+        err,
+        atomic_repository::RepositoryError::SplitWouldDiscardWork
+    ));
+    assert!(!repo.view_exists("wip").expect("view_exists"));
+    assert_eq!(log_hashes(&repo, &source), vec![a, b]);
+    assert_eq!(
+        repo.working_copy_record(working_copy(&repo))
+            .expect("working-copy record"),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(repo_path.join("b.txt")).expect("read b"),
+        "unrecorded edit\n"
+    );
+
+    // The preview reads only, and a split that leaves the files alone has
+    // nothing to discard.
+    options.dry_run = true;
+    repo.split_view(working_copy(&repo), options.clone())
+        .expect("dry run");
+    options.dry_run = false;
+    options.materialize = false;
+    repo.split_view(working_copy(&repo), options)
+        .expect("split without materialize");
+    assert_eq!(
+        fs::read_to_string(repo_path.join("b.txt")).expect("read b"),
+        "unrecorded edit\n"
+    );
+    assert!(registration_follows(&repo, &source));
+}

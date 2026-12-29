@@ -36,7 +36,7 @@ use std::collections::{HashSet, VecDeque};
 
 use super::*;
 
-use atomic_core::pristine::{PristineError, ViewState};
+use atomic_core::pristine::{PristineError, ViewState, WorkingCopyMutTxnT};
 
 /// Remove now-empty parent directories of a just-deleted path, deepest-first.
 ///
@@ -59,6 +59,36 @@ fn remove_empty_ancestors(root: &std::path::Path, removed_rel_path: &str) {
     }
 }
 
+/// Whether the working copy still holds exactly the canonical render of a
+/// conflicted entry. Anything else — edited markers, another file type, a
+/// changed mode, bytes reached through a replaced parent — is the user's work.
+fn conflict_render_is_untouched(root: &std::path::Path, entry: &ViewEntry) -> bool {
+    if entry.kind != ViewEntryKind::File {
+        return false;
+    }
+    let path = root.join(&entry.path);
+    let (Ok(expected), Ok(actual)) = (root.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    if actual != expected.join(&entry.path) {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != u32::from(entry.mode) & 0o777 {
+            return false;
+        }
+    }
+    std::fs::read(&path).is_ok_and(|bytes| bytes == entry.content)
+}
+
 /// Options controlling a view split.
 #[derive(Debug, Clone)]
 pub struct SplitOptions {
@@ -77,8 +107,11 @@ pub struct SplitOptions {
     ///
     /// Only has an effect when splitting out of the **current** view: the
     /// files touched by the removed changes are refreshed on disk — reverted
-    /// to the source's new state, or deleted if no longer present. When false
-    /// (the default), the working copy is left as-is and only the stale
+    /// to the source's new state, or deleted if no longer present. Because
+    /// that overwrites files, such a split is refused up front when the
+    /// working copy holds unrecorded changes
+    /// ([`RepositoryError::SplitWouldDiscardWork`]). When false (the
+    /// default), the working copy is left as-is and only the stale
     /// `FILE_INDEX` entries are dropped so the next `status` recomputes.
     pub materialize: bool,
 }
@@ -260,6 +293,8 @@ impl Repository {
     ///   if a requested change is unknown or not in the source view's own log.
     /// - [`RepositoryError::ViewSplitHasDependents`] if changes remaining in the
     ///   source depend on the split-out set and `cascade` is not set.
+    /// - [`RepositoryError::SplitWouldDiscardWork`] if `materialize` would
+    ///   reconcile a working copy that holds unrecorded changes.
     pub fn split_view(
         &mut self,
         working_copy: WorkingCopyId,
@@ -320,6 +355,18 @@ impl Repository {
                 files_removed: 0,
             });
         }
+
+        // Reconciling the checked-out view rewrites and deletes files. Refuse
+        // before any mutation rather than discard unrecorded work — the same
+        // policy insert applies before it refreshes a working copy.
+        let splits_checked_out_view = from_view_name == desired_view;
+        if splits_checked_out_view
+            && options.materialize
+            && self.split_would_discard_work(working_copy, &desired_view)?
+        {
+            return Err(RepositoryError::SplitWouldDiscardWork);
+        }
+        self.ensure_project_identity(atomic_core::kg::project_id::MintReason::Upgrade)?;
 
         // ── Real split: analysis + mutation in one write transaction. ──
         let mut txn = self.pristine.write_txn().map_err(db)?;
@@ -392,6 +439,37 @@ impl Repository {
         txn.update_view(&draft).map_err(db)?;
         txn.update_view(&source).map_err(db)?;
 
+        // Derived caches follow the new closures in the same transaction
+        // (unrecord parity). TREE projects the checked-out view, so it is
+        // realigned only when that view is the source — splitting a rename
+        // out must restore its graph-backed source path. For any other source
+        // TREE is left alone and only the per-view name-conflict rows of the
+        // source and its descendants (the new draft included) are refreshed.
+        let affected_tree_paths = if splits_checked_out_view {
+            self.realign_tree_projection_in_txn(&mut txn, &from_view_name)?
+        } else {
+            super::name_resolution::refresh_name_conflict_caches(&mut txn, source_id)?;
+            HashSet::new()
+        };
+        if txn.kg_writes_enabled()? {
+            self.project_view_kg(&mut txn)?;
+        }
+
+        // Removing changes rewrites the source's Merkle state instead of
+        // extending it, so a working copy registered against the old state
+        // would no longer match any state of its view. Move the registration
+        // with the membership, in this transaction. Only the desired state
+        // moves (as for record, insert and unrecord): the materialized claim
+        // keeps naming the last state a full materialization verified.
+        let mut record = txn
+            .get_working_copy(working_copy)
+            .map_err(db)?
+            .ok_or(RepositoryError::WorkingCopyRecordNotFound { id: working_copy })?;
+        if record.desired_view == source_id {
+            record.desired_state = source.state;
+            txn.put_working_copy(&record).map_err(db)?;
+        }
+
         let source_change_count = source.change_count;
         let target_change_count = draft.change_count;
 
@@ -404,9 +482,10 @@ impl Repository {
         let mut files_written = 0usize;
         let mut files_removed = 0usize;
 
-        if from_view_name == desired_view {
-            // Collect the paths touched by the removed changes.
-            let mut affected: Vec<String> = Vec::new();
+        if splits_checked_out_view {
+            // The paths whose projection changed, plus the paths the removed
+            // changes touched: a content-only edit moves no TREE row.
+            let mut affected: Vec<String> = affected_tree_paths.into_iter().collect();
             for change in move_set.iter() {
                 if let Ok(loaded) = self.load_change(&change.hash) {
                     for op in loaded.hunks() {
@@ -426,7 +505,7 @@ impl Repository {
                 // it alive) or *revert* its content (an earlier change still
                 // owns it), so we split affected paths by post-split
                 // visibility and handle each accordingly.
-                let post_visible = self.visible_file_paths(&desired_view)?;
+                let post_visible = self.split_rendered_file_paths(&desired_view)?;
                 let mut to_remove: Vec<String> = Vec::new();
                 let mut to_write: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
@@ -441,14 +520,14 @@ impl Repository {
                 for p in &to_remove {
                     let abs = self.root.join(p);
                     if abs.is_file() {
-                        let _ = std::fs::remove_file(&abs);
+                        std::fs::remove_file(&abs)?;
                         remove_empty_ancestors(&self.root, p);
+                        files_removed += 1;
                     }
                 }
                 if !to_remove.is_empty() {
                     let refs: Vec<&str> = to_remove.iter().map(|s| s.as_str()).collect();
                     let _ = self.del_file_index_batch(working_copy, &refs);
-                    files_removed = to_remove.len();
                 }
 
                 if !to_write.is_empty() {
@@ -480,6 +559,77 @@ impl Repository {
             files_written,
             files_removed,
         })
+    }
+
+    /// The paths `view`'s closure renders as files after the split: every
+    /// uncontested file, plus every name-conflicted path, which is written
+    /// with conflict markers rather than removed. Projected from the path
+    /// claims the closure makes visible; TREE is not consulted.
+    fn split_rendered_file_paths(&self, view: &str) -> Result<HashSet<String>, RepositoryError> {
+        let db = |e: PristineError| RepositoryError::Database(e.to_string());
+        let txn = self.pristine.read_txn().map_err(db)?;
+        let view =
+            txn.get_view(view)
+                .map_err(db)?
+                .ok_or_else(|| RepositoryError::ViewNotFound {
+                    name: view.to_string(),
+                })?;
+        let visibility = graph_visibility_closure(&txn, &view)?;
+        let projection = self.project_tree_for_visibility(&txn, &visibility)?;
+        let mut paths: HashSet<String> = projection
+            .present
+            .into_iter()
+            .filter_map(|(path, item)| (!item.is_directory).then_some(path))
+            .collect();
+        paths.extend(
+            projection
+                .name_conflicts
+                .into_iter()
+                .filter(|(_, conflict)| !conflict.sides.iter().all(|side| side.is_directory()))
+                .map(|(path, _)| path),
+        );
+        Ok(paths)
+    }
+
+    /// Whether reconciling the working copy to `view` could overwrite or
+    /// delete unrecorded work.
+    ///
+    /// Clean entries are recorded state, and so is a conflict whose canonical
+    /// render is still untouched on disk. Every other status entry — a
+    /// modified, deleted, added or untracked path — is the user's.
+    fn split_would_discard_work(
+        &self,
+        working_copy: WorkingCopyId,
+        view: &str,
+    ) -> Result<bool, RepositoryError> {
+        let status = self.status(working_copy, StatusOptions::default())?;
+        let mut conflicts: HashSet<String> = HashSet::new();
+        for entry in status.entries() {
+            match entry.status() {
+                FileStatus::Clean => {}
+                FileStatus::Conflicted => {
+                    conflicts.insert(entry.path().to_string_lossy().replace('\\', "/"));
+                }
+                _ => return Ok(true),
+            }
+        }
+        if conflicts.is_empty() {
+            return Ok(false);
+        }
+        let mut edited = false;
+        let rendered =
+            self.materialize_view_entries::<std::convert::Infallible>(view, |entry| {
+                if conflicts.remove(&entry.path) {
+                    edited |= !conflict_render_is_untouched(&self.root, &entry);
+                }
+                Ok(())
+            })?;
+        if let Err(never) = rendered {
+            match never {}
+        }
+        // A reported conflict the canonical render does not contain is not
+        // proven recorded: keep it.
+        Ok(edited || !conflicts.is_empty())
     }
 
     /// Return the source view's own change hashes in sequence order.

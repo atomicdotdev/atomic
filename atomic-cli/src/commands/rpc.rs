@@ -4402,9 +4402,10 @@ pub fn view_split(args: &super::view::Split) -> CliResult<bool> {
             })
             .collect(),
         cascade: args.cascade,
-        // When switching, the draft is materialized by the switch below;
-        // otherwise the daemon reconciles the source's working copy.
-        materialize: !args.switch,
+        // The daemon reconciles the source's working copy even when a
+        // switch follows: the composed SwitchView refuses a working copy
+        // that still holds the moved changes' files as unrecorded work.
+        materialize: true,
     };
     let from_view_display = request.from_view.clone();
     let response = session.split_view(request)?;

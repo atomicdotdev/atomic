@@ -94,6 +94,7 @@ mod unrecord_integration_test;
 mod vault_auto_init_test;
 mod vault_context_integration_test;
 mod view_confirmation_integration_test;
+mod view_split_working_copy_test;
 mod working_copy_preservation_test;
 mod working_copy_service_adaptation_test;
 mod workspace_txn_boundaries_cb5c_test;
