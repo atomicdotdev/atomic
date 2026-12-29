@@ -12,6 +12,8 @@ atomic review publish --source SOURCE_INTENT --dry-run --json
 atomic review publish --source SOURCE_INTENT --json
 # Optional exact change/observations; recorded governance must match the source:
 atomic review publish --source SOURCE_INTENT --change HASH --findings observations.json
+# After content drift makes an old signed approval inapplicable, open a fresh review:
+atomic review publish --source SOURCE_INTENT --fresh --json
 ```
 
 The generated review has one `reviews` link, one pinned `review-subject`, and one
@@ -21,11 +23,49 @@ It contains no why/scope/constraint boilerplate: the source owns its rationale.
 An identical open review is reused. A different open review for the same source
 must be resolved or iceboxed before generating another; it is never overwritten.
 
-By default, the source intent's assigned recorded view supplies the analysis
-snapshot. The explicit source selects the original ACs to judge; it does not
-claim agent governance or attribute every file in the view to that source.
-Human-authored work therefore needs no fabricated agent session or capture.
-Optional `--change` requires unambiguous recorded governance for the named source.
+### Default selector, `--change`, and view-snapshot fallback
+
+When `--source` is used without `--change`, Atomic inspects recorded governance
+(`plan_id`) on the source intent's assigned view:
+
+- **Single unambiguous recorded governing change (on the active view):** the
+  review binds directly to that recorded change (`selection.kind = "change"`),
+  matching the change-pinned subject expected by editor change-review UIs.
+- **View-snapshot fallback:** when zero, multiple, or ambiguous governing
+  changes exist (or when inspecting a view other than the active view), Atomic
+  falls back explicitly to the source's assigned recorded view snapshot
+  (`selection.kind = "view"`). The explicit source selects the original ACs to
+  judge; it does not claim agent governance or attribute every file in the view
+  to that source. Human-authored work therefore needs no fabricated agent
+  session or capture.
+- **Explicit `--change HASH`:** always requires unambiguous recorded governance
+  for the named source (never inferred from edited file paths). `--findings`
+  requires an explicit `--change`.
+
+### Inspecting signed-done reviews and the fresh-review path
+
+After a source intent is signed `done`, inspecting or reopening its review for
+the source (or its governed change) returns the matching retained signed review
+without erroring "already done" and without rewriting any signed bytes. The
+shared lookup (`FindSourceReviews`, `workflow::find_source_reviews`, and
+`prepare`/`open`) matches both exact change-pinned signed reviews and verified
+signed view-snapshot reviews whose retained `members` include that governed
+change.
+
+If later recorded content drift makes prior signed coverage inapplicable
+(`review_coverage` is empty and insertion fails closed):
+
+- Inspecting without `--fresh` still returns the historical signed review (with
+  `currently_applicable: false`) so historical evidence remains inspectable.
+- `--reopen` remains strictly for recovering legacy unsigned `done` intents; it
+  always refuses verified signed approvals.
+- Use `atomic review publish --source SOURCE_INTENT [--change HASH] --fresh`
+  (or `PrepareSourceReview { fresh: true }`) to start a new `in_progress` review
+  against the current recorded content. Prior signed reviews, subjects, and
+  approvals stay byte-for-byte immutable and verifiable, and insertion coverage
+  remains fail-closed until the fresh review is explicitly approved. Opening a
+  fresh review is refused while existing signed coverage still applies to the
+  current recorded content.
 
 The retained subject at `review-workflows/<subject-hash>/subject.md` binds the
 report, source revision, original criteria, declared evidence, audit/metric

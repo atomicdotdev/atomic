@@ -131,6 +131,10 @@ pub struct ReviewSubject {
     pub criterion_review: Option<ReviewWorklist>,
 }
 
+fn default_open_status() -> String {
+    "in_progress".into()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OpenReview {
     pub intent: String,
@@ -139,6 +143,31 @@ pub struct OpenReview {
     pub subject: String,
     pub report_hash: String,
     pub linked_intents: Vec<String>,
+    #[serde(default = "default_open_status")]
+    pub status: String,
+    #[serde(default)]
+    pub reused: bool,
+}
+
+/// A retained v3 source-intent review discovered for a source intent and
+/// optional governed change. Historical signed bytes are never rewritten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedSourceReview {
+    pub intent: String,
+    pub uid: String,
+    pub path: String,
+    pub status: String,
+    pub subject: String,
+    pub report_hash: String,
+    pub selection_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_value: Option<String>,
+    pub view: String,
+    pub linked_intents: Vec<String>,
+    pub signature_verified: bool,
+    pub currently_applicable: bool,
+    /// `"exact_change"`, `"signed_view_snapshot"`, or `"exact_view"`.
+    pub match_kind: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -320,7 +349,7 @@ impl Repository {
     /// For a `review` intent, matches `approval["review"] == node.id`.
     /// For a source intent, matches `approval["completed"][intent_key]` against
     /// `source_hash` (or any entry if `source_hash` is `None`).
-    pub(crate) fn has_signed_review_approval(
+    pub fn has_signed_review_approval(
         &self,
         intent_key: &str,
         node: &CanonicalNode,
@@ -679,10 +708,275 @@ impl Repository {
         Ok(coverage)
     }
 
+    /// Validate that `change_input` resolves to a recorded change with
+    /// unambiguous recorded governance (`plan_id`) for `source`. Never infers
+    /// ownership from edited file paths. Returns the canonical 52-char Base32 hash.
+    pub fn verify_change_governs_source(
+        &self,
+        source: &str,
+        change_input: &str,
+    ) -> Result<String, RepositoryError> {
+        let source_key = self.resolve_intent_key(source)?;
+        let inputs = bridge::read_intent(self, &source_key)?;
+        let source_node = bridge::lift(&inputs)?;
+        let aliases = intent_aliases(
+            &source_key,
+            &source_node,
+            inputs.frontmatter.get("uid").and_then(Value::as_str),
+        );
+        let upper = change_input.to_ascii_uppercase();
+        if !(4..=52).contains(&upper.len())
+            || !upper
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+            || (upper.len() == 52 && Hash::from_base32(upper.as_bytes()).is_none())
+        {
+            return Err(refused(
+                "--change requires a 4–52 character Base32 hash, not a sequence or view selector",
+            ));
+        }
+        let hash = self
+            .find_change_by_prefix(&upper)?
+            .ok_or_else(|| refused(format!("change not found: {change_input}")))?;
+        let change = self.load_change(&hash)?;
+        let graphs = self.find_provenance_for_change(&hash)?;
+        let context = self.change_intent_context(&hash, &change, &graphs);
+        if context.status != "recorded"
+            || context.plans.is_empty()
+            || !context
+                .plans
+                .iter()
+                .all(|plan| plan_matches_aliases(self, plan, &aliases))
+        {
+            return Err(refused(
+                "selected change must have unambiguous recorded governance for the named source; \
+                 omit change to inspect its recorded view without claiming change authorship",
+            ));
+        }
+        Ok(hash.to_base32())
+    }
+
+    /// Return the single unambiguous recorded governing change for `source` on
+    /// `view`, or `None` when zero, multiple, or ambiguous governing changes exist.
+    /// Never infers ownership from edited file paths.
+    pub fn unambiguous_governed_change_for_source(
+        &self,
+        source: &str,
+        view: &str,
+    ) -> Result<Option<String>, RepositoryError> {
+        let source_key = self.resolve_intent_key(source)?;
+        let inputs = bridge::read_intent(self, &source_key)?;
+        let source_node = bridge::lift(&inputs)?;
+        let aliases = intent_aliases(
+            &source_key,
+            &source_node,
+            inputs.frontmatter.get("uid").and_then(Value::as_str),
+        );
+        let mut matched = Vec::new();
+        for entry in self.effective_history(Some(view))? {
+            let change = self.load_change(&entry.hash)?;
+            if change.kind().is_snapshot() {
+                continue;
+            }
+            let graphs = self.find_provenance_for_change(&entry.hash)?;
+            let context = self.change_intent_context(&entry.hash, &change, &graphs);
+            if !context
+                .plans
+                .iter()
+                .any(|plan| plan_matches_aliases(self, plan, &aliases))
+            {
+                continue;
+            }
+            if context.status != "recorded"
+                || !context
+                    .plans
+                    .iter()
+                    .all(|plan| plan_matches_aliases(self, plan, &aliases))
+            {
+                return Ok(None);
+            }
+            matched.push(entry.hash.to_base32());
+            if matched.len() > 1 {
+                return Ok(None);
+            }
+        }
+        Ok(matched.into_iter().next())
+    }
+
+    /// Find retained v3 reviews matching `source` and optional governed `change`.
+    ///
+    /// When `change` is supplied, validates unambiguous recorded governance for
+    /// `source` and matches both exact change-pinned reviews and verified signed
+    /// view-snapshot reviews whose retained `members` include that change.
+    /// Unsigned `done` reviews are never returned as completed reviews.
+    pub fn find_source_reviews(
+        &self,
+        source: &str,
+        change: Option<&str>,
+    ) -> Result<Vec<RetainedSourceReview>, RepositoryError> {
+        let source_key = self.resolve_intent_key(source)?;
+        let source_inputs = bridge::read_intent(self, &source_key)?;
+        let source_node = bridge::lift(&source_inputs)?;
+        if source_node.kind == "review" {
+            return Err(refused(format!(
+                "{} is a review intent, not a source intent",
+                source_node.human_key
+            )));
+        }
+        let target_change = change
+            .map(|raw| self.verify_change_governs_source(&source_key, raw))
+            .transpose()?;
+        let approvals = self.review_workflow_approvals()?;
+        let mut coverage_by_view: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut found = Vec::new();
+        for (rev_key, summary) in self.vault_manifest()?.intents {
+            if summary.kind != "review"
+                || !matches!(
+                    summary.status.as_str(),
+                    "in_progress" | "needs-review" | "done"
+                )
+            {
+                continue;
+            }
+            let Ok(rev_inputs) = bridge::read_intent(self, &rev_key) else {
+                continue;
+            };
+            let Ok(rev_node) = bridge::lift(&rev_inputs) else {
+                continue;
+            };
+            if !rev_node
+                .depends_on
+                .iter()
+                .any(|r| r.edge == "reviews" && r.to == source_node.id)
+            {
+                continue;
+            }
+            let Ok(subject) = self.review_intent_subject(&rev_key) else {
+                continue;
+            };
+            if subject.schema != SOURCE_SCHEMA
+                || subject.work.len() != 1
+                || subject.work[0].intent != source_node.id
+            {
+                continue;
+            }
+            let subject_urn = subject.urn()?;
+            let mut matching_approvals = BTreeSet::new();
+            for approval in &approvals {
+                if approval["review"] == rev_node.id
+                    && approval["subject"] == subject_urn
+                    && approval["reportHash"] == subject.report_hash
+                    && approval["coverageComplete"] != false
+                    && subject.validate_card_approval(approval).is_ok()
+                {
+                    matching_approvals.insert(digest(approval)?);
+                }
+            }
+            let signature_verified = !matching_approvals.is_empty();
+            // Never surface an unsigned `done` review as a completed review.
+            if rev_node.status == "done" && !signature_verified {
+                continue;
+            }
+            let selection_kind = subject.report["selection"]["kind"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let selection_value = subject.report["selection"]["value"]
+                .as_str()
+                .map(str::to_string);
+            let match_kind = if let Some(change_hash) = target_change.as_deref() {
+                if selection_kind == "change"
+                    && selection_value.as_deref() == Some(change_hash)
+                    && subject.scope.selected_roots.len() == 1
+                    && subject.scope.selected_roots[0] == change_hash
+                {
+                    "exact_change"
+                } else if selection_kind == "view"
+                    && rev_node.status == "done"
+                    && signature_verified
+                    && subject.members.iter().any(|member| member == change_hash)
+                {
+                    "signed_view_snapshot"
+                } else {
+                    continue;
+                }
+            } else if selection_kind == "change" {
+                "exact_change"
+            } else if selection_kind == "view" && rev_node.status == "done" && signature_verified {
+                "signed_view_snapshot"
+            } else {
+                "exact_view"
+            };
+            let currently_applicable = if rev_node.status == "done" && signature_verified {
+                let applicable = match coverage_by_view.get(&subject.scope.view) {
+                    Some(set) => set,
+                    None => {
+                        let map = self.review_coverage(
+                            &subject.scope.view,
+                            std::slice::from_ref(&source_node.id),
+                        )?;
+                        let set: BTreeSet<String> = map
+                            .get(&source_node.id)
+                            .into_iter()
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        coverage_by_view.insert(subject.scope.view.clone(), set);
+                        &coverage_by_view[&subject.scope.view]
+                    }
+                };
+                matching_approvals
+                    .iter()
+                    .any(|hash| applicable.contains(hash))
+            } else {
+                false
+            };
+            found.push(RetainedSourceReview {
+                intent: rev_key,
+                uid: summary.uid,
+                path: summary.vault_path,
+                status: rev_node.status,
+                subject: subject_urn,
+                report_hash: subject.report_hash,
+                selection_kind,
+                selection_value,
+                view: subject.scope.view,
+                linked_intents: subject.work.iter().map(|w| w.key.clone()).collect(),
+                signature_verified,
+                currently_applicable,
+                match_kind: match_kind.to_string(),
+            });
+        }
+        found.sort_by(|a, b| {
+            retained_review_rank(a)
+                .cmp(&retained_review_rank(b))
+                .then_with(|| a.intent.cmp(&b.intent))
+        });
+        Ok(found)
+    }
+
+    fn signed_done_needs_fresh_review(
+        &self,
+        key: &str,
+        node: &CanonicalNode,
+        inputs: &bridge::LiftInputs,
+        view: &str,
+    ) -> Result<bool, RepositoryError> {
+        if node.status != "done" || node.kind == "review" {
+            return Ok(false);
+        }
+        let current_hash = bridge::source_content_hash(inputs);
+        if !self.has_signed_review_approval(key, node, Some(&current_hash))? {
+            return Ok(false);
+        }
+        let coverage = self.review_coverage(view, std::slice::from_ref(&node.id))?;
+        Ok(coverage.get(&node.id).is_none_or(Vec::is_empty))
+    }
+
     /// Freeze a report produced by the same review command, without signing or
     /// completing work. Caller holds `lock_review_publication` across generation.
     pub fn prepare_review_subject(&self, report: Value) -> Result<ReviewSubject, RepositoryError> {
-        self.prepare_review_subject_for(report, None)
+        self.prepare_review_subject_for(report, None, false)
     }
 
     /// Bind recorded evidence to the explicitly selected source intent. Snapshot
@@ -692,13 +986,26 @@ impl Repository {
         source: &str,
         report: Value,
     ) -> Result<ReviewSubject, RepositoryError> {
-        self.prepare_review_subject_for(report, Some(source))
+        self.prepare_review_subject_for(report, Some(source), false)
+    }
+
+    /// Prepare a fresh review subject for a signed-done source whose recorded
+    /// content drifted after its prior approval, making old coverage inapplicable.
+    /// Refuses unsigned-done sources and sources whose existing signed coverage
+    /// still applies to current recorded content.
+    pub fn prepare_fresh_source_review_subject(
+        &self,
+        source: &str,
+        report: Value,
+    ) -> Result<ReviewSubject, RepositoryError> {
+        self.prepare_review_subject_for(report, Some(source), true)
     }
 
     fn prepare_review_subject_for(
         &self,
         report: Value,
         source: Option<&str>,
+        fresh: bool,
     ) -> Result<ReviewSubject, RepositoryError> {
         if source.is_none()
             && (matches!(
@@ -743,6 +1050,7 @@ impl Repository {
             let entry = self.vault_intent_show(&key)?;
             let inputs = bridge::inputs_from_entry(&entry)?;
             let node = bridge::lift(&inputs)?;
+            let mut allow_fresh_signed_done = false;
             if source.is_some() {
                 if node.kind == "review" {
                     if node.status == "done"
@@ -762,23 +1070,39 @@ impl Repository {
                 }
                 if node.status == "done" {
                     let current_hash = bridge::source_content_hash(&inputs);
-                    if self.has_signed_review_approval(&key, &node, Some(&current_hash))? {
+                    if !self.has_signed_review_approval(&key, &node, Some(&current_hash))? {
+                        return Err(refused(format!(
+                            "{} is marked done without a signed review approval; \
+                             recover with: atomic review publish --reopen {}",
+                            node.human_key, key
+                        )));
+                    }
+                    if fresh {
+                        let coverage =
+                            self.review_coverage(&scope.view, std::slice::from_ref(&node.id))?;
+                        if !coverage.get(&node.id).is_none_or(Vec::is_empty) {
+                            return Err(refused(format!(
+                                "{} already has applicable signed review coverage for the current \
+                                 recorded content; inspect its retained review instead of opening a fresh review",
+                                node.human_key
+                            )));
+                        }
+                        allow_fresh_signed_done = true;
+                    } else {
                         return Err(refused(format!(
                             "{} is already done with a signed review approval",
                             node.human_key
                         )));
                     }
-                    return Err(refused(format!(
-                        "{} is marked done without a signed review approval; \
-                         recover with: atomic review publish --reopen {}",
-                        node.human_key, key
-                    )));
                 }
             }
-            if node.kind == "review" || node.status == "done" || node.status == "icebox" {
+            if node.kind == "review"
+                || node.status == "icebox"
+                || (node.status == "done" && !allow_fresh_signed_done)
+            {
                 continue;
             }
-            if node.status != "needs-review" {
+            if node.status != "needs-review" && !allow_fresh_signed_done {
                 return Err(refused(format!(
                     "{} is {}, not needs-review",
                     node.human_key, node.status
@@ -865,8 +1189,10 @@ impl Repository {
         })
     }
 
-    /// Publish the evidence as a normal in-progress review work item. No approval
-    /// identity is inferred and no candidate work is marked complete.
+    /// Publish the evidence as a normal in-progress review work item, or return
+    /// an already-retained signed review for the exact pinned subject without
+    /// mutating signed history. No approval identity is inferred and no candidate
+    /// work is marked complete.
     pub fn open_review_intent(
         &self,
         subject: &ReviewSubject,
@@ -874,6 +1200,47 @@ impl Repository {
         let _boundary = self.review_evidence_lock()?;
         if subject.schema != SOURCE_SCHEMA || subject.work.len() != 1 {
             return Err(refused("historical review subjects are retained for verification, not new review generation; select one source intent"));
+        }
+        if subject.scope.project != self.project_id()?.to_urn() {
+            return Err(refused("foreign review project"));
+        }
+        let hash = subject.hash()?;
+        let subject_urn = subject.urn()?;
+        // Inspecting/opening an already-retained verified signed review returns it
+        // verbatim without rewriting historical signed artifacts or failing with
+        // "already done".
+        for (key, summary) in self.vault_manifest()?.intents {
+            if summary.kind != "review" || summary.status != "done" {
+                continue;
+            }
+            let Ok(inputs) = bridge::read_intent(self, &key) else {
+                continue;
+            };
+            let Ok(existing) = bridge::lift(&inputs) else {
+                continue;
+            };
+            if existing
+                .depends_on
+                .iter()
+                .any(|r| r.edge == "reviewSubject" && r.to == subject_urn)
+                && self.has_signed_review_approval(&key, &existing, None)?
+            {
+                let retained = self.retained_review_subject(&subject_urn)?;
+                if serde_json::to_value(&retained).map_err(refused)?
+                    == serde_json::to_value(subject).map_err(refused)?
+                {
+                    return Ok(OpenReview {
+                        intent: key,
+                        uid: summary.uid,
+                        path: summary.vault_path,
+                        subject: subject_urn,
+                        report_hash: subject.report_hash.clone(),
+                        linked_intents: subject.work.iter().map(|w| w.key.clone()).collect(),
+                        status: "done".into(),
+                        reused: true,
+                    });
+                }
+            }
         }
         self.check_review_subject(subject)?;
         if subject
@@ -883,10 +1250,20 @@ impl Repository {
         {
             return Err(refused("no constructible evidence-linked cards to review; inspect the separate coverage diagnostics"));
         }
+        let source_inputs = bridge::read_intent(self, &subject.work[0].key)?;
+        let source_node = bridge::lift(&source_inputs)?;
+        let allow_fresh = self.signed_done_needs_fresh_review(
+            &subject.work[0].key,
+            &source_node,
+            &source_inputs,
+            &subject.scope.view,
+        )?;
         if subject.criterion_review.is_some()
-            && serde_json::to_value(
-                self.prepare_source_review_subject(&subject.work[0].key, subject.report.clone())?,
-            )
+            && serde_json::to_value(self.prepare_review_subject_for(
+                subject.report.clone(),
+                Some(&subject.work[0].key),
+                allow_fresh,
+            )?)
             .map_err(refused)?
                 != serde_json::to_value(subject).map_err(refused)?
         {
@@ -895,9 +1272,8 @@ impl Repository {
             ));
         }
         if subject.criterion_review.is_none() {
-            self.retained_review_subject(&subject.urn()?)?;
+            self.retained_review_subject(&subject_urn)?;
         }
-        let hash = subject.hash()?;
         // Repeated publication of the exact snapshot resumes the same open work.
         for (key, summary) in self.vault_manifest()?.intents {
             if summary.kind != "review" || summary.status != "in_progress" {
@@ -908,15 +1284,17 @@ impl Repository {
             if existing
                 .depends_on
                 .iter()
-                .any(|r| r.edge == "reviewSubject" && r.to == subject.urn().unwrap_or_default())
+                .any(|r| r.edge == "reviewSubject" && r.to == subject_urn)
             {
                 return Ok(OpenReview {
                     intent: key,
                     uid: summary.uid,
                     path: summary.vault_path,
-                    subject: subject.urn()?,
+                    subject: subject_urn,
                     report_hash: subject.report_hash.clone(),
                     linked_intents: subject.work.iter().map(|w| w.key.clone()).collect(),
+                    status: "in_progress".into(),
+                    reused: true,
                 });
             }
             if existing.depends_on.iter().any(|reference| {
@@ -953,9 +1331,11 @@ impl Repository {
             intent: created.id,
             uid: created.uid,
             path: created.intent_file,
-            subject: subject.urn()?,
+            subject: subject_urn,
             report_hash: subject.report_hash.clone(),
             linked_intents: subject.work.iter().map(|w| w.key.clone()).collect(),
+            status: "in_progress".into(),
+            reused: false,
         })
     }
 
@@ -1028,10 +1408,17 @@ impl Repository {
                         work.key, work.key
                     )));
                 }
-                return Err(refused(format!(
-                    "linked source intent '{}' is already done with a signed approval",
-                    work.key
-                )));
+                if !self.signed_done_needs_fresh_review(
+                    &work.key,
+                    &source_node,
+                    &inputs,
+                    &subject.scope.view,
+                )? {
+                    return Err(refused(format!(
+                        "linked source intent '{}' is already done with a signed approval",
+                        work.key
+                    )));
+                }
             }
         }
         let mut source_context = BTreeSet::new();
@@ -1086,7 +1473,13 @@ impl Repository {
             }
             let source_node = bridge::lift(&inputs)?;
             sources.extend(criterion_sources(&source_node, &subject.scope.view_state));
-            if source_node.status != "needs-review" {
+            let fresh_signed_done = self.signed_done_needs_fresh_review(
+                &work.key,
+                &source_node,
+                &inputs,
+                &subject.scope.view,
+            )?;
+            if source_node.status != "needs-review" && !fresh_signed_done {
                 return Err(refused("linked work is no longer needs-review"));
             }
         }
@@ -1286,8 +1679,24 @@ impl Repository {
                 })
                 .ok_or_else(|| refused("linked intent proof missing"))?;
             let resolver = super::provenance_gate::local_did_key_provider(self);
-            let bytes =
-                resolver(signer).ok_or_else(|| refused("linked intent signer key unavailable"))?;
+            let bytes = match resolver(signer) {
+                Some(bytes) => bytes,
+                None => self
+                    .review_workflow_approvals()?
+                    .into_iter()
+                    .find_map(|approval| {
+                        if approval["approvedBy"].as_str() != Some(signer) {
+                            return None;
+                        }
+                        let pk = atomic_identity::keypair::PublicKey::from_base32(
+                            approval["publicKey"].as_str()?,
+                        )
+                        .ok()?;
+                        atomic_canonical::did::did_matches_public_key(signer, &pk)
+                            .then_some(*pk.as_bytes())
+                    })
+                    .ok_or_else(|| refused("linked intent signer key unavailable"))?,
+            };
             let public =
                 atomic_identity::keypair::PublicKey::from_bytes(&bytes).map_err(refused)?;
             atomic_canonical::verify(&signed, &public).map_err(refused)?;
@@ -1476,6 +1885,54 @@ impl Repository {
             approved_by: did,
             completed: completed.into_keys().collect(),
         })
+    }
+}
+
+fn intent_aliases(key: &str, node: &CanonicalNode, uid: Option<&str>) -> BTreeSet<String> {
+    let mut aliases = BTreeSet::new();
+    aliases.insert(key.to_string());
+    aliases.insert(node.id.clone());
+    aliases.insert(node.human_key.clone());
+    if let Some(uid) = uid {
+        aliases.insert(uid.to_string());
+        aliases.insert(format!("urn:atomic:intent:{uid}"));
+    }
+    aliases
+}
+
+fn plan_matches_aliases(
+    repo: &Repository,
+    plan: &super::change_intents::ChangePlanBinding,
+    aliases: &BTreeSet<String>,
+) -> bool {
+    if aliases.contains(&plan.plan_id) {
+        return true;
+    }
+    if let Some(intent) = &plan.intent {
+        if aliases.contains(&intent.id) || aliases.contains(&intent.uid) {
+            return true;
+        }
+    }
+    repo.resolve_intent_key(&plan.plan_id)
+        .ok()
+        .is_some_and(|resolved| aliases.contains(&resolved))
+}
+
+fn retained_review_rank(review: &RetainedSourceReview) -> u8 {
+    let exact_change = review.match_kind == "exact_change";
+    match (
+        review.status.as_str(),
+        review.signature_verified,
+        review.currently_applicable,
+        exact_change,
+    ) {
+        ("done", true, true, true) => 0,
+        ("done", true, true, false) => 1,
+        (status, _, _, true) if status != "done" => 2,
+        (status, _, _, false) if status != "done" => 3,
+        ("done", true, false, true) => 4,
+        ("done", true, false, false) => 5,
+        _ => 6,
     }
 }
 

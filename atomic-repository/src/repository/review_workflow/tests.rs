@@ -2014,3 +2014,306 @@ fn sequential_intent_modifying_same_file_after_insertion_is_not_blocked_by_histo
         second_approval.approval
     );
 }
+
+fn publish_governance(repo: &Repository, session: &str, turn: u32, hash: Hash, plan: &str) {
+    let previous = repo
+        .get_session_ledger(session)
+        .unwrap()
+        .and_then(|(_, turns)| turns.last().map(|t| t.provenance_hash));
+    let mut builder =
+        atomic_core::change::provenance_graph::ProvenanceGraph::builder(session, "test")
+            .timestamp((turn + 1) as i64)
+            .plan_id(plan)
+            .add_change_explained(hash);
+    if let Some(prev) = previous {
+        builder = builder.previous(prev);
+    }
+    let graph = builder.build();
+    let provenance_hash = Hash::of(&graph.serialize().unwrap());
+    repo.publish_provenance_checkpoint(
+        &graph,
+        atomic_core::change::session::SessionTurn {
+            session_id: session.into(),
+            turn_number: turn,
+            goal: None,
+            provenance_hash,
+            change_hashes: vec![hash],
+            previous_provenance: previous,
+            timestamp: (turn + 1) as i64,
+            plan_id: Some(plan.into()),
+            todos: vec![],
+            boundary_start: None,
+            boundary_end: None,
+            outcome: None,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn signed_view_snapshot_review_matches_governed_change_and_supports_fresh_review_after_drift() {
+    let (repo, dir, identity, pair, base_subject) = setup_fixture(1, false, true);
+    let source_key = base_subject.work[0].key.clone();
+    let source_intent = base_subject.work[0].intent.clone();
+    let target = repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .parent_name
+        .unwrap();
+    let governed_hash = repo.effective_history(None).unwrap().last().unwrap().hash;
+    let governed_b32 = governed_hash.to_base32();
+    publish_governance(&repo, "wordle-repro", 0, governed_hash, &source_key);
+
+    // Single unambiguous governed change is detected on the source's view.
+    assert_eq!(
+        repo.unambiguous_governed_change_for_source(&source_key, repo.current_view())
+            .unwrap()
+            .as_deref(),
+        Some(governed_b32.as_str())
+    );
+
+    // Historical scenario: a signed view-snapshot review (like WORD::continuouslee::5)
+    // already exists for this source.
+    let mut view_report = base_subject.report.clone();
+    view_report["selection"] = json!({"kind": "view", "value": repo.current_view()});
+    let view_subject = repo
+        .prepare_source_review_subject(&source_key, view_report)
+        .unwrap();
+    let view_review = repo.open_review_intent(&view_subject).unwrap();
+    assert!(!view_review.reused);
+    assert_eq!(view_review.status, "in_progress");
+    finish_agent_checks(&repo, &view_review);
+    let first_approval = repo
+        .approve_review_intent(&view_review.intent, &identity, &pair, &BTreeMap::new())
+        .unwrap();
+
+    // Capture exact historical signed bytes so we can assert byte-for-byte immutability.
+    let old_review_entry = repo.vault_intent_show(&view_review.intent).unwrap();
+    let old_subject_path = format!("{PREFIX}{}/subject.md", view_subject.hash().unwrap());
+    let old_subject_bytes = repo
+        .vault_retrieve(&old_subject_path)
+        .unwrap()
+        .unwrap()
+        .content_bytes;
+    let old_approval_path = format!("{PREFIX}approvals/{}/approval.md", first_approval.approval);
+    let old_approval_bytes = repo
+        .vault_retrieve(&old_approval_path)
+        .unwrap()
+        .unwrap()
+        .content_bytes;
+
+    // Lookup for (source, governed_change) finds the signed view-snapshot review.
+    let found = repo
+        .find_source_reviews(&source_key, Some(&governed_b32))
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].intent, view_review.intent);
+    assert_eq!(found[0].status, "done");
+    assert_eq!(found[0].match_kind, "signed_view_snapshot");
+    assert!(found[0].signature_verified);
+    assert!(found[0].currently_applicable);
+
+    // Opening the retained signed subject returns the retained signed review verbatim
+    // rather than failing with "already done".
+    let reopened = repo.open_review_intent(&view_subject).unwrap();
+    assert_eq!(reopened.intent, view_review.intent);
+    assert_eq!(reopened.status, "done");
+    assert!(reopened.reused);
+
+    // While existing coverage still applies, opening a fresh review is refused.
+    assert!(repo
+        .prepare_fresh_source_review_subject(&source_key, view_subject.report.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("already has applicable signed review coverage"));
+
+    // --reopen strictly refuses verified signed approvals.
+    assert!(repo
+        .reopen_unsigned_done_intent(&source_key)
+        .unwrap_err()
+        .to_string()
+        .contains("verified signed review approval"));
+    assert!(repo
+        .reopen_unsigned_done_intent(&view_review.intent)
+        .unwrap_err()
+        .to_string()
+        .contains("verified signed review approval"));
+
+    // Content drift invalidates old coverage; insertion stays fail-closed.
+    std::fs::write(dir.path().join("lib.rs"), "pub fn answer() -> u8 { 43 }\n").unwrap();
+    record_path(&repo, "lib.rs");
+    assert!(repo
+        .review_coverage(repo.current_view(), std::slice::from_ref(&source_intent))
+        .unwrap()[&source_intent]
+        .is_empty());
+    assert!(repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .is_err());
+
+    // Historical signed view-snapshot review remains inspectable even after drift,
+    // with currently_applicable = false.
+    let drifted_found = repo
+        .find_source_reviews(&source_key, Some(&governed_b32))
+        .unwrap();
+    assert_eq!(drifted_found.len(), 1);
+    assert_eq!(drifted_found[0].intent, view_review.intent);
+    assert!(drifted_found[0].signature_verified);
+    assert!(!drifted_found[0].currently_applicable);
+
+    // Fresh review path after content drift opens a new change-pinned in_progress review.
+    let members: Vec<_> = repo
+        .effective_history(None)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.hash.to_base32())
+        .collect();
+    let mut fresh_report = base_subject.report.clone();
+    fresh_report["selection"] = json!({"kind": "change", "value": governed_b32});
+    fresh_report["selected_roots"] = json!([governed_b32]);
+    fresh_report["graph"]["scope"]["selected_roots"] = json!([governed_b32]);
+    fresh_report["graph"]["scope"]["dependency_closure"] = json!(members);
+    fresh_report["graph"]["scope"]["source_membership_hash"] = json!(digest(&members).unwrap());
+    fresh_report["graph"]["scope"]["view_state"] = json!(repo
+        .get_view_info(repo.current_view())
+        .unwrap()
+        .state
+        .to_base32());
+    let fresh_subject = repo
+        .prepare_fresh_source_review_subject(&source_key, fresh_report)
+        .unwrap();
+    let fresh_review = repo.open_review_intent(&fresh_subject).unwrap();
+    assert_ne!(fresh_review.intent, view_review.intent);
+    assert_eq!(fresh_review.status, "in_progress");
+    assert!(!fresh_review.reused);
+
+    // Reusing the identical open review succeeds; a second concurrent different open review is refused.
+    let resumed = repo.open_review_intent(&fresh_subject).unwrap();
+    assert_eq!(resumed.intent, fresh_review.intent);
+    assert!(resumed.reused);
+    let mut other_report = fresh_subject.report.clone();
+    other_report["graph"]["diagnostics"] = json!(["different concurrent report"]);
+    let other_subject = repo
+        .prepare_fresh_source_review_subject(&source_key, other_report)
+        .unwrap();
+    assert!(repo
+        .open_review_intent(&other_subject)
+        .unwrap_err()
+        .to_string()
+        .contains("already has open review"));
+
+    // Before approving the fresh review, coverage and insertion stay fail-closed.
+    assert!(repo
+        .review_coverage(repo.current_view(), std::slice::from_ref(&source_intent))
+        .unwrap()[&source_intent]
+        .is_empty());
+    assert!(repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .is_err());
+
+    // Approve the fresh review with a DIFFERENT human reviewer to also prove signer
+    // key resolution and preservation of original authorship.
+    finish_agent_checks(&repo, &fresh_review);
+    let second_pair = KeyPair::generate();
+    let second_reviewer = Identity::new("second-reviewer", &second_pair);
+    let second_approval = repo
+        .approve_review_intent(
+            &fresh_review.intent,
+            &second_reviewer,
+            &second_pair,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert_ne!(second_approval.approval, first_approval.approval);
+
+    // Old signed review, subject, and approval remain byte-for-byte immutable and verifiable.
+    assert_eq!(
+        repo.vault_intent_show(&view_review.intent)
+            .unwrap()
+            .content_bytes,
+        old_review_entry.content_bytes
+    );
+    assert_eq!(
+        repo.vault_retrieve(&old_subject_path)
+            .unwrap()
+            .unwrap()
+            .content_bytes,
+        old_subject_bytes
+    );
+    assert_eq!(
+        repo.vault_retrieve(&old_approval_path)
+            .unwrap()
+            .unwrap()
+            .content_bytes,
+        old_approval_bytes
+    );
+    verified_approval(&old_approval_bytes).unwrap();
+    assert_eq!(repo.review_workflow_approvals().unwrap().len(), 2);
+
+    // Lookup now prioritizes the applicable exact-change review while keeping the historical one.
+    let final_found = repo
+        .find_source_reviews(&source_key, Some(&governed_b32))
+        .unwrap();
+    assert_eq!(final_found.len(), 2);
+    assert_eq!(final_found[0].intent, fresh_review.intent);
+    assert_eq!(final_found[0].match_kind, "exact_change");
+    assert!(final_found[0].currently_applicable);
+    assert_eq!(final_found[1].intent, view_review.intent);
+    assert_eq!(final_found[1].match_kind, "signed_view_snapshot");
+    assert!(!final_found[1].currently_applicable);
+
+    // Coverage and insertion now succeed via the fresh approval.
+    assert_eq!(
+        repo.review_coverage(repo.current_view(), std::slice::from_ref(&source_intent))
+            .unwrap()[&source_intent],
+        vec![second_approval.approval.clone()]
+    );
+    let inserted = repo
+        .insert_from_view(crate::CrossViewInsertOptions::new("candidate", &target))
+        .unwrap();
+    assert_eq!(
+        inserted.review_approval.unwrap().approval,
+        second_approval.approval
+    );
+}
+
+#[test]
+fn governance_resolution_falls_back_when_zero_or_multiple_changes_exist_and_rejects_foreign_change()
+{
+    let (repo, dir, _identity, _pair, base_subject) = setup_fixture(1, false, true);
+    let source_key = base_subject.work[0].key.clone();
+    let first = repo.effective_history(None).unwrap().last().unwrap().hash;
+
+    // 0 governing changes -> falls back to view snapshot (None), explicit change refused.
+    assert!(repo
+        .unambiguous_governed_change_for_source(&source_key, repo.current_view())
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .verify_change_governs_source(&source_key, &first.to_base32())
+        .is_err());
+
+    // 1 governing change -> unambiguous.
+    publish_governance(&repo, "gov-multi", 0, first, &source_key);
+    assert_eq!(
+        repo.unambiguous_governed_change_for_source(&source_key, repo.current_view())
+            .unwrap()
+            .as_deref(),
+        Some(first.to_base32().as_str())
+    );
+
+    // 2 governing changes -> auto-selection returns None (view fallback), while explicit
+    // --change still validates either governed change.
+    std::fs::write(dir.path().join("lib.rs"), "pub fn answer() -> u8 { 44 }\n").unwrap();
+    record_path(&repo, "lib.rs");
+    let second = repo.effective_history(None).unwrap().last().unwrap().hash;
+    publish_governance(&repo, "gov-multi", 1, second, &source_key);
+    assert!(repo
+        .unambiguous_governed_change_for_source(&source_key, repo.current_view())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        repo.verify_change_governs_source(&source_key, &second.to_base32())
+            .unwrap(),
+        second.to_base32()
+    );
+}

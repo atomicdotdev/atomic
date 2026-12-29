@@ -30,6 +30,7 @@ const REVIEW_READS: &[&str] = &[
     "GenerateReview",
     "RenderReview",
     "PrepareSourceReview",
+    "FindSourceReviews",
     "GetReview",
     "InspectReviews",
 ];

@@ -378,3 +378,204 @@ fn reopen_cli_recovers_unsigned_done_deadlock_end_to_end() {
     );
     assert_eq!(approved["status"], "approved");
 }
+
+#[test]
+fn cli_source_review_defaults_to_governed_change_falls_back_to_view_reuses_signed_done_and_supports_fresh_after_drift(
+) {
+    use atomic_core::types::Base32;
+
+    // 1. Governed change: `--source` with no `--change` binds to that exact change.
+    let (root, global, work, _criterion, _view) = fixture("lib.rs");
+    let governed = {
+        let repo = Repository::open_readonly(root.path()).unwrap();
+        repo.effective_history(None)
+            .unwrap()
+            .last()
+            .unwrap()
+            .hash
+            .to_base32()
+    };
+    let preview = cli(
+        root.path(),
+        global.path(),
+        &[
+            "review",
+            "publish",
+            "--source",
+            &work,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(preview["subject"]["report"]["selection"]["kind"], "change");
+    assert_eq!(preview["subject"]["report"]["selection"]["value"], governed);
+
+    // 2. Open and sign the change-pinned review.
+    let published = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", "--source", &work, "--json"],
+    );
+    let review = published["review"]["intent"].as_str().unwrap().to_string();
+    {
+        let repo = Repository::open(root.path()).unwrap();
+        let inputs = intent_bridge::read_intent(&repo, &review).unwrap();
+        let body = inputs
+            .body
+            .lines()
+            .map(|line| {
+                if line.starts_with("::review-card{") {
+                    line.replace(
+                        "outcome=pending",
+                        "outcome=met rationale=\"Verified change-pinned review\" evidence=\"lib.rs\"",
+                    )
+                } else if line.starts_with(":::task{") {
+                    line.replace("status=open", "status=done")
+                } else {
+                    line.into()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        repo.vault_intent_update(
+            &review,
+            IntentUpdateOptions {
+                content: Some(body),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let approved = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", &review, "--approve", "--json"],
+    );
+    assert_eq!(approved["status"], "approved");
+
+    // 3. After approval, opening the same source+change returns the retained signed
+    // review rather than failing with "already done".
+    let reopened = cli(
+        root.path(),
+        global.path(),
+        &[
+            "review", "publish", "--source", &work, "--change", &governed, "--json",
+        ],
+    );
+    assert_eq!(reopened["status"], "done");
+    assert_eq!(reopened["reused"], true);
+    assert_eq!(reopened["currently_applicable"], true);
+    assert_eq!(reopened["review"]["intent"], review);
+
+    // 4. --reopen still refuses verified signed approvals.
+    let reopen_out = Command::new(env!("CARGO_BIN_EXE_atomic"))
+        .current_dir(root.path())
+        .env("ATOMIC_CONFIG_DIR", global.path())
+        .env("ATOMIC_SERVICE", "local")
+        .args(["review", "publish", "--reopen", &work])
+        .output()
+        .unwrap();
+    assert!(!reopen_out.status.success());
+    assert!(String::from_utf8_lossy(&reopen_out.stderr).contains("verified signed review approval"));
+
+    // 5. After recorded content drift, `--fresh` opens a new review while old approval stays intact.
+    {
+        let repo = Repository::open(root.path()).unwrap();
+        let wc = repo.require_working_copy_id().unwrap();
+        std::fs::write(root.path().join("lib.rs"), "pub fn answer() -> u8 { 99 }\n").unwrap();
+        repo.record(
+            wc,
+            ChangeHeader::new("post-approval content drift"),
+            RecordOptions::new()
+                .with_all(true)
+                .save_to_store(true)
+                .apply_after_record(true)
+                .enrich_kg(false),
+        )
+        .unwrap();
+    }
+    let fresh = cli(
+        root.path(),
+        global.path(),
+        &["review", "publish", "--source", &work, "--fresh", "--json"],
+    );
+    assert_eq!(fresh["status"], "in_progress");
+    assert_ne!(fresh["review"]["intent"], review);
+    assert_eq!(
+        Repository::open_readonly(root.path())
+            .unwrap()
+            .review_workflow_approvals()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 6. Ungoverned human-authored work with no plan_id still falls back to view snapshot.
+    let ungoverned_root = tempfile::tempdir().unwrap();
+    let ungoverned_global = tempfile::tempdir().unwrap();
+    let ungoverned_work = {
+        let repo = Repository::init(ungoverned_root.path()).unwrap();
+        repo.init_vault().unwrap();
+        let wc = repo.require_working_copy_id().unwrap();
+        std::fs::write(
+            ungoverned_root.path().join("human.rs"),
+            "pub fn human() -> u8 { 7 }\n",
+        )
+        .unwrap();
+        repo.add(wc, "human.rs", TrackingOptions::default())
+            .unwrap();
+        repo.record(
+            wc,
+            ChangeHeader::new("human change without plan_id"),
+            RecordOptions::new()
+                .with_all(true)
+                .save_to_store(true)
+                .apply_after_record(true)
+                .enrich_kg(false),
+        )
+        .unwrap();
+        let created = repo
+            .vault_intent_create(IntentCreateOptions {
+                title: "Human-authored work".into(),
+                priority: None,
+                assignee: None,
+                labels: vec![],
+                session_id: None,
+                turn_id: None,
+                kind: None,
+            })
+            .unwrap();
+        repo.vault_intent_update(
+            &created.id,
+            IntentUpdateOptions {
+                content: Some(format!(
+                    ":::why\nHuman work without agent governance.\n:::\n:::acceptance-criterion{{#{}-ac-1 status=met verifiedBy=human evidence=human.rs}}\nFunction returns 7.\n:::\n:::task{{#{}-1 status=done criteria={}-ac-1}}\nImplement human.rs.\n:::\n",
+                    created.uid, created.uid, created.uid
+                )),
+                status: Some("needs-review".into()),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        created.id
+    };
+    let view_preview = cli(
+        ungoverned_root.path(),
+        ungoverned_global.path(),
+        &[
+            "review",
+            "publish",
+            "--source",
+            &ungoverned_work,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        view_preview["subject"]["report"]["selection"]["kind"],
+        "view"
+    );
+}
