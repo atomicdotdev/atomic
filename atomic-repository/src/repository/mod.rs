@@ -131,6 +131,7 @@ mod revise;
 mod sandbox;
 mod schema_upgrade;
 mod semantic_closure;
+pub use semantic_closure::ViewSemanticLine;
 mod semantic_materialize;
 mod semantic_review;
 mod set_id;

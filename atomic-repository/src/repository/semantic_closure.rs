@@ -25,18 +25,30 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use atomic_core::change::Change;
 use atomic_core::crdt::{BranchId, BranchOp, TrunkId};
 use atomic_core::pristine::GraphVisibilityClosure;
-use atomic_core::types::{Hash, NodeId};
+use atomic_core::types::{ChangePosition, Hash, NodeId};
 
 /// How many closures the memo keeps side by side. Plain commits share one
 /// key; each merge commit brings its own exclusion set.
 const CLOSURE_CAPACITY: usize = 4;
 
+/// One alive semantic line of a trunk in a view's effective closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewSemanticLine {
+    /// Stable semantic line identity.
+    pub branch: BranchId,
+    /// Owning change hash and byte range within that change's content blob,
+    /// when the line's latest visible Insert/Modify carried a content range.
+    pub vertex: Option<(Hash, ChangePosition, ChangePosition)>,
+}
+
 /// Every branch one closure has observed on a trunk: whether its last
-/// operation left it alive, and its latest predecessor.
+/// operation left it alive, its latest predecessor, and its latest bound
+/// content range from a visible Insert or Modify.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TrunkBranchState {
     pub(super) alive: HashMap<BranchId, bool>,
     pub(super) after: BTreeMap<BranchId, Option<BranchId>>,
+    pub(super) vertices: HashMap<BranchId, (NodeId, ChangePosition, ChangePosition)>,
 }
 
 /// Folded branch state for the most recently aligned closures; the closure
@@ -155,8 +167,17 @@ impl SemanticClosureMemo {
                         state
                             .after
                             .insert(branch, after.map(|id| resolve_branch(change_id, id)));
+                        if let Some((start, end)) = line.content_range() {
+                            state.vertices.insert(branch, (change_id, start, end));
+                        }
                     }
-                    BranchOp::Modify { .. } | BranchOp::Restore { .. } => {
+                    BranchOp::Modify { .. } => {
+                        state.alive.insert(branch, true);
+                        if let Some((start, end)) = line.content_range() {
+                            state.vertices.insert(branch, (change_id, start, end));
+                        }
+                    }
+                    BranchOp::Restore { .. } => {
                         state.alive.insert(branch, true);
                     }
                     BranchOp::Delete { .. } => {
@@ -210,6 +231,113 @@ fn resolve_branch(change_id: NodeId, raw: BranchId) -> BranchId {
         BranchId::new(change_id, raw.branch_idx())
     } else {
         raw
+    }
+}
+
+#[cfg(test)]
+mod vertex_tests {
+    use super::*;
+    use atomic_core::change::ops::{FileOps, LineOps};
+    use atomic_core::change::ChangeHeader;
+    use atomic_core::crdt::{LeafOp, TrunkOp};
+    use atomic_core::diff::token::TokenKind;
+
+    fn make_change(file_ops: Vec<FileOps>, contents: Vec<u8>) -> Change {
+        let mut change = Change::new(ChangeHeader::new("test"), vec![], contents, vec![]);
+        change.hashed.file_ops = file_ops;
+        change
+    }
+
+    #[test]
+    fn fold_tracks_vertices_across_insert_modify_delete_restore_and_reparent() {
+        let ch1 = NodeId::new(1);
+        let ch2 = NodeId::new(2);
+        let ch3 = NodeId::new(3);
+        let ch4 = NodeId::new(4);
+        let trunk = TrunkId::new(ch1, 0);
+        let b0 = BranchId::new(ch1, 0);
+        let b1 = BranchId::new(ch1, 1);
+
+        let mut add = FileOps::create(TrunkId::ROOT, "f.txt".into(), None);
+        let mut l0 = LineOps::insert(
+            BranchId::new(NodeId::ROOT, 0),
+            None,
+            vec![LeafOp::Insert {
+                after: None,
+                kind: TokenKind::Word,
+                content: b"one\n".to_vec(),
+            }],
+        );
+        l0.set_content_range(ChangePosition::new(0), ChangePosition::new(4));
+        let mut l1 = LineOps::insert(
+            BranchId::new(NodeId::ROOT, 1),
+            Some(BranchId::new(NodeId::ROOT, 0)),
+            vec![LeafOp::Insert {
+                after: None,
+                kind: TokenKind::Word,
+                content: b"two\n".to_vec(),
+            }],
+        );
+        l1.set_content_range(ChangePosition::new(4), ChangePosition::new(8));
+        add.add_line_op(l0);
+        add.add_line_op(l1);
+        let c1 = make_change(vec![add], b"one\ntwo\n".to_vec());
+
+        let mut modify = FileOps::edit(trunk, "f.txt".into());
+        let mut mod_l1 = LineOps::modify(
+            b1,
+            vec![],
+            vec![LeafOp::Insert {
+                after: None,
+                kind: TokenKind::Word,
+                content: b"TWO\n".to_vec(),
+            }],
+        );
+        mod_l1.set_content_range(ChangePosition::new(10), ChangePosition::new(14));
+        modify.add_line_op(mod_l1);
+        let c2 = make_change(vec![modify], vec![0u8; 14]);
+
+        let mut del = FileOps::edit(trunk, "f.txt".into());
+        del.add_line_op(LineOps::delete_empty(b1));
+        let c3 = make_change(vec![del], vec![]);
+
+        let mut restore_and_reparent = FileOps::edit(trunk, "f.txt".into());
+        restore_and_reparent.add_line_op(LineOps::restore(b1));
+        restore_and_reparent.add_line_op(LineOps::new(
+            b1,
+            BranchOp::Reparent {
+                branch: b1,
+                new_after: None,
+            },
+        ));
+        let c4 = make_change(vec![restore_and_reparent], vec![]);
+
+        let mut memo = SemanticClosureMemo::default();
+        let visibility = GraphVisibilityClosure::empty();
+        memo.align("dev", &[], &visibility);
+        memo.fold(ch1, &c1);
+        memo.fold(ch2, &c2);
+        memo.fold(ch3, &c3);
+        memo.fold(ch4, &c4);
+
+        let state = memo.trunk(&trunk);
+        assert_eq!(state.alive.get(&b0), Some(&true));
+        assert_eq!(state.alive.get(&b1), Some(&true));
+        assert_eq!(
+            state.vertices.get(&b0),
+            Some(&(ch1, ChangePosition::new(0), ChangePosition::new(4)))
+        );
+        // Modify updated b1's vertex, and subsequent Delete + Restore + Reparent
+        // preserved the modified vertex rather than clearing or overwriting it.
+        assert_eq!(
+            state.vertices.get(&b1),
+            Some(&(ch2, ChangePosition::new(10), ChangePosition::new(14)))
+        );
+        assert_eq!(state.after.get(&b1), Some(&None));
+        assert!(!matches!(
+            c4.file_ops()[0].trunk_op(),
+            Some(TrunkOp::ProjectedSpanEdit { .. })
+        ));
     }
 }
 

@@ -1861,7 +1861,7 @@ impl Repository {
     /// records them (the same fold the foreign record and the staged replay
     /// use), so positional Delete/Modify ops bind the branches the view's
     /// lines actually are.
-    pub fn view_alive_branches_in_order<
+    fn view_alive_branches_in_order<
         T: atomic_core::pristine::GraphTxnT
             + atomic_core::pristine::TreeTxnT
             + atomic_core::pristine::CrdtTxnT,
@@ -1878,6 +1878,41 @@ impl Repository {
             .into_iter()
             .filter(|branch| state.alive.get(branch) == Some(&true))
             .collect())
+    }
+
+    /// Resolve a trunk's alive semantic lines in file order within `view_name`'s
+    /// visibility closure, pairing each line with its latest visible owning
+    /// change and content byte range from the same single closure fold.
+    pub fn view_semantic_lines_in_order<
+        T: atomic_core::pristine::GraphTxnT
+            + atomic_core::pristine::TreeTxnT
+            + atomic_core::pristine::CrdtTxnT,
+    >(
+        &self,
+        txn: &T,
+        view_name: &str,
+        visibility: &atomic_core::pristine::GraphVisibilityClosure,
+        trunk: atomic_core::crdt::TrunkId,
+    ) -> crate::error::Result<Vec<ViewSemanticLine>> {
+        let state = self
+            .semantic_closure_trunk_state(txn, view_name, &[], visibility, trunk)
+            .map_err(|reason| RepositoryError::InvalidRepository { reason })?;
+        let observed = semantic_branch_order(&state.after)
+            .map_err(|reason| RepositoryError::InvalidRepository { reason })?;
+        let mut lines = Vec::new();
+        for branch in observed {
+            if state.alive.get(&branch) != Some(&true) {
+                continue;
+            }
+            let vertex = match state.vertices.get(&branch) {
+                Some(&(change_id, start, end)) => txn
+                    .get_external(change_id)?
+                    .map(|owner| (owner, start, end)),
+                None => None,
+            };
+            lines.push(ViewSemanticLine { branch, vertex });
+        }
+        Ok(lines)
     }
 
     /// The branch state of `trunk` in the assembly closure, folded once per
