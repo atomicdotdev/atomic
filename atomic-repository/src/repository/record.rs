@@ -1861,7 +1861,7 @@ impl Repository {
     /// records them (the same fold the foreign record and the staged replay
     /// use), so positional Delete/Modify ops bind the branches the view's
     /// lines actually are.
-    fn view_alive_branches_in_order<
+    pub fn view_alive_branches_in_order<
         T: atomic_core::pristine::GraphTxnT
             + atomic_core::pristine::TreeTxnT
             + atomic_core::pristine::CrdtTxnT,

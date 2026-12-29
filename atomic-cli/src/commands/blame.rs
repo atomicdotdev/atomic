@@ -17,8 +17,7 @@
 use std::collections::HashMap;
 
 use atomic_core::change::Change;
-use atomic_core::crdt::queries::iter_trunk_branches_in_file_order;
-use atomic_core::crdt::tables::{decode_branch_id, decode_trunk_id};
+use atomic_core::crdt::BranchId;
 use atomic_core::pristine::{CrdtTxnT, GraphTxnT, TreeTxnT, ViewTxnT};
 use atomic_core::types::{Base32, Hash};
 use atomic_repository::Repository;
@@ -181,33 +180,42 @@ impl Command for Blame {
                     ),
                 })?;
 
-            let branch_ids: Vec<atomic_core::crdt::BranchId> =
-                iter_trunk_branches_in_file_order(&txn, trunk)
-                    .map_err(|e| CliError::Repository(e.into()))?;
-            let branch_keys: Vec<[u8; 12]> = branch_ids
-                .iter()
-                .map(atomic_core::crdt::tables::encode_branch_id)
-                .collect();
+            // Liveness and order come from this view's closure; the shared
+            // branch rows also hold other views' and unrecorded lines.
+            let visibility = atomic_repository::graph_visibility_closure(&txn, &view_state)
+                .map_err(CliError::Repository)?;
+            let branch_ids = repo
+                .view_alive_branches_in_order(&txn, &view, &visibility, trunk)
+                .map_err(|reason| CliError::Internal(anyhow::anyhow!(reason)))?;
 
-            for branch_key in branch_keys {
-                let branch = txn
-                    .get_crdt_branch(&branch_key)
-                    .map_err(|e| CliError::Repository(e.into()))?;
-                let Some(branch) = branch else { continue };
-                if !branch.state.is_alive() {
+            // The shared branch-to-vertex row keeps the last write from any
+            // view, so take each line's bytes from this view's changes too.
+            let mut vertices = HashMap::new();
+            for &change_id in visibility.iter_dependency_first() {
+                if change_id.is_root() {
                     continue;
                 }
-                let Some(vertex) = txn
-                    .get_crdt_branch_vertex(&branch_key)
+                let Some(owner) = txn
+                    .get_external(change_id)
                     .map_err(|e| CliError::Repository(e.into()))?
                 else {
-                    skipped_unbound += 1;
                     continue;
                 };
-                let Some(owner) = txn
-                    .get_external(vertex.change)
-                    .map_err(|e| CliError::Repository(e.into()))?
-                else {
+                let change = repo.load_change(&owner).map_err(CliError::Repository)?;
+                for line in change.file_ops().iter().flat_map(|ops| ops.line_ops()) {
+                    let Some((start, end)) = line.content_range() else {
+                        continue;
+                    };
+                    let mut branch = line.branch_id();
+                    if branch.change_id().is_root() {
+                        branch = BranchId::new(change_id, branch.branch_idx());
+                    }
+                    vertices.insert(branch, (owner, start, end));
+                }
+            }
+
+            for (index, branch_id) in branch_ids.iter().enumerate() {
+                let Some(&(owner, start, end)) = vertices.get(branch_id) else {
                     skipped_unbound += 1;
                     continue;
                 };
@@ -215,17 +223,16 @@ impl Command for Blame {
                     Some(change) => change.clone(),
                     None => repo.load_change(&owner).map_err(CliError::Repository)?,
                 };
-                let start = usize::try_from(vertex.start.get()).unwrap_or(0);
-                let end = usize::try_from(vertex.end.get()).unwrap_or(0);
+                let start = usize::try_from(start.get()).unwrap_or(0);
+                let end = usize::try_from(end.get()).unwrap_or(0);
                 let content: Vec<u8> = if start <= end && end <= change.contents.len() {
                     change.contents[start..end].to_vec()
                 } else {
                     Vec::new()
                 };
                 changes.insert(owner, change);
-                let decoded = decode_branch_id(&branch_key);
                 lines.push(LineAttribution {
-                    line_number: decoded.branch_idx() as usize + 1,
+                    line_number: index + 1,
                     owners: vec![owner],
                     content,
                 });
