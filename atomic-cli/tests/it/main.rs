@@ -11,6 +11,7 @@ mod agent_capture_oracle_cb12a_test;
 mod agent_error_integration_test;
 mod agent_git_commit_absorb_test;
 mod agent_repair_cb12a_test;
+mod blame_view_isolation_test;
 mod bridge_agent_workflow_regression_test;
 mod build_version_integration_test;
 mod change_ledger_integration_test;
