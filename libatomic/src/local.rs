@@ -179,6 +179,9 @@ impl LocalService {
                 crate::atomic::PrepareSourceReviewRequest,
                 prepare_source_review
             ),
+            "/atomic.ReviewService/FindSourceReviews" => {
+                review_call!(crate::atomic::FindSourceReviewsRequest, find_source_reviews)
+            }
             "/atomic.ReviewService/OpenReview" => {
                 review_call!(crate::atomic::OpenReviewRequest, open_review)
             }

@@ -251,12 +251,29 @@ stopping at a report or an unfilled scaffold. Follow the complete
 ```sh
 atomic review publish --source <source-intent> --json
 atomic review publish --source <source-intent> --change <hash> --findings <observations.json> --json
+# If recorded content drifted after a prior signed approval:
+atomic review publish --source <source-intent> --fresh --json
 ```
+
+When `--change` is omitted, `--source` binds automatically to the source's
+single unambiguous recorded governing change on its assigned active view so
+change-level UIs match the retained review, and falls back explicitly to the
+source's recorded view snapshot when zero, multiple, or ambiguous governing
+changes exist (preserving human-authored work with no fabricated `plan_id`).
+For a source that is already signed `done`, calling `review publish --source`
+(with or without `--change`) inspects and returns the matching retained signed
+review (including a signed view-snapshot review whose `members` cover that
+governed change) without rewriting history. If later recorded content drift
+makes prior signed coverage inapplicable, start a new review with `--fresh`;
+old signed reviews, subjects, and approvals remain immutable and `--reopen`
+remains strictly for unsigned `done` recovery.
 
 Use the returned `review.intent`, `review.path`, `review.subject` and
 `review.report_hash`. Reuse an explicitly supplied review intent; do not create a
 feature/bug intent, hand-author the review scaffold, or duplicate review work.
-The generated review stays `in_progress`; linked work stays `needs-review`.
+The generated review stays `in_progress`; linked work stays `needs-review` (or
+retains its prior signed `done` revision during a `--fresh` post-drift review
+until the new approval lands).
 
 Read the retained report and the generated Markdown, then fill the agent-owned
 criterion tasks with actual judgments, rationale and evidence, and mark

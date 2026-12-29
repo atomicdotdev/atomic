@@ -29,21 +29,27 @@ enum Action {
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(super) struct PublishArgs {
     /// Exact review intent to approve; never inferred from the view.
-    #[arg(value_name="REVIEW", requires="approve", conflicts_with_all=["source", "change", "findings", "dry_run", "cancel", "reopen"])]
+    #[arg(value_name="REVIEW", requires="approve", conflicts_with_all=["source", "change", "findings", "fresh", "dry_run", "cancel", "reopen"])]
     intent: Option<String>,
     /// Sign the criterion judgments and complete this review and its source intent.
     /// Normal recording remains separate. Does not insert or push.
     #[arg(long, requires = "intent")]
     approve: bool,
     /// The one source intent whose original acceptance criteria will be reviewed.
+    /// Binds to its single unambiguous recorded governing change when present on
+    /// the active view, otherwise falls back to its recorded view snapshot.
     #[arg(long, value_name="INTENT", required_unless_present_any=["approve", "cancel", "reopen"])]
     source: Option<String>,
-    /// Optional recorded change selector; ownership must still match --source.
+    /// Optional recorded change selector; requires unambiguous recorded governance for --source.
     #[arg(long)]
     change: Option<String>,
     /// Exact-scope observations prepared by the inspecting agent.
     #[arg(long, value_name = "FILE", requires = "change")]
     findings: Option<PathBuf>,
+    /// Start a fresh review for a signed-done source after recorded content drift
+    /// makes prior signed coverage inapplicable. Old signed artifacts stay immutable.
+    #[arg(long, requires = "source")]
+    fresh: bool,
     /// Existing local signing identity. No credentials or grants are created.
     #[arg(long, requires = "approve")]
     identity: Option<String>,
@@ -55,11 +61,11 @@ pub(super) struct PublishArgs {
     dry_run: bool,
     #[arg(long)]
     json: bool,
-    /// Recovery: reopen an unsigned `done` review or source intent.
-    #[arg(long, value_name="INTENT", conflicts_with_all=["source", "change", "findings", "dry_run", "approve", "identity", "cancel"])]
+    /// Recovery: reopen an unsigned `done` review or source intent (refuses verified signed approvals).
+    #[arg(long, value_name="INTENT", conflicts_with_all=["source", "change", "findings", "fresh", "dry_run", "approve", "identity", "cancel"])]
     reopen: Option<String>,
     /// Cleanup only: cancel a retained job from the former agent publisher.
-    #[arg(long, conflicts_with_all=["source", "change", "findings", "dry_run", "approve", "identity", "reopen"])]
+    #[arg(long, conflicts_with_all=["source", "change", "findings", "fresh", "dry_run", "approve", "identity", "reopen"])]
     cancel: Option<String>,
     #[command(subcommand)]
     action: Option<Action>,
@@ -183,13 +189,49 @@ pub(super) fn run(args: &PublishArgs) -> CliResult<()> {
                 .ok_or_else(|| invalid("Supply --source <intent>"))?,
             change: args.change.clone(),
             findings: incremental::input(args.findings.as_deref(), 1024 * 1024)?,
+            fresh: args.fresh,
         },
     )?;
     if args.dry_run {
         println!("{}", serde_json::to_string_pretty(&plan).map_err(invalid)?);
     } else {
         let opened = workflow::open(&repo, &plan.subject)?;
-        if args.json {
+        if let Some(existing) = &plan.existing_review {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": existing.status,
+                        "review": opened,
+                        "existing_review": existing,
+                        "reused": true,
+                        "currently_applicable": existing.currently_applicable,
+                        "human_approval": false,
+                        "insertion": false,
+                        "push": false
+                    }))
+                    .map_err(invalid)?
+                );
+            } else {
+                println!(
+                    "Retained review: {} ({})\nFile: .vault/{}\nSource: {}\nSelection: {} ({})\nSignature verified: {}\nCurrently applicable: {}",
+                    opened.intent,
+                    existing.status,
+                    opened.path,
+                    plan.subject.work[0].key,
+                    existing.selection_kind,
+                    existing.selection_value.as_deref().unwrap_or(&existing.view),
+                    existing.signature_verified,
+                    existing.currently_applicable
+                );
+                if existing.status == "done" && !existing.currently_applicable {
+                    println!(
+                        "Recorded content has drifted since {} was signed; start a fresh review without rewriting history:\n  atomic review publish --source {} --fresh",
+                        opened.intent, plan.subject.work[0].key
+                    );
+                }
+            }
+        } else if args.json {
             println!("{}", serde_json::to_string_pretty(&json!({"status":"in_progress", "review":opened, "human_approval":false, "insertion":false, "push":false})).map_err(invalid)?);
         } else {
             println!("Review intent: {}\nFile: .vault/{}\nSource: {}\nJudge each original criterion, then a human can approve:\n  atomic review publish {} --approve [--identity <name>]", opened.intent, opened.path, plan.subject.work[0].key, opened.intent);

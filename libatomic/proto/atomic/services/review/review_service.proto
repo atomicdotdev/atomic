@@ -30,6 +30,14 @@ service ReviewService {
     option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
     option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
   }
+  rpc FindSourceReviews(FindSourceReviewsRequest) returns (FindSourceReviewsResponse) {
+    option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
+    option (atomic.required_capability) = "review.read";
+    option (atomic.allowed_caller) = CALLER_CLASS_LOCAL;
+    option (atomic.allowed_caller) = CALLER_CLASS_REMOTE_IDENTITY;
+    option (atomic.allowed_caller) = CALLER_CLASS_SANDBOX;
+    option (atomic.effect) = RPC_EFFECT_REPOSITORY_READ;
+  }
   rpc GetReview(GetReviewRequest) returns (GetReviewResponse) {
     option (atomic.execution_scope) = EXECUTION_SCOPE_BOTH;
     option (atomic.required_capability) = "review.read";

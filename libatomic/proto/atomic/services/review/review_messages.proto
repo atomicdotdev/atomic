@@ -47,6 +47,9 @@ message PrepareSourceReviewRequest {
   string source_intent = 2;
   optional string change = 3;
   optional bytes findings = 4;
+  // Explicitly prepare a fresh review after recorded content drift makes prior
+  // signed coverage inapplicable. Historical signed artifacts stay immutable.
+  bool fresh = 5;
 }
 message PrepareSourceReviewResponse {
   // atomic.review.subject.v1. Forward unchanged to OpenReview; do not reconstruct
@@ -55,6 +58,17 @@ message PrepareSourceReviewResponse {
   string markdown = 2;
   string subject_ref = 3;
   string report_hash = 4;
+  // atomic.review.retained.v1. Present when PrepareSourceReview returned an
+  // already-retained review instead of preparing a brand-new subject.
+  optional VersionedBytes existing_review = 5;
+}
+message FindSourceReviewsRequest {
+  RepositoryRef repository = 1;
+  string source_intent = 2;
+  optional string change = 3;
+}
+message FindSourceReviewsResponse {
+  VersionedBytes reviews = 1; // atomic.review.lookup.v1
 }
 message OpenReviewRequest {
   RepositoryRef repository = 1;

@@ -598,6 +598,197 @@ async fn local_only_mutations_and_malformed_inputs_fail_before_using_host_creden
 }
 
 #[tokio::test]
+async fn rpc_binds_governed_change_reuses_signed_done_and_supports_find_and_fresh_after_drift() {
+    use atomic_core::types::Base32;
+
+    let fixture = Fixture::new();
+    let repo = Repository::open(fixture.dir.path()).unwrap();
+    let governed = repo.effective_history(None).unwrap().last().unwrap().hash;
+    let governed_b32 = governed.to_base32();
+    let graph =
+        atomic_core::change::provenance_graph::ProvenanceGraph::builder("rpc-governance", "test")
+            .timestamp(1)
+            .plan_id(&fixture.source)
+            .add_change_explained(governed)
+            .build();
+    let provenance_hash = atomic_core::types::Hash::of(&graph.serialize().unwrap());
+    repo.publish_provenance_checkpoint(
+        &graph,
+        atomic_core::change::session::SessionTurn {
+            session_id: "rpc-governance".into(),
+            turn_number: 0,
+            goal: None,
+            provenance_hash,
+            change_hashes: vec![governed],
+            previous_provenance: None,
+            timestamp: 1,
+            plan_id: Some(fixture.source.clone()),
+            todos: vec![],
+            boundary_start: None,
+            boundary_end: None,
+            outcome: None,
+        },
+    )
+    .unwrap();
+    drop(repo);
+
+    let (service, reference) = fixture.connect().await;
+
+    // 1. PrepareSourceReview with no explicit change binds automatically to the
+    // single unambiguous governed change.
+    let prepared = prepare(&service, &reference, &fixture.source).await;
+    assert!(prepared.existing_review.is_none());
+    let subject_val: Value =
+        serde_json::from_slice(&prepared.subject.as_ref().unwrap().payload).unwrap();
+    assert_eq!(subject_val["report"]["selection"]["kind"], "change");
+    assert_eq!(subject_val["report"]["selection"]["value"], governed_b32);
+
+    // 2. Open and sign the review.
+    let opened_resp: OpenReviewResponse = call(
+        &service,
+        "ReviewService",
+        "OpenReview",
+        &OpenReviewRequest {
+            repository: Some(reference.clone()),
+            meta: meta(),
+            subject: prepared.subject.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let opened: workflow::OpenReview =
+        serde_json::from_slice(&opened_resp.review.unwrap().payload).unwrap();
+    assert_eq!(opened.status, "in_progress");
+    assert!(!opened.reused);
+    fixture.finish(&opened.intent);
+    {
+        let repo = Repository::open(fixture.dir.path()).unwrap();
+        let store = IdentityStore::open(&repo.dot_dir().join("identities")).unwrap();
+        let detail = workflow::get(&repo, &opened.intent).unwrap();
+        workflow::approve(
+            &repo,
+            &workflow::ReviewApprovalRequest {
+                review: opened.intent.clone(),
+                identity: fixture.identity.name.clone(),
+                expected_subject: detail.subject.urn().unwrap(),
+                expected_review_source_hash: detail.source_hash,
+                confirm: true,
+                accepted_findings: Default::default(),
+            },
+            &store,
+        )
+        .unwrap();
+    }
+
+    // 3. FindSourceReviews and PrepareSourceReview/OpenReview for the signed-done
+    // source+change return the retained signed review instead of failing "already done".
+    let found_resp: FindSourceReviewsResponse = call(
+        &service,
+        "ReviewService",
+        "FindSourceReviews",
+        &FindSourceReviewsRequest {
+            repository: Some(reference.clone()),
+            source_intent: fixture.source.clone(),
+            change: Some(governed_b32.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let found: Vec<workflow::RetainedSourceReview> =
+        serde_json::from_slice(&found_resp.reviews.unwrap().payload).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].intent, opened.intent);
+    assert_eq!(found[0].status, "done");
+    assert!(found[0].signature_verified);
+    assert!(found[0].currently_applicable);
+    assert_eq!(found[0].match_kind, "exact_change");
+
+    let prepared_done: PrepareSourceReviewResponse = call(
+        &service,
+        "ReviewService",
+        "PrepareSourceReview",
+        &PrepareSourceReviewRequest {
+            repository: Some(reference.clone()),
+            source_intent: fixture.source.clone(),
+            change: Some(governed_b32.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let existing: workflow::RetainedSourceReview =
+        serde_json::from_slice(&prepared_done.existing_review.unwrap().payload).unwrap();
+    assert_eq!(existing.intent, opened.intent);
+    let reopened_resp: OpenReviewResponse = call(
+        &service,
+        "ReviewService",
+        "OpenReview",
+        &OpenReviewRequest {
+            repository: Some(reference.clone()),
+            meta: meta(),
+            subject: prepared_done.subject,
+        },
+    )
+    .await
+    .unwrap();
+    let reopened: workflow::OpenReview =
+        serde_json::from_slice(&reopened_resp.review.unwrap().payload).unwrap();
+    assert_eq!(reopened.intent, opened.intent);
+    assert_eq!(reopened.status, "done");
+    assert!(reopened.reused);
+
+    // 4. Content drift + fresh: true prepares and opens a new review without
+    // rewriting the old signed review.
+    {
+        let repo = Repository::open(fixture.dir.path()).unwrap();
+        let wc = repo.require_working_copy_id().unwrap();
+        std::fs::write(
+            fixture.dir.path().join("lib.rs"),
+            "pub fn answer() -> u8 { 43 }\n",
+        )
+        .unwrap();
+        repo.record(
+            wc,
+            ChangeHeader::new("content drift after approval"),
+            RecordOptions::new().with_all(true).enrich_kg(false),
+        )
+        .unwrap();
+    }
+    let fresh_prepared: PrepareSourceReviewResponse = call(
+        &service,
+        "ReviewService",
+        "PrepareSourceReview",
+        &PrepareSourceReviewRequest {
+            repository: Some(reference.clone()),
+            source_intent: fixture.source.clone(),
+            change: Some(governed_b32.clone()),
+            fresh: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(fresh_prepared.existing_review.is_none());
+    let fresh_opened_resp: OpenReviewResponse = call(
+        &service,
+        "ReviewService",
+        "OpenReview",
+        &OpenReviewRequest {
+            repository: Some(reference.clone()),
+            meta: meta(),
+            subject: fresh_prepared.subject,
+        },
+    )
+    .await
+    .unwrap();
+    let fresh_opened: workflow::OpenReview =
+        serde_json::from_slice(&fresh_opened_resp.review.unwrap().payload).unwrap();
+    assert_ne!(fresh_opened.intent, opened.intent);
+    assert_eq!(fresh_opened.status, "in_progress");
+    assert!(!fresh_opened.reused);
+}
+
+#[tokio::test]
 async fn explicit_approval_checks_pins_and_replays_without_resigning() {
     if std::env::var_os("ATOMIC_REVIEW_SERVICE_CHILD").is_none() {
         let global = tempfile::tempdir().unwrap();

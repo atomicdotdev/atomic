@@ -11,17 +11,35 @@ credentials, grants, views or publisher agents. Check existing review work first
 ```sh
 atomic intent list --review --json
 atomic review publish --source <source-intent> --json
+# Explicit change selector and exact-scope findings:
+atomic review publish --source <source-intent> --change <hash> --findings <observations.json> --json
+# Fresh review after recorded content drift invalidates a prior signed approval:
+atomic review publish --source <source-intent> --fresh --json
 ```
 
-Optionally select one recorded change with `--source <source-intent> --change
-<hash>` and supply exact-scope `--findings <file>`. An explicit change must match
-recorded governance; shared file paths do not establish ownership. By default,
-the source's assigned recorded view supplies snapshot evidence without inventing
-agent capture or change authorship. Only the named source receives judgments.
-`--dry-run --json`
-previews without storing. Never substitute a handwritten template or legacy
-evaluation JSON. A source with an existing open review must reuse it; stale work
-must be resolved or iceboxed rather than silently overwritten.
+By default, `--source <source-intent>` binds to the source's single unambiguous
+recorded governing change on its assigned active view so editor change UIs match
+the retained review. When zero, multiple, or ambiguous governing changes exist
+(for example human-authored work with no `plan_id`), it falls back explicitly to
+the source's assigned recorded view snapshot without inventing agent capture or
+change authorship. Optionally select one recorded change with `--source
+<source-intent> --change <hash>` and supply exact-scope `--findings <file>`; an
+explicit change must always have unambiguous recorded governance for the source
+(shared file paths never establish ownership). Only the named source receives
+judgments. `--dry-run --json` previews without storing. Never substitute a
+handwritten template or legacy evaluation JSON. A source with an existing open
+review must reuse it; stale open work must be resolved or iceboxed rather than
+silently overwritten.
+
+For a source intent already signed `done`, calling `review publish --source`
+(with or without `--change`) returns the matching retained signed review
+(exact change-pinned review or signed view-snapshot review whose retained
+`members` include that governed change) without erroring or rewriting signed
+bytes. If later recorded content drift makes old signed coverage inapplicable,
+use `--fresh` to open a new `in_progress` review while keeping all historical
+signed reviews, subjects, and approvals immutable; insertion stays fail-closed
+until the fresh review is approved, and `--reopen` still refuses verified signed
+approvals.
 
 ## Judge each original acceptance criterion
 
