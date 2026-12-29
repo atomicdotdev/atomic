@@ -28,9 +28,19 @@ tests, not process-kill or power-loss coverage**.
 ## 32 — signed review-readiness and insertion of originals
 
 The active test is native-only. It creates two isolated fixture identities,
-an attested work intent, two dependent code records, a negative self-review,
-and an independently signed completed review. The triage report must change
-from blocked to ready before the workflow inserts anything.
+an attested work intent on the Draft being promoted, two dependent code
+records, and a review opened with `review publish` and approved by the second
+identity. The review report must go from "no applicable signed review" to
+listing that approval for the work intent before the workflow inserts
+anything. On the way it checks that a review cannot be opened before the work
+is handed off, that an opened but unapproved review grants nothing, and that
+pending criterion judgments cannot be approved.
+
+It no longer asserts that a self-authored review is rejected: since the
+review report replaced the triage verdict, an approval signed by the work's
+own author counts like any other (a signature authenticates a declaration,
+not the reviewer's independence). The test only checks that its own approval
+is signed by a different identity than the work.
 
 Preview must preserve both histories, working bytes and operation head. Explicit
 cross-view insertion must retain the original change hashes, dependency and
@@ -71,7 +81,7 @@ The native default-feature debug build passed the focused run with no skips:
 | Suite | Passed | Failed | Skipped |
 |---|---:|---:|---:|
 | 40 native switch transactionality | 53 | 0 | 0 |
-| 32 native review and original insertion | 28 | 0 | 0 |
+| 32 native review and original insertion | 31 | 0 | 0 |
 | 23 native hierarchy | 89 | 0 | 0 |
 | 17 cross-view merge (nonregression) | 208 | 0 | 0 |
 | 22 switch/conflict markers (nonregression) | 179 | 0 | 0 |

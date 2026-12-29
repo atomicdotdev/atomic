@@ -411,8 +411,8 @@ require_success "switch to query feature" atomic view switch query-feature --for
 
 # Same paths/symbols, different signatures and call bodies: filtering paths alone
 # would still expose the wrong view's source or caller relationships.
-create_file "src/lib.rs" $'pub fn target(secret: SiblingSecret) {}\npub fn caller() {}\n'
-create_file "src/sibling.rs" $'pub fn sibling_only() { target(); }\n// sibling_marker\n'
+create_file "src/lib.rs" $'pub fn target(secret: SiblingSecret) {}\npub fn caller() {}\nmod sibling;\n'
+create_file "src/sibling.rs" $'pub fn sibling_only() { crate::target(); }\n// sibling_marker\n'
 require_success "add sibling query source" atomic add "src/sibling.rs"
 require_success "record sibling query source" atomic record -m "sibling query source"
 require_success "enrich feature query data" atomic query enrich
