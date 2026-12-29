@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::operation::EffectReceiptKind;
-use crate::pristine::build_metadata::{self, BUILD_VERSION, CREATED_WITH_KEY, MIGRATED_WITH_KEY};
+use crate::pristine::build_metadata::{self, build_version, CREATED_WITH_KEY, MIGRATED_WITH_KEY};
 use crate::pristine::{OperationTxnT, PathClaimTxnT, ReadTxn, PATH_CLAIM_SCHEMA_VERSION};
 
 /// Diagnosis of compatible additive storage, not a claim of repository integrity.
@@ -120,7 +120,7 @@ fn inspect(txn: ReadTransaction) -> PristineResult<SchemaUpgradeReport> {
         report: SchemaUpgradeReport {
             schema_version,
             supported_schema_version: SCHEMA_VERSION,
-            build_version: BUILD_VERSION.into(),
+            build_version: build_version().into(),
             created_with: build_metadata::read_version(&txn, CREATED_WITH_KEY)?,
             migrated_with: build_metadata::read_version(&txn, MIGRATED_WITH_KEY)?,
             tables_to_add: Vec::new(),
@@ -311,7 +311,7 @@ pub fn upgrade_schema(path: &Path) -> PristineResult<SchemaUpgradeReport> {
     build_metadata::record_migration(&txn)?;
     txn.commit()?;
     report.tables_added = std::mem::take(&mut report.tables_to_add);
-    report.migrated_with = Some(BUILD_VERSION.into());
+    report.migrated_with = Some(build_version().into());
     Ok(report)
 }
 
@@ -371,7 +371,7 @@ mod tests {
             build_metadata::read_version(&read, MIGRATED_WITH_KEY)
                 .unwrap()
                 .as_deref(),
-            Some(BUILD_VERSION)
+            Some(build_version())
         );
         drop(read);
         drop(db);

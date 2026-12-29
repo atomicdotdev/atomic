@@ -99,7 +99,7 @@ fn writable_open_atomically_backfills_claims_and_removes_reverse_only_rows() {
         )
         .unwrap()
         .as_deref(),
-        Some(atomic_core::pristine::build_metadata::BUILD_VERSION),
+        Some(atomic_core::pristine::build_metadata::build_version()),
     );
 }
 

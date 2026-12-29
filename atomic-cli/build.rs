@@ -2,8 +2,29 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Files that can end up in the binary. Docs, tests and CI cannot, so changing
+/// them neither rebuilds the CLI nor makes it `-dirty`. A change to one of
+/// these mostly costs nothing extra: it rebuilds the CLI anyway.
+const BUILD_INPUTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "atomic-*/**",
+    "libatomic/**",
+    // The CLI does not depend on this crate.
+    ":(exclude)atomic-wasm/**",
+    ":(exclude,glob)*/README.md",
+    ":(exclude,glob)*/examples/**",
+    ":(exclude,glob)**/tests/**",
+    ":(exclude,glob)**/tests.rs",
+    ":(exclude,glob)**/*_test.rs",
+    ":(exclude,glob)**/*_tests.rs",
+];
+
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        // A build must not lock or rewrite the index, as `git status` may.
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -21,26 +42,73 @@ fn short_commit(commit: &str) -> Option<&str> {
         .then(|| &commit[..12])
 }
 
-fn watch_repository(root: &Path) {
-    // --git-path resolves shared refs and worktree-local HEAD/index correctly.
-    // Watch loose refs as well as packed refs: an empty commit need not change
-    // any source file, and updating a packed branch can create a new loose ref.
-    for name in ["HEAD", "index", "packed-refs", "refs/heads"] {
-        if let Some(path) = git(root, &["rev-parse", "--git-path", name]) {
-            let path = root.join(path.trim());
-            if path.exists() {
-                println!("cargo:rerun-if-changed={}", path.display());
-            }
-        }
-    }
+/// Run a NUL-separated listing over [`BUILD_INPUTS`].
+fn list_inputs(root: &Path, args: &[&str]) -> Vec<String> {
+    let args: Vec<&str> = args
+        .iter()
+        .chain(&["-z", "--"])
+        .chain(BUILD_INPUTS)
+        .copied()
+        .collect();
+    git(root, &args)
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
 
-    // Track unstaged edits too, including workspace files outside atomic-cli.
-    // Watching only the index would leave a cached dirty marker stale.
-    if let Some(files) = git(root, &["ls-files", "-z"]) {
-        for file in files.split('\0').filter(|file| !file.is_empty()) {
-            println!("cargo:rerun-if-changed={}", root.join(file).display());
+/// Watch a path, or its closest existing parent: Cargo reruns the script every
+/// time for a missing path, while the parent changes when the path comes back.
+fn watch(path: &Path) {
+    if let Some(path) = path.ancestors().find(|path| path.exists()) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+/// Watch whatever changes when this worktree's HEAD moves to another commit.
+fn watch_head(root: &Path) {
+    // --git-path resolves shared refs and worktree-local files correctly.
+    let git_path = |name| {
+        git(root, &["rev-parse", "--git-path", name])
+            .map(|path| root.join(path.trim()))
+            .filter(|path| path.exists())
+    };
+    // HEAD's reflog belongs to this worktree and grows on every move, whether
+    // the branch is loose or packed.
+    if let Some(reflog) = git_path("logs/HEAD") {
+        watch(&reflog);
+        return;
+    }
+    // Without a reflog file, watch the refs themselves. They are shared, so
+    // another branch or worktree moving also reruns the script.
+    for name in ["HEAD", "packed-refs", "refs/heads", "reftable"] {
+        if let Some(path) = git_path(name) {
+            watch(&path);
         }
     }
+}
+
+/// Watch the build inputs, and report whether any differs from HEAD.
+fn watch_inputs(root: &Path) -> bool {
+    for file in list_inputs(root, &["ls-files"]) {
+        watch(&root.join(file));
+    }
+    let changes = list_inputs(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--no-renames",
+        ],
+    );
+    // A staged deletion is no longer in `ls-files`, but undoing it must be
+    // noticed. Each entry is two status letters, a space and the path.
+    for file in changes.iter().filter_map(|entry| entry.get(3..)) {
+        watch(&root.join(file));
+    }
+    !changes.is_empty()
 }
 
 fn main() {
@@ -74,9 +142,8 @@ fn main() {
         .map(|path| PathBuf::from(path.trim()));
     let mut dirty = false;
     if let Some(root) = &root {
-        watch_repository(root);
-        dirty = git(root, &["status", "--porcelain", "--untracked-files=no"])
-            .is_some_and(|status| !status.trim().is_empty());
+        watch_head(root);
+        dirty = watch_inputs(root);
     }
 
     let commit = match env::var("ATOMIC_BUILD_COMMIT") {

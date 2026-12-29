@@ -160,10 +160,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
+# Tests use this profile too: `test` inherits from `dev`.
 [profile.dev]
-# Faster incremental builds
-debug = 1
-
-[profile.test]
-# Enable debug info in tests
-debug = 2
+# Backtraces keep file and line numbers. Full debug info would be most of the
+# size of every test executable, and much of the memory needed to link it. To
+# see local variables in a debugger, build with CARGO_PROFILE_DEV_DEBUG=2.
+debug = "line-tables-only"
