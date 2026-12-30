@@ -52,16 +52,20 @@ pub(crate) fn census_classes(repo: &Repository, root: &Path, view_name: &str) ->
 /// Every change in the desired view's effective history loads from the
 /// change store.
 fn change_coverage_class(repo: &Repository, view_name: &str) -> CensusClass {
+    use rayon::prelude::*;
     let name = "census/changes";
     match repo.effective_history(Some(view_name)) {
         Ok(entries) => {
             let total = entries.len();
-            let mut missing: Vec<String> = Vec::new();
-            for entry in &entries {
-                if repo.load_change(&entry.hash).is_err() {
-                    missing.push(entry.hash.to_base32());
-                }
-            }
+            let missing: Vec<String> = entries
+                .par_iter()
+                .filter_map(|entry| {
+                    repo.change_store()
+                        .load_change_arc(&entry.hash)
+                        .err()
+                        .map(|_| entry.hash.to_base32())
+                })
+                .collect();
             if missing.is_empty() {
                 CensusClass {
                     name,

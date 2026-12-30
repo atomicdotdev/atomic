@@ -82,7 +82,7 @@ use atomic_core::types::{
 };
 use atomic_repository::{
     compare_project_state, compare_project_state_tolerating_untracked, git_resolution_metadata,
-    git_synthesis_metadata, graph_visibility_closure, observe_git_index, observe_worktree,
+    git_synthesis_metadata, graph_visibility_closure, observe_git_index, observe_worktree_tracked,
     verify_prospective_equivalence, ContentFilter, ConversionPolicy, EquivalenceClaims,
     EquivalenceReport, ExclusionPolicy, GitAttributesFilter, GitResolutionOrigin,
     GitSynthesisOrigin, LossNote, ManifestDisposition, MoveBasis, MoveEvidence,
@@ -2126,8 +2126,19 @@ pub(crate) fn verify_complete_equivalence(
     let index = observe_git_index(root, &policy)
         .map_err(|error| git_error(format!("cannot observe Git index: {error}")))?;
     let filter = GitAttributesFilter::for_repository(root);
-    let observed = observe_worktree(root, Some(&index), &filter, &policy)
+    let observed = observe_worktree_tracked(root, &project, &index, &filter, &policy)
         .map_err(|error| git_error(format!("cannot observe Git worktree: {error}")))?;
+    verify_complete_equivalence_with_observed(&project, &index, &observed, &policy, git, context)
+}
+
+pub(crate) fn verify_complete_equivalence_with_observed(
+    project: &ProjectTree,
+    index: &atomic_repository::GitIndexState,
+    observed: &atomic_repository::WorktreeObservation,
+    policy: &ConversionPolicy,
+    git: &GitRepository,
+    context: &str,
+) -> CliResult<()> {
     let tree = git
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -2139,7 +2150,7 @@ pub(crate) fn verify_complete_equivalence(
         ..EquivalenceClaims::default()
     };
     let report =
-        compare_project_state_tolerating_untracked(&project, &index, &observed, &policy, &claims);
+        compare_project_state_tolerating_untracked(project, index, observed, policy, &claims);
     if report.is_equivalent() {
         Ok(())
     } else {
