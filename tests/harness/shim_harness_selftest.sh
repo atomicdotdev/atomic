@@ -10,8 +10,10 @@ def selected(*args):
     return re.findall(r'• ([^\s]+\.sh)', output)
 expected = ['35_git_shim_serialization.sh','39_git_shim_workflow.sh',
             '40_git_shim_safety.sh','41_git_shim_hooks.sh','42_git_shim_guard.sh',
-            '43_git_shim_operation_recovery.sh']
+            '43_git_shim_operation_recovery.sh','51_git_shim_human_workflow.sh',
+            '52_git_shim_agent_workflow.sh']
 assert selected('shim') == expected
+assert selected('shim-workflows') == ['51_git_shim_human_workflow.sh','52_git_shim_agent_workflow.sh']
 assert selected('native-workflows') == ['40_switch_transactionality.sh','32_review_gate_insert.sh','23_shared_view_parent_chain.sh']
 assert selected('33','34','36','38','40_git_shim_materialize_safety') == ['40_git_shim_safety.sh']
 assert selected('37','39_git_shim_mvp','39_git_shim_workflow') == ['39_git_shim_workflow.sh']

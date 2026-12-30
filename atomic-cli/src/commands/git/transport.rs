@@ -365,7 +365,17 @@ pub fn transfer_binding_refs(
         spec.push((name.clone(), oid.to_string()));
     }
 
-    let mut args: Vec<String> = vec!["push".to_string(), remote.to_string()];
+    // Pass `--no-verify`: `binding queue` intentionally holds the workspace
+    // lease and redb handle across this network transfer (CB-10B review R8),
+    // and every ref here is an already-validated `refs/atomic/bindings/*`
+    // carrier OID. Running `.git/hooks/pre-push` (`atomic git shim
+    // hook-pre-push`) as a child process would deadlock on the parent's redb
+    // lock (`Database already open`).
+    let mut args: Vec<String> = vec![
+        "push".to_string(),
+        "--no-verify".to_string(),
+        remote.to_string(),
+    ];
     for (name, oid) in &spec {
         // Create-only: empty expected value requires the remote ref to not
         // already exist. Never `--force`: an existing remote ref must refuse.
@@ -373,14 +383,18 @@ pub fn transfer_binding_refs(
         args.push(format!("--force-with-lease={name}:"));
         args.push(format!("{oid}:{name}"));
     }
-    let status = Command::new("git")
+    let output = Command::new("git")
         .args(&args)
         .current_dir(&workdir)
-        .status()
+        .output()
         .map_err(|error| CliError::GitError {
             message: format!("cannot run git push: {error}"),
         })?;
-    if !status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            eprintln!("{stderr}");
+        }
         // Namespace rejection: surface the explicit diagnostic. It never
         // retries through hidden branches and never starts a nested push.
         let detail = format!(
@@ -442,8 +456,10 @@ fn publish_degraded_head_fallback(
         let degraded = format!("{DEGRADED_HEAD_BINDING_PREFIX}{shard_id}");
         // Create-only on the degraded branch namespace too: the empty
         // expected value requires the remote ref to not already exist.
+        // `--no-verify` avoids self-deadlocking `.git/hooks/pre-push` on this
+        // process's open redb handle while transferring validated binding refs.
         let status = Command::new("git")
-            .args(["push", remote])
+            .args(["push", "--no-verify", remote])
             .arg(format!("--force-with-lease={degraded}:"))
             .arg(format!("{oid}:{degraded}"))
             .current_dir(repo_root)

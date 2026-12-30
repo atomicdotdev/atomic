@@ -68,14 +68,13 @@ pub(crate) fn run_enable_anchor(root: &Path, options: &EnableAnchorOptions) -> C
         }) => {
             if replayed {
                 print_success(&format!(
-                    "Anchor binding {binding_id} already exists; repeat enable changed nothing (view '{view}', Git HEAD {git_head})"
+                    "Anchor binding {binding_id} already exists for view '{view}' at Git HEAD {git_head}"
                 ));
             } else {
                 print_success(&format!(
                     "Anchor binding {binding_id} created for view '{view}' at Git HEAD {git_head}; verified working-copy checkpoint written"
                 ));
             }
-            print_info("Unbound Git adoption and --adopt-git remain unavailable until Phase 9 foreign synthesis (CB-9B/9C).");
             Ok(())
         }
         Ok(EnableAnchorOutcome::NotAnchored { refusal }) => {
@@ -149,15 +148,27 @@ fn enable_anchor_inner(
         None => repo.enable_shim_anchor(&git, &signer),
     };
     match anchor_outcome {
-        Ok(outcome) => Ok(EnableAnchorOutcome::Anchored {
-            binding_id: outcome.binding.id().to_hex(),
-            view: outcome.view,
-            git_head: outcome.git_head,
-            replayed: matches!(
-                outcome.publication,
-                atomic_repository::BindingPublication::Idempotent { .. }
-            ),
-        }),
+        Ok(outcome) => {
+            // Establish the persisted Synchronized baseline mapping right away
+            // so `atomic git shim status` reports synchronized and subsequent
+            // native records project immediately without a separate reconcile.
+            let working_copy = repo.require_working_copy_id().map_err(CliError::from)?;
+            let _ = super::ref_mapping::ensure_baseline_mapping(
+                &repo,
+                working_copy,
+                &git,
+                &outcome.view,
+            )?;
+            Ok(EnableAnchorOutcome::Anchored {
+                binding_id: outcome.binding.id().to_hex(),
+                view: outcome.view,
+                git_head: outcome.git_head,
+                replayed: matches!(
+                    outcome.publication,
+                    atomic_repository::BindingPublication::Idempotent { .. }
+                ),
+            })
+        }
         Err(ShimAnchorError::Refusal(refusal)) => Ok(EnableAnchorOutcome::NotAnchored { refusal }),
         Err(error) => Err(CliError::Repository(
             atomic_repository::RepositoryError::InvalidOperation {

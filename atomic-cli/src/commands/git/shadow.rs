@@ -1803,7 +1803,7 @@ fn build_switch_projection(
         &projected_tree,
         atomic_repository::ProjectionParents::Single { parent },
         &atomic_repository::ProjectionCommitInput {
-            message: projection_message_for(record_metadata, view, state),
+            message: projection_message_for(repo, record_metadata, view, state),
             set_id,
             state: state_merkle,
             binding_id: None,
@@ -1827,15 +1827,24 @@ fn build_switch_projection(
 }
 
 fn projection_message_for(
+    repo: &Repository,
     record_metadata: Option<&RecordProjectionMetadata>,
     view: &str,
     state: &str,
 ) -> String {
     match record_metadata {
-        Some(RecordProjectionMetadata { change_hash }) => format!(
-            "Atomic record projection\n\nAtomic-View: {view}\nAtomic-State: {state}\nAtomic-Changes: {}\n",
-            atomic_core::types::Base32::to_base32(change_hash)
-        ),
+        Some(RecordProjectionMetadata { change_hash }) => {
+            let subject = repo
+                .load_change(change_hash)
+                .ok()
+                .map(|change| change.hashed.header.message.trim().to_string())
+                .filter(|msg| !msg.is_empty())
+                .unwrap_or_else(|| "Atomic record projection".to_string());
+            format!(
+                "{subject}\n\nAtomic-View: {view}\nAtomic-State: {state}\nAtomic-Changes: {}\n",
+                atomic_core::types::Base32::to_base32(change_hash)
+            )
+        }
         None => format!(
             "Atomic shadow switch projection\n\nAtomic-View: {view}\nAtomic-State: {state}\n"
         ),
