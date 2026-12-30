@@ -116,8 +116,8 @@ pub(crate) use types::format_hashes;
 use atomic_core::apply::{
     apply_file_ops_batched_with_inodes, apply_set_attr, compute_new_state,
     validate_can_apply_with_frontier, verify_causal_frontier, verify_dependencies,
-    write_edge_map_with_frontier, write_new_vertex_with_frontier, CachedWriteGraphTxn,
-    ConflictTracker, MissingContextConflict, Workspace, ZombieConflict,
+    write_edge_map_with_frontier, write_new_vertex_with_frontier, ApplyGraphCache,
+    CachedWriteGraphTxn, ConflictTracker, MissingContextConflict, Workspace, ZombieConflict,
 };
 use atomic_core::change::{Atom, AtomRef, Change, GraphOp};
 use atomic_core::pristine::{GraphTxnT, MutTxnT, WriteTxn};
@@ -239,6 +239,29 @@ pub fn write_change_to_graph(
     options: &InsertOptions,
     already_in_graph: bool,
 ) -> InsertResult<InsertOutcome> {
+    write_change_to_graph_with_cache(
+        txn,
+        view_name,
+        change_id,
+        change_hash,
+        change,
+        options,
+        already_in_graph,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_change_to_graph_with_cache(
+    txn: &mut WriteTxn<'_>,
+    view_name: &str,
+    change_id: NodeId,
+    change_hash: &Hash,
+    change: &Change,
+    options: &InsertOptions,
+    already_in_graph: bool,
+    cache: Option<&mut ApplyGraphCache>,
+) -> InsertResult<InsertOutcome> {
     reject_unsupported_span_change(change)?;
     write_change_to_graph_inner(
         txn,
@@ -248,6 +271,7 @@ pub fn write_change_to_graph(
         change,
         options,
         already_in_graph,
+        cache,
     )
 }
 
@@ -263,6 +287,29 @@ pub(crate) fn write_span_hunks_with_index(
     options: &InsertOptions,
     already_in_graph: bool,
 ) -> InsertResult<InsertOutcome> {
+    write_span_hunks_with_index_and_cache(
+        txn,
+        view_name,
+        change_id,
+        change_hash,
+        change,
+        options,
+        already_in_graph,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_span_hunks_with_index_and_cache(
+    txn: &mut WriteTxn<'_>,
+    view_name: &str,
+    change_id: NodeId,
+    change_hash: &Hash,
+    change: &Change,
+    options: &InsertOptions,
+    already_in_graph: bool,
+    cache: Option<&mut ApplyGraphCache>,
+) -> InsertResult<InsertOutcome> {
     if change.hashed.span.is_none() {
         return Err(InsertError::InvalidChange {
             message: "span change required".into(),
@@ -276,6 +323,7 @@ pub(crate) fn write_span_hunks_with_index(
         change,
         options,
         already_in_graph,
+        cache,
     )
 }
 
@@ -288,6 +336,7 @@ fn write_change_to_graph_inner(
     change: &Change,
     options: &InsertOptions,
     already_in_graph: bool,
+    cache: Option<&mut ApplyGraphCache>,
 ) -> InsertResult<InsertOutcome> {
     let mut workspace = Workspace::new();
     let mut conflict_tracker = ConflictTracker::new();
@@ -343,6 +392,7 @@ fn write_change_to_graph_inner(
             change,
             &verified_frontier,
             options,
+            cache,
         )?;
     }
 
@@ -413,6 +463,7 @@ pub fn apply_change_hunks_without_membership(
         change,
         verified_frontier,
         options,
+        None,
     )?;
     stats.changes_applied = 1;
     Ok(stats)
@@ -441,6 +492,7 @@ fn apply_change_hunks_locked(
     change: &Change,
     verified_frontier: &atomic_core::change::VerifiedCausalFrontier,
     options: &InsertOptions,
+    mut cache: Option<&mut ApplyGraphCache>,
 ) -> InsertResult<()> {
     let trace_record = std::env::var_os("ATOMIC_TRACE_RECORD").is_some()
         || std::env::var_os("ATOMIC_TRACE_INSERT").is_some();
@@ -481,8 +533,18 @@ fn apply_change_hunks_locked(
     // opened twice per change instead of ~6 times per hunk. The scope ends
     // before the FileOps/view-update phase, which needs `&mut txn` again.
     {
-        let mut cached =
-            CachedWriteGraphTxn::new(&*txn).map_err(|e| InsertError::Database(e.to_string()))?;
+        let initial_cache = cache.as_deref_mut().map(std::mem::take).unwrap_or_default();
+        let mut cached = CachedWriteGraphTxn::from_cache(&*txn, initial_cache)
+            .map_err(|e| InsertError::Database(e.to_string()))?;
+        // A brand-new change has no pre-existing rows in GRAPH; register it in
+        // the span index up front so every vertex written during this pass is
+        // recorded directly in memory without ever requiring a GRAPH range scan.
+        if !cached
+            .has_change_in_graph(change_id)
+            .map_err(|e| InsertError::Database(e.to_string()))?
+        {
+            cached.note_new_change(change_id);
+        }
         for (hunk_idx, graph_op) in hunks.iter().enumerate() {
             if trace_record && (hunk_idx == 0 || (hunk_idx + 1) % 1_000 == 0) {
                 eprintln!(
@@ -503,6 +565,9 @@ fn apply_change_hunks_locked(
                 options,
                 stats,
             )?;
+        }
+        if let Some(shared) = cache {
+            *shared = cached.into_cache();
         }
     }
     // Attribute events depend on structural FileAdd atoms having installed

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use redb::{MultimapTable, ReadableMultimapTable};
 
@@ -17,6 +17,21 @@ use crate::types::{
 
 use super::error::LocalApplyError;
 
+/// Reusable in-memory cache for monotonic graph-apply metadata across commits
+/// in a single transaction or monotonic import session.
+///
+/// Only committed/present (`Some`) mappings are cached: `INTERNAL`, `EXTERNAL`,
+/// `REV_INODES` (`position_inode`), and additive `GRAPH` vertex spans. Callers
+/// that retain this cache across transactions must drop it if a transaction
+/// rolls back.
+#[derive(Default)]
+pub struct ApplyGraphCache {
+    spans: VertexSpanIndex,
+    internal: HashMap<Hash, NodeId>,
+    external: HashMap<NodeId, Hash>,
+    position_inode: HashMap<Position<NodeId>, Inode>,
+}
+
 /// Cached write-side graph transaction.
 ///
 /// Opens GRAPH and INODE_GRAPH **once** at construction and serves both reads
@@ -29,22 +44,43 @@ use super::error::LocalApplyError;
 /// GRAPH/INODE_GRAPH access — reads and writes — must go through these cached
 /// handles. The struct therefore implements [`GraphTxnT`] (graph reads come
 /// from the same handle, so they observe edges written earlier in the batch)
-/// and delegates every non-graph query to the underlying [`WriteTxn`].
+/// and delegates every non-graph query to the underlying [`WriteTxn`], while
+/// memoizing immutable ID and reverse-inode lookups in [`ApplyGraphCache`].
 pub struct CachedWriteGraphTxn<'txn, 'a> {
     graph: MultimapTable<'txn, &'static [u8; 24], &'static [u8; 24]>,
     inode_graph: MultimapTable<'txn, &'static [u8; 32], &'static [u8; 24]>,
     txn: &'txn WriteTxn<'a>,
-    index: RefCell<VertexSpanIndex>,
+    cache: RefCell<ApplyGraphCache>,
 }
 
 impl<'txn, 'a> CachedWriteGraphTxn<'txn, 'a> {
     pub fn new(txn: &'txn WriteTxn<'a>) -> PristineResult<Self> {
+        Self::from_cache(txn, ApplyGraphCache::default())
+    }
+
+    /// Construct a cached writer seeded with an existing [`ApplyGraphCache`].
+    pub fn from_cache(txn: &'txn WriteTxn<'a>, cache: ApplyGraphCache) -> PristineResult<Self> {
         Ok(Self {
             graph: txn.txn.open_multimap_table(GRAPH)?,
             inode_graph: txn.txn.open_multimap_table(INODE_GRAPH)?,
             txn,
-            index: RefCell::new(VertexSpanIndex::default()),
+            cache: RefCell::new(cache),
         })
+    }
+
+    /// Release the redb table handles and return the updated cache for reuse.
+    pub fn into_cache(self) -> ApplyGraphCache {
+        self.cache.into_inner()
+    }
+
+    /// Mark a newly registered change as having no prior rows in `GRAPH`, so
+    /// every vertex written for it during this pass populates the span index
+    /// directly without ever requiring a `GRAPH` range scan.
+    pub fn note_new_change(&self, change_id: NodeId) {
+        self.cache
+            .borrow_mut()
+            .spans
+            .init_new_change(change_id.get());
     }
 
     /// Ensure all of `change_id`'s spans are loaded into the in-memory index.
@@ -53,7 +89,7 @@ impl<'txn, 'a> CachedWriteGraphTxn<'txn, 'a> {
     /// calls are no-ops. Writes during the batch keep the set current via
     /// [`VertexSpanIndex::note_write`], so the scan never has to be repeated.
     fn ensure_loaded(&self, change_id: u64) -> PristineResult<()> {
-        if self.index.borrow().contains_change(change_id) {
+        if self.cache.borrow().spans.contains_change(change_id) {
             return Ok(());
         }
         let start_key = encode_vertex(change_id, 0, 0);
@@ -67,8 +103,36 @@ impl<'txn, 'a> CachedWriteGraphTxn<'txn, 'a> {
             }
             set.insert((v_start, v_end));
         }
-        self.index.borrow_mut().insert_change(change_id, set);
+        self.cache.borrow_mut().spans.insert_change(change_id, set);
         Ok(())
+    }
+
+    /// Return all vertices in `pos.change` that touch `pos.pos` (an empty
+    /// marker at `pos`, a non-empty span ending at or containing `pos`, and
+    /// any non-empty span starting at `pos`), served from the in-memory span
+    /// index without scanning `INODE_GRAPH`.
+    pub(crate) fn candidate_vertices_at(
+        &self,
+        pos: Position<NodeId>,
+    ) -> PristineResult<Vec<GraphNode<NodeId>>> {
+        if pos.change.is_root() {
+            return Ok(vec![GraphNode::ROOT]);
+        }
+        let change_id = pos.change.get();
+        self.ensure_loaded(change_id)?;
+        let spans = self
+            .cache
+            .borrow()
+            .spans
+            .candidates_at(change_id, pos.pos.get());
+        Ok(spans
+            .into_iter()
+            .map(|(s, e)| GraphNode {
+                change: pos.change,
+                start: ChangePosition::new(s),
+                end: ChangePosition::new(e),
+            })
+            .collect())
     }
 
     pub fn put_graph(
@@ -79,9 +143,11 @@ impl<'txn, 'a> CachedWriteGraphTxn<'txn, 'a> {
         let key = encode_vertex(node.change.get(), node.start.get(), node.end.get());
         let value = serialize_graph_edge(&edge);
         let inserted = self.graph.insert(&key, &value)?;
-        self.index
-            .borrow_mut()
-            .note_write(node.change.get(), node.start.get(), node.end.get());
+        self.cache.borrow_mut().spans.note_write(
+            node.change.get(),
+            node.start.get(),
+            node.end.get(),
+        );
         Ok(inserted)
     }
 
@@ -194,11 +260,29 @@ impl<'txn, 'a> GraphTxnT for CachedWriteGraphTxn<'txn, 'a> {
     type Adj = AdjIterator;
 
     fn get_external(&self, id: NodeId) -> PristineResult<Option<Hash>> {
-        self.txn.get_external(id)
+        if let Some(&hash) = self.cache.borrow().external.get(&id) {
+            return Ok(Some(hash));
+        }
+        let found = self.txn.get_external(id)?;
+        if let Some(hash) = found {
+            let mut cache = self.cache.borrow_mut();
+            cache.external.insert(id, hash);
+            cache.internal.insert(hash, id);
+        }
+        Ok(found)
     }
 
     fn get_internal(&self, hash: &Hash) -> PristineResult<Option<NodeId>> {
-        self.txn.get_internal(hash)
+        if let Some(&id) = self.cache.borrow().internal.get(hash) {
+            return Ok(Some(id));
+        }
+        let found = self.txn.get_internal(hash)?;
+        if let Some(id) = found {
+            let mut cache = self.cache.borrow_mut();
+            cache.internal.insert(*hash, id);
+            cache.external.insert(id, *hash);
+        }
+        Ok(found)
     }
 
     fn list_registered_changes(&self) -> PristineResult<Vec<(NodeId, Hash)>> {
@@ -233,7 +317,7 @@ impl<'txn, 'a> GraphTxnT for CachedWriteGraphTxn<'txn, 'a> {
         let target_pos = pos.pos.get();
         self.ensure_loaded(change_id)?;
 
-        if let Some((s, e)) = self.index.borrow().find_block(change_id, target_pos) {
+        if let Some((s, e)) = self.cache.borrow().spans.find_block(change_id, target_pos) {
             return Ok(GraphNode {
                 change: NodeId::new(change_id),
                 start: ChangePosition::new(s),
@@ -256,7 +340,12 @@ impl<'txn, 'a> GraphTxnT for CachedWriteGraphTxn<'txn, 'a> {
         let target_pos = pos.pos.get();
         self.ensure_loaded(change_id)?;
 
-        if let Some((s, e)) = self.index.borrow().find_block_end(change_id, target_pos) {
+        if let Some((s, e)) = self
+            .cache
+            .borrow()
+            .spans
+            .find_block_end(change_id, target_pos)
+        {
             return Ok(GraphNode {
                 change: NodeId::new(change_id),
                 start: ChangePosition::new(s),
@@ -271,7 +360,16 @@ impl<'txn, 'a> GraphTxnT for CachedWriteGraphTxn<'txn, 'a> {
     }
 
     fn has_vertex(&self, node: GraphNode<NodeId>) -> PristineResult<bool> {
-        let key = encode_vertex(node.change.get(), node.start.get(), node.end.get());
+        let change_id = node.change.get();
+        {
+            let cache = self.cache.borrow();
+            if cache.spans.contains_change(change_id) {
+                return Ok(cache
+                    .spans
+                    .contains_span(change_id, node.start.get(), node.end.get()));
+            }
+        }
+        let key = encode_vertex(change_id, node.start.get(), node.end.get());
         let has = self.graph.get(&key)?.next().transpose()?.is_some();
         Ok(has)
     }
@@ -327,7 +425,14 @@ impl<'txn, 'a> TreeTxnT for CachedWriteGraphTxn<'txn, 'a> {
     }
 
     fn position_inode(&self, pos: Position<NodeId>) -> PristineResult<Option<Inode>> {
-        self.txn.position_inode(pos)
+        if let Some(&inode) = self.cache.borrow().position_inode.get(&pos) {
+            return Ok(Some(inode));
+        }
+        let found = self.txn.position_inode(pos)?;
+        if let Some(inode) = found {
+            self.cache.borrow_mut().position_inode.insert(pos, inode);
+        }
+        Ok(found)
     }
 
     fn iter_tree(

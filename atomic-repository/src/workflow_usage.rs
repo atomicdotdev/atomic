@@ -208,8 +208,15 @@ pub(crate) struct UsageRecord {
 
 /// Only usage/attribution fields are exported: never prompts or reasoning text.
 pub(crate) fn change_records(change: &Change, hash: &Hash) -> Vec<UsageRecord> {
-    change
-        .provenance()
+    change_records_from_provenance(change.provenance(), hash)
+}
+
+/// Extract usage records directly from verified provenance entries.
+pub(crate) fn change_records_from_provenance(
+    provenance: &[atomic_core::change::Provenance],
+    hash: &Hash,
+) -> Vec<UsageRecord> {
+    provenance
         .iter()
         .enumerate()
         .map(|(index, provenance)| {

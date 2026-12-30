@@ -703,20 +703,34 @@ pub(super) fn collect_tree_ops<T: GraphTxnT + TreeTxnT>(
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PreparedTreeProjection {
+pub(super) struct PreparedTreeProjection<'a> {
     ops: Vec<DeferredTreeOp>,
     prerequisites: TreeProjectionPlan,
     change_id: NodeId,
-    change: Change,
+    change: &'a Change,
 }
 
-impl PreparedTreeProjection {
+impl PreparedTreeProjection<'_> {
     pub(super) fn apply_prerequisites<T: MutTxnT>(
         &self,
         txn: &mut T,
     ) -> Result<(), RepositoryError> {
         self.prerequisites.apply(txn).map_err(projection_error)
     }
+}
+
+/// Amortized per-batch state for deferred tree projections inside a multi-commit
+/// write transaction (e.g. `GitGraphImportSession::publish`).
+///
+/// Each commit writes its `PATH_CLAIMS` rows immediately to the transaction and
+/// merges its `DeferredTreeOp`s into the in-memory journal in O(1); journal
+/// validation, conflict-cache refresh, and the atomic `deferred-tree-ops.json`
+/// flush execute once for the batch before commit.
+pub(super) struct BatchTreeProjection {
+    journal: DeferredTreeJournal,
+    index: HashMap<(Hash, Position<Hash>, DeferredTreeAction), usize>,
+    prior_claims: Vec<atomic_core::pristine::PathClaimEntry>,
+    changed: bool,
 }
 
 /// Materialize explicit name selections into TREE using stable graph identity.
@@ -814,15 +828,15 @@ impl Repository {
         Ok(notes)
     }
 
-    pub(super) fn plan_tree_projection(
+    pub(super) fn plan_tree_projection<'a>(
         &self,
         txn: &mut atomic_core::pristine::WriteTxn<'_>,
         change_id: NodeId,
         change_hash: Hash,
-        change: &Change,
+        change: &'a Change,
         deleted_paths: &[String],
         preserve_existing_tree_paths: bool,
-    ) -> Result<PreparedTreeProjection, RepositoryError> {
+    ) -> Result<PreparedTreeProjection<'a>, RepositoryError> {
         let ops = collect_tree_ops(&*txn, change_hash, change, deleted_paths, None)?;
         let mut additions = Vec::<(Position<NodeId>, String, TreeProjectionKind)>::new();
         for graph_op in change.hunks() {
@@ -953,21 +967,101 @@ impl Repository {
             ops,
             prerequisites,
             change_id,
-            change: change.clone(),
+            change,
         })
+    }
+
+    pub(super) fn begin_batch_tree_projection(
+        &self,
+        txn: &atomic_core::pristine::WriteTxn<'_>,
+    ) -> Result<BatchTreeProjection, RepositoryError> {
+        let journal = self.load_deferred_tree_journal()?;
+        let mut index = HashMap::with_capacity(journal.ops.len());
+        for (idx, op) in journal.ops.iter().enumerate() {
+            index.insert((op.change, op.inode, op.action.clone()), idx);
+        }
+        let prior_claims = txn
+            .iter_path_claims()
+            .map_err(|error| RepositoryError::Database(error.to_string()))?;
+        Ok(BatchTreeProjection {
+            journal,
+            index,
+            prior_claims,
+            changed: false,
+        })
+    }
+
+    pub(super) fn record_batch_tree_projection(
+        &self,
+        batch: &mut BatchTreeProjection,
+        txn: &mut atomic_core::pristine::WriteTxn<'_>,
+        prepared: &PreparedTreeProjection<'_>,
+    ) -> Result<(), RepositoryError> {
+        let claim_entries = super::name_resolution::path_claim_events_for_change_with_prior(
+            &*txn,
+            prepared.change_id,
+            prepared.change,
+            &batch.prior_claims,
+        )?;
+        for entry in claim_entries {
+            txn.put_path_claim(&entry.path, &entry.event)
+                .map_err(|error| RepositoryError::Database(error.to_string()))?;
+            batch.prior_claims.push(entry);
+        }
+        for op in &prepared.ops {
+            let key = (op.change, op.inode, op.action.clone());
+            if let Some(&idx) = batch.index.get(&key) {
+                let existing = &mut batch.journal.ops[idx];
+                if existing.baseline_path.is_none() && op.baseline_path.is_some() {
+                    existing.baseline_path.clone_from(&op.baseline_path);
+                    batch.changed = true;
+                }
+                if existing.directory.is_none() && op.directory.is_some() {
+                    existing.directory = op.directory;
+                    batch.changed = true;
+                }
+            } else {
+                let idx = batch.journal.ops.len();
+                batch.journal.ops.push(op.clone());
+                batch.index.insert(key, idx);
+                batch.changed = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_batch_tree_projection(
+        &self,
+        txn: &mut atomic_core::pristine::WriteTxn<'_>,
+        view_name: &str,
+        batch: BatchTreeProjection,
+    ) -> Result<(), RepositoryError> {
+        let view = txn
+            .get_view(view_name)
+            .map_err(|error| RepositoryError::Database(error.to_string()))?
+            .ok_or_else(|| RepositoryError::ViewNotFound {
+                name: view_name.to_string(),
+            })?;
+        let visibility = graph_visibility_closure(&*txn, &view)?;
+        self.validate_deferred_tree_metadata(&*txn, &batch.journal, &visibility)?;
+        super::name_resolution::refresh_name_conflict_caches(txn, view.id)?;
+        if batch.changed {
+            self.persist_deferred_tree_journal(&batch.journal)?;
+        }
+        Ok(())
     }
 
     pub(super) fn apply_tree_projection(
         &self,
         txn: &mut atomic_core::pristine::WriteTxn<'_>,
-        prepared: &PreparedTreeProjection,
+        prepared: &PreparedTreeProjection<'_>,
         view_name: &str,
         preserve_existing_tree_paths: bool,
     ) -> Result<HashSet<String>, RepositoryError> {
         let claim_entries = super::name_resolution::path_claim_events_for_change(
             &*txn,
             prepared.change_id,
-            &prepared.change,
+            prepared.change,
         )?;
         for entry in claim_entries {
             txn.put_path_claim(&entry.path, &entry.event)
@@ -1454,8 +1548,12 @@ impl Repository {
     ) -> Result<(), RepositoryError> {
         let path = self.deferred_tree_journal_path();
         let mut temp = tempfile::NamedTempFile::new_in(&self.dot_dir)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), journal)?;
-        temp.as_file_mut().write_all(b"\n")?;
+        {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, temp.as_file_mut());
+            serde_json::to_writer_pretty(&mut writer, journal)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
         temp.as_file().sync_all()?;
         temp.persist(&path).map_err(|error| {
             RepositoryError::Io(std::io::Error::other(format!(

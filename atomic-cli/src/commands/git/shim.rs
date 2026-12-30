@@ -2154,6 +2154,26 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
     expected_tree: &GitObjectId,
     git_tree: &GitObjectId,
 ) -> CliResult<CheckpointRefresh> {
+    refresh_checkpoint_after_verified_import_with_project(
+        repo,
+        working_copy,
+        git,
+        view,
+        expected_tree,
+        git_tree,
+        None,
+    )
+}
+
+pub(crate) fn refresh_checkpoint_after_verified_import_with_project(
+    repo: &Repository,
+    working_copy: WorkingCopyId,
+    git: &GitRepository,
+    view: &str,
+    expected_tree: &GitObjectId,
+    git_tree: &GitObjectId,
+    preverified: Option<(atomic_core::types::Merkle, atomic_repository::ProjectTree)>,
+) -> CliResult<CheckpointRefresh> {
     if repo
         .desired_view_name(working_copy)
         .map_err(CliError::from)?
@@ -2184,9 +2204,18 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
     }
 
     let policy = conversion_policy(git)?;
-    let project = repo
-        .project_tree(view, &policy)
-        .map_err(|error| git_error(format!("cannot verify imported Atomic tree: {error}")))?;
+    let view_state = repo.get_view_info(view).map_err(CliError::from)?.state;
+    let project = match preverified {
+        Some((verified_state, project))
+            if verified_state == view_state
+                && project.manifest.conversion_policy_root == policy.root().content_key =>
+        {
+            project
+        }
+        _ => repo
+            .project_tree(view, &policy)
+            .map_err(|error| git_error(format!("cannot verify imported Atomic tree: {error}")))?,
+    };
     let import_proof = verify_prospective_equivalence(&project, expected_tree)
         .map_err(|error| git_error(format!("imported Atomic tree diverged from Git: {error}")))?;
 
@@ -2198,11 +2227,7 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
         return Ok(CheckpointRefresh::SkippedUnsupportedHead);
     };
     let tree_id = tree.id().to_string();
-    let atomic_state = repo
-        .get_view_info(view)
-        .map_err(CliError::from)?
-        .state
-        .to_string();
+    let atomic_state = view_state.to_string();
     let checkpoint = ShimCheckpoint {
         version: checkpoint::CHECKPOINT_VERSION,
         view: view.to_string(),

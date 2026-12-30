@@ -112,6 +112,24 @@ pub enum ChangeError {
     Validation(#[from] ChangeValidationError),
 }
 
+/// Cryptographically hash-verified change metadata decoded without
+/// decompressing `GRAPH` or `CONTENT` sections.
+///
+/// Used by read-only indexers (such as `kg_enrich_from_vcs`) that need header,
+/// kind, dependencies, provenance, and touched semantic file paths while still
+/// enforcing full Blake3 trailer verification over all hashed sections.
+#[derive(Debug, Clone)]
+pub struct VerifiedChangeMetadata {
+    pub header: ChangeHeader,
+    pub kind: ChangeKind,
+    pub dependencies: Vec<Hash>,
+    pub provenance: Vec<Provenance>,
+    /// Touched non-empty semantic file paths, or `None` when the change uses
+    /// compact semantics whose decoding requires content chunks (callers fall
+    /// back to full `Change::deserialize` in that case).
+    pub file_paths: Option<Vec<String>>,
+}
+
 /// A complete change (patch).
 ///
 /// This is the in-memory representation of a change, containing:
@@ -1084,6 +1102,173 @@ impl Change {
         }
 
         Ok((change, content_hash))
+    }
+
+    /// Read and cryptographically verify a change's metadata without
+    /// decompressing `GRAPH`, `SPAN`, or `CONTENT` sections.
+    ///
+    /// Every hashed section's compressed bytes are still fed into the Blake3
+    /// trailer verifier via [`format_v3::ChangeReader::skip_section`], so
+    /// hash integrity is identical to [`Change::deserialize`].
+    pub fn deserialize_metadata<R: Read>(
+        reader: &mut R,
+    ) -> Result<(VerifiedChangeMetadata, Hash), ChangeError> {
+        use format_v3::*;
+
+        let mut header_peek = [0u8; 4];
+        reader.read_exact(&mut header_peek)?;
+        if &header_peek != b"ATOM" {
+            let maybe_version = u32::from_le_bytes(header_peek);
+            if maybe_version == 1 || maybe_version == 2 {
+                return Err(ChangeError::Invalid(format!(
+                    "This change file uses the legacy V2 format (version {}). \
+                     It must be re-recorded with the current version of Atomic. \
+                     Delete .atomic/ and run: atomic init && atomic add -r . && atomic record -m \"re-record\"",
+                    maybe_version
+                )));
+            }
+            return Err(ChangeError::Format(FormatError::InvalidMagic {
+                got: header_peek,
+            }));
+        }
+
+        let mut combined = std::io::Cursor::new(header_peek).chain(reader);
+        let mut change_reader = ChangeReader::open(&mut combined)?;
+        let file_header = *change_reader.file_header();
+        let format_version = file_header.version;
+        let hash_table = change_reader.hash_table().clone();
+        let strict_v2 = format_version != LEGACY_FORMAT_VERSION;
+        let has_compact_semantics = file_header.has_compact_semantics();
+
+        let mut legacy_header: Option<ChangeHeader> = None;
+        let mut decoded_v2: Option<format_v3::types::envelope::DecodedChangeHeaderV2> = None;
+        let mut dependencies: Vec<Hash> = Vec::new();
+        let mut provenance: Vec<Provenance> = Vec::new();
+        let mut file_paths: Vec<String> = Vec::new();
+        let mut needs_full_semantic_decode = false;
+
+        let mut header_count = 0u32;
+        let mut deps_count = 0u32;
+        let mut provenance_count = 0u32;
+
+        while let Some(section_type) = change_reader.peek_section_type()? {
+            match section_type {
+                SectionType::Header => {
+                    let section = change_reader.next_section()?.ok_or_else(|| {
+                        ChangeError::Invalid("unexpected EOF reading HEADER".into())
+                    })?;
+                    header_count += 1;
+                    if strict_v2 {
+                        if header_count != 1 {
+                            return Err(ChangeError::Invalid(
+                                "duplicate V2 HEADER section".to_string(),
+                            ));
+                        }
+                        decoded_v2 = Some(format_v3::types::envelope::decode_change_header_v2(
+                            &section.payload,
+                            &hash_table,
+                        )?);
+                    } else {
+                        legacy_header = Some(
+                            postcard::from_bytes(&section.payload)
+                                .map_err(format_v3::FormatError::from)?,
+                        );
+                    }
+                }
+                SectionType::Dependencies => {
+                    let section = change_reader.next_section()?.ok_or_else(|| {
+                        ChangeError::Invalid("unexpected EOF reading DEPENDENCIES".into())
+                    })?;
+                    deps_count += 1;
+                    if strict_v2 && deps_count != 1 {
+                        return Err(ChangeError::Invalid(
+                            "duplicate V2 DEPS section".to_string(),
+                        ));
+                    }
+                    let dep_indices: Vec<u16> = section.deserialize()?;
+                    dependencies = dep_indices
+                        .into_iter()
+                        .map(|index| {
+                            format_v3::types::envelope::decode_hash(
+                                index,
+                                &hash_table,
+                                "dependencies",
+                            )
+                        })
+                        .collect::<Result<_, _>>()?;
+                }
+                SectionType::Provenance => {
+                    let section = change_reader.next_section()?.ok_or_else(|| {
+                        ChangeError::Invalid("unexpected EOF reading PROVENANCE".into())
+                    })?;
+                    provenance_count += 1;
+                    if strict_v2 && provenance_count != 1 {
+                        return Err(ChangeError::Invalid(
+                            "duplicate V2 PROVENANCE section".to_string(),
+                        ));
+                    }
+                    provenance = super::provenance::deserialize_postcard(&section.payload)
+                        .map_err(|error| {
+                            ChangeError::Invalid(format!(
+                                "failed to deserialize provenance section: {error}"
+                            ))
+                        })?;
+                }
+                SectionType::Semantic => {
+                    if has_compact_semantics {
+                        needs_full_semantic_decode = true;
+                        change_reader.skip_section()?;
+                    } else {
+                        let section = change_reader.next_section()?.ok_or_else(|| {
+                            ChangeError::Invalid("unexpected EOF reading SEMANTIC".into())
+                        })?;
+                        let ops: Vec<FileOps> = postcard::from_bytes(&section.payload)
+                            .map_err(format_v3::FormatError::from)?;
+                        for file in ops {
+                            if !file.path().is_empty() {
+                                file_paths.push(file.path().to_owned());
+                            }
+                        }
+                    }
+                }
+                SectionType::Graph
+                | SectionType::Span
+                | SectionType::Content
+                | SectionType::Unhashed
+                | SectionType::Signature
+                | SectionType::Codecs => {
+                    change_reader.skip_section()?;
+                }
+            }
+        }
+
+        let content_hash = Hash::from_bytes(change_reader.verify()?);
+
+        let (header, kind) = if format_version == LEGACY_FORMAT_VERSION {
+            let header = legacy_header.ok_or_else(|| {
+                ChangeError::Invalid("missing legacy V1 HEADER section".to_string())
+            })?;
+            (header, ChangeKind::Durable)
+        } else {
+            let decoded = decoded_v2
+                .ok_or_else(|| ChangeError::Invalid("missing V2 HEADER envelope".to_string()))?;
+            (decoded.header, decoded.kind)
+        };
+
+        Ok((
+            VerifiedChangeMetadata {
+                header,
+                kind,
+                dependencies,
+                provenance,
+                file_paths: if needs_full_semantic_decode {
+                    None
+                } else {
+                    Some(file_paths)
+                },
+            },
+            content_hash,
+        ))
     }
 
     /// Check if this change depends on another change.
