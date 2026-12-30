@@ -79,6 +79,7 @@ use commands::{
     Diff,
     Doctor,
     Git,
+    HookCmd,
     Identity,
     Init,
     Insert,
@@ -682,6 +683,24 @@ enum Commands {
     /// ```
     Project(ProjectCmd),
 
+    /// Manage webhooks for the hosted project this repository is bound to.
+    ///
+    /// A webhook subscription delivers `views.landed` events — signed with
+    /// the subscription's own secret — to your CI or automation when a push
+    /// advances a hosted view. The project and server are resolved from the
+    /// repository's remote (`--remote`, default `origin`).
+    ///
+    /// # Examples
+    ///
+    /// ```text
+    /// atomic hook add ci --remote origin --url https://ci.example/hooks
+    /// atomic hook list
+    /// atomic hook disable ci
+    /// atomic hook rotate-secret ci
+    /// atomic hook rm ci
+    /// ```
+    Hook(HookCmd),
+
     /// Inspect local repository identity and metadata.
     Repo(Repo),
 
@@ -1102,6 +1121,9 @@ fn main() {
         Commands::Workspace(workspace) => workspace.run(),
 
         Commands::Project(project) => project.run(),
+
+        Commands::Hook(hook) => hook.run(),
+
         Commands::Repo(repo) => repo.run(),
 
         #[cfg(feature = "teams")]

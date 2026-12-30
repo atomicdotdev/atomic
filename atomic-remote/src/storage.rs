@@ -17,10 +17,11 @@ use crate::error::RemoteError;
 const DELEGATION_HEADER_LOWER: &str = "atomic-delegation";
 
 use crate::storage_types::{
-    AgentIdentityInfo, ApiResponse, CreateProjectRequest, CreateWorkspaceRequest, DelegationInfo,
-    DelegationStatusInfo, EnrollAgentRequest, EpochInfo, IdentityInfo, ProjectInfo,
-    PushDelegationRequest, RevokeDelegationRequest, UpdateProjectRequest, UpdateWorkspaceRequest,
-    WorkspaceInfo,
+    AgentIdentityInfo, ApiResponse, CreateHookRequest, CreateProjectRequest,
+    CreateWorkspaceRequest, DelegationInfo, DelegationStatusInfo, EnrollAgentRequest, EpochInfo,
+    HookInfo, HookSecretInfo, IdentityInfo, ProjectInfo, PushDelegationRequest,
+    RevokeDelegationRequest, RotatedHookInfo, UpdateHookRequest, UpdateProjectRequest,
+    UpdateWorkspaceRequest, WorkspaceInfo,
 };
 
 /// How much of an undeserializable response body to quote in the error.
@@ -216,6 +217,29 @@ impl StorageClient {
         self.handle_response(resp).await
     }
 
+    /// PATCH request with JSON body, unwrap `ApiResponse` envelope.
+    ///
+    /// Used by the partial-update endpoints (webhook subscriptions:
+    /// name/url/events/scopes/enabled).
+    pub async fn patch<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, RemoteError> {
+        let url = format!("{}{}", self.base_url, path);
+        log::debug!("PATCH {}", url);
+
+        let resp = self
+            .http
+            .patch(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| RemoteError::other(format!("request failed: {}", e)))?;
+
+        self.handle_response(resp).await
+    }
+
     /// DELETE request, returns `()` on success.
     pub async fn delete(&self, path: &str) -> Result<(), RemoteError> {
         let url = format!("{}{}", self.base_url, path);
@@ -390,7 +414,7 @@ impl StorageClient {
         .await
     }
 
-    /// Delete a project by slug.
+    /// DELETE a project by slug.
     pub async fn delete_project(
         &self,
         workspace_slug: &str,
@@ -399,6 +423,126 @@ impl StorageClient {
         self.delete(&format!(
             "/workspaces/{}/projects/{}",
             workspace_slug, project_slug
+        ))
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Project webhook subscriptions
+    // -----------------------------------------------------------------------
+
+    /// List a project's webhook subscriptions (secret-free) — every page.
+    pub async fn list_hooks(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+    ) -> Result<Vec<HookInfo>, RemoteError> {
+        let per_page = 100u32;
+        let mut all = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let batch = self
+                .list_hooks_page(workspace_slug, project_slug, page, per_page)
+                .await?;
+            let done = (batch.len() as u32) < per_page;
+            all.extend(batch);
+            if done || page >= 1000 {
+                return Ok(all);
+            }
+            page += 1;
+        }
+    }
+
+    /// One page of a project's webhook subscriptions (`page` is 1-indexed).
+    pub async fn list_hooks_page(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<Vec<HookInfo>, RemoteError> {
+        self.get(&format!(
+            "/workspaces/{}/projects/{}/hooks?page={}&per_page={}",
+            workspace_slug, project_slug, page, per_page
+        ))
+        .await
+    }
+
+    /// Create a webhook subscription. The server generates the signing
+    /// secret and returns it **once**, in this response.
+    pub async fn create_hook(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+        req: &CreateHookRequest,
+    ) -> Result<HookSecretInfo, RemoteError> {
+        self.post(
+            &format!(
+                "/workspaces/{}/projects/{}/hooks",
+                workspace_slug, project_slug
+            ),
+            req,
+        )
+        .await
+    }
+
+    /// Get one webhook subscription by id (secret-free).
+    pub async fn get_hook(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+        hook_id: &str,
+    ) -> Result<HookInfo, RemoteError> {
+        self.get(&format!(
+            "/workspaces/{}/projects/{}/hooks/{}",
+            workspace_slug, project_slug, hook_id
+        ))
+        .await
+    }
+
+    /// Update a webhook subscription (name/url/events/scopes/enabled).
+    pub async fn update_hook(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+        hook_id: &str,
+        req: &UpdateHookRequest,
+    ) -> Result<HookInfo, RemoteError> {
+        self.patch(
+            &format!(
+                "/workspaces/{}/projects/{}/hooks/{}",
+                workspace_slug, project_slug, hook_id
+            ),
+            req,
+        )
+        .await
+    }
+
+    /// Delete a webhook subscription by id.
+    pub async fn delete_hook(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+        hook_id: &str,
+    ) -> Result<(), RemoteError> {
+        self.delete(&format!(
+            "/workspaces/{}/projects/{}/hooks/{}",
+            workspace_slug, project_slug, hook_id
+        ))
+        .await
+    }
+
+    /// Rotate a webhook subscription's signing secret. The new secret is
+    /// returned **once**; the old one stops being valid immediately.
+    pub async fn rotate_hook_secret(
+        &self,
+        workspace_slug: &str,
+        project_slug: &str,
+        hook_id: &str,
+    ) -> Result<RotatedHookInfo, RemoteError> {
+        self.post_empty(&format!(
+            "/workspaces/{}/projects/{}/hooks/{}/rotate-secret",
+            workspace_slug, project_slug, hook_id
         ))
         .await
     }
