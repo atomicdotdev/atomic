@@ -20,6 +20,28 @@ struct MaterializationPlanEntry {
     expected_new: EffectValue,
 }
 
+type RenderedMaterializedFile = (MaterializedEntry, Hash, bool, Option<u32>);
+
+/// Complete validated parallel materialization output produced once before a
+/// switch publishes any effects, then reused for both lease planning and Phase 4
+/// execution so switching never renders the entire target view three times.
+pub(super) struct PreparedSwitchMaterialization {
+    result: MaterializeResult,
+    items: Vec<atomic_core::output::repo::OutputItem>,
+    rendered_files: Vec<Option<RenderedMaterializedFile>>,
+    conflict_directories: Vec<String>,
+    absent_entries: Vec<MaterializedEntry>,
+    name_conflicts:
+        std::collections::HashMap<String, super::name_resolution::ProjectedNameConflict>,
+    conflicts_by_path: std::collections::HashMap<String, u32>,
+    path_to_inode: std::collections::HashMap<String, u64>,
+    inode_materialization:
+        std::collections::HashMap<String, atomic_core::output::InodeMaterialization>,
+    /// Content hash of every rendered target file (including files skipped by
+    /// `FILE_INDEX`), keyed by relative path, for O(1) switch lease planning.
+    pub(super) file_hashes: std::collections::HashMap<String, Hash>,
+}
+
 type MaterializationVerifiedChanges<'a> =
     atomic_core::change::VerifiedChangeCache<'a, crate::changestore::ChangeStore>;
 const MAX_MATERIALIZATION_VERIFIED_CHANGES: usize = 4096;
@@ -1432,47 +1454,6 @@ impl Repository {
         Ok(result)
     }
 
-    pub(super) fn materialize_parallel_with_visibility_journaled(
-        &self,
-        working_copy: WorkingCopyId,
-        only_paths: Option<std::collections::HashSet<String>>,
-        visibility: GraphVisibilityClosure,
-        view_id: u64,
-        executor: &mut dyn MaterializationEffectExecutor,
-    ) -> Result<MaterializeResult, RepositoryError> {
-        self.materialize_parallel_with_visibility_mode(
-            working_copy,
-            only_paths,
-            visibility,
-            view_id,
-            true,
-            Some(executor),
-            None,
-            None,
-        )
-    }
-
-    /// Validate every target render before a switch performs external effects.
-    pub(super) fn validate_materialization_with_visibility(
-        &self,
-        working_copy: WorkingCopyId,
-        only_paths: Option<std::collections::HashSet<String>>,
-        visibility: GraphVisibilityClosure,
-        view_id: u64,
-    ) -> Result<(), RepositoryError> {
-        self.materialize_parallel_with_visibility_mode(
-            working_copy,
-            only_paths,
-            visibility,
-            view_id,
-            false,
-            None,
-            None,
-            None,
-        )
-        .map(|_| ())
-    }
-
     fn plan_materialization_with_visibility(
         &self,
         working_copy: WorkingCopyId,
@@ -1495,6 +1476,45 @@ impl Repository {
         Ok(plan)
     }
 
+    /// Validate and render every target file once in parallel before a switch
+    /// performs external effects. The returned [`PreparedSwitchMaterialization`]
+    /// feeds both lease planning and Phase 4 execution without re-rendering.
+    pub(super) fn prepare_switch_materialization(
+        &self,
+        working_copy: WorkingCopyId,
+        visibility: GraphVisibilityClosure,
+        view_id: u64,
+    ) -> Result<PreparedSwitchMaterialization, RepositoryError> {
+        self.prepare_materialization_with_visibility_mode(
+            working_copy,
+            None,
+            visibility,
+            view_id,
+            None,
+            None,
+        )
+    }
+
+    /// Execute a previously validated [`PreparedSwitchMaterialization`] through
+    /// the switch's journaled filesystem executor without re-rendering the graph.
+    pub(super) fn execute_prepared_switch_materialization(
+        &self,
+        working_copy: WorkingCopyId,
+        view_id: u64,
+        prepared: PreparedSwitchMaterialization,
+        planned_writes: &std::collections::HashSet<String>,
+        executor: &mut dyn MaterializationEffectExecutor,
+    ) -> Result<MaterializeResult, RepositoryError> {
+        self.execute_prepared_materialization(
+            working_copy,
+            None,
+            view_id,
+            prepared,
+            Some(planned_writes),
+            Some(executor),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn materialize_parallel_with_visibility_mode(
         &self,
@@ -1503,10 +1523,41 @@ impl Repository {
         visibility: GraphVisibilityClosure,
         view_id: u64,
         execute: bool,
-        mut effect_executor: Option<&mut dyn MaterializationEffectExecutor>,
+        effect_executor: Option<&mut dyn MaterializationEffectExecutor>,
         plan: Option<&mut Vec<MaterializationPlanEntry>>,
         verified_changes: Option<&MaterializationVerifiedChanges<'_>>,
     ) -> Result<MaterializeResult, RepositoryError> {
+        let prepared = self.prepare_materialization_with_visibility_mode(
+            working_copy,
+            only_paths.as_ref(),
+            visibility,
+            view_id,
+            plan,
+            verified_changes,
+        )?;
+        if !execute {
+            return Ok(prepared.result);
+        }
+        self.execute_prepared_materialization(
+            working_copy,
+            only_paths,
+            view_id,
+            prepared,
+            None,
+            effect_executor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_materialization_with_visibility_mode(
+        &self,
+        working_copy: WorkingCopyId,
+        only_paths: Option<&std::collections::HashSet<String>>,
+        visibility: GraphVisibilityClosure,
+        view_id: u64,
+        plan: Option<&mut Vec<MaterializationPlanEntry>>,
+        verified_changes: Option<&MaterializationVerifiedChanges<'_>>,
+    ) -> Result<PreparedSwitchMaterialization, RepositoryError> {
         self.validate_working_copy(working_copy)?;
         use atomic_core::output::repo::OutputItem;
         use atomic_core::output::RetrieveOptions;
@@ -2053,7 +2104,7 @@ impl Repository {
             &visibility,
             &external_hashes,
             &name_conflicts,
-            only_paths.as_ref(),
+            only_paths,
         )?;
         for entry in prepared_name_conflicts.files {
             let bytes = entry
@@ -2132,10 +2183,7 @@ impl Repository {
                 }
             }
             for entry in &absent_entries {
-                if only_paths
-                    .as_ref()
-                    .is_none_or(|paths| paths.contains(entry.path()))
-                {
+                if only_paths.is_none_or(|paths| paths.contains(entry.path())) {
                     desired.insert(entry.path().to_string(), EffectValue::Absent);
                 }
             }
@@ -2146,17 +2194,15 @@ impl Repository {
             );
         }
 
-        if !execute {
-            drop(inode_graph_table);
-            drop(txn);
-            return Ok(result);
-        }
-
         // Files whose materialized content carries conflict markers, with the
-        // 1-based line of the first marker.
+        // 1-based line of the first marker, plus content hashes of every
+        // rendered file for O(1) switch lease planning.
         let mut conflicts_by_path: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
+        let mut file_hashes: std::collections::HashMap<String, Hash> =
+            std::collections::HashMap::with_capacity(rendered_files.len());
         for rendered in rendered_files.iter().flatten() {
+            file_hashes.insert(rendered.0.path().to_string(), rendered.1);
             if let Some(line) = rendered.3 {
                 conflicts_by_path.insert(rendered.0.path().to_string(), line);
             }
@@ -2179,9 +2225,49 @@ impl Repository {
             }
         }
 
+        drop(inode_graph_table);
+        drop(txn);
+
+        Ok(PreparedSwitchMaterialization {
+            result,
+            items,
+            rendered_files,
+            conflict_directories: prepared_name_conflicts.directories,
+            absent_entries,
+            name_conflicts,
+            conflicts_by_path,
+            path_to_inode,
+            inode_materialization,
+            file_hashes,
+        })
+    }
+
+    fn execute_prepared_materialization(
+        &self,
+        working_copy: WorkingCopyId,
+        only_paths: Option<std::collections::HashSet<String>>,
+        view_id: u64,
+        prepared: PreparedSwitchMaterialization,
+        planned_writes: Option<&std::collections::HashSet<String>>,
+        mut effect_executor: Option<&mut dyn MaterializationEffectExecutor>,
+    ) -> Result<MaterializeResult, RepositoryError> {
+        let PreparedSwitchMaterialization {
+            mut result,
+            items,
+            rendered_files,
+            conflict_directories,
+            absent_entries,
+            name_conflicts,
+            conflicts_by_path,
+            path_to_inode,
+            inode_materialization,
+            ..
+        } = prepared;
+        let root = &self.root;
+
         // Execution phase. From this point onward an external filesystem error
         // can leave partial effects; graph/render/preload errors cannot reach it.
-        for path in &prepared_name_conflicts.directories {
+        for path in &conflict_directories {
             if let Some(executor) = effect_executor.as_deref_mut() {
                 executor.create_directory(path)?;
             } else {
@@ -2234,7 +2320,9 @@ impl Repository {
                 result.files_skipped += 1;
                 continue;
             };
-            if !needs_write {
+            let must_write =
+                needs_write || planned_writes.is_some_and(|paths| paths.contains(entry.path()));
+            if !must_write {
                 result.files_skipped += 1;
                 continue;
             }
@@ -2285,9 +2373,6 @@ impl Repository {
                 content_hash,
             ));
         }
-
-        drop(inode_graph_table);
-        drop(txn);
 
         if !index_entries.is_empty() {
             self.update_working_copy_file_index(working_copy, &index_entries)?;
