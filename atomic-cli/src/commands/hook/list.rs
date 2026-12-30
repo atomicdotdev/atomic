@@ -68,10 +68,24 @@ impl HookList {
         self.format = format.into();
         self
     }
+
+    fn validate_format(&self) -> CliResult<()> {
+        match self.format.as_str() {
+            "table" | "json" => Ok(()),
+            other => Err(CliError::InvalidArgument {
+                message: format!(
+                    "Invalid output format '{}'. Expected 'table' or 'json'.",
+                    other
+                ),
+            }),
+        }
+    }
 }
 
 impl Command for HookList {
     fn run(&self) -> CliResult<()> {
+        self.validate_format()?;
+
         let rt = tokio::runtime::Runtime::new().map_err(|e| {
             CliError::Internal(anyhow::anyhow!("Failed to create async runtime: {}", e))
         })?;
@@ -156,5 +170,18 @@ mod tests {
         };
         assert_eq!(cmd.remote.as_deref(), Some("origin"));
         assert_eq!(cmd.format, "json");
+    }
+
+    #[test]
+    fn validates_output_format() {
+        assert!(HookList::default().validate_format().is_ok());
+        assert!(HookList::default()
+            .with_format("json")
+            .validate_format()
+            .is_ok());
+        assert!(HookList::default()
+            .with_format("yaml")
+            .validate_format()
+            .is_err());
     }
 }

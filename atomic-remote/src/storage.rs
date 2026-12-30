@@ -414,7 +414,7 @@ impl StorageClient {
         .await
     }
 
-    /// DELETE a project by slug.
+    /// Delete a project by slug.
     pub async fn delete_project(
         &self,
         workspace_slug: &str,

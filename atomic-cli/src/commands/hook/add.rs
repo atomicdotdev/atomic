@@ -161,12 +161,10 @@ impl Command for HookAdd {
                 "Verify deliveries with this secret (X-Atomic-Signature: sha256=<hmac-sha256>).",
             );
 
+            let rotate_cmd = format!("atomic hook rotate-secret {}", hook.name);
             print_next_steps(&[
                 ("atomic hook list", "List the project's webhooks"),
-                (
-                    "atomic hook rotate-secret <name>",
-                    "Replace this secret if it leaks",
-                ),
+                (&rotate_cmd, "Replace this secret if it leaks"),
             ]);
 
             Ok(())

@@ -548,6 +548,21 @@ mod tests {
     }
 
     #[test]
+    fn hook_secret_types_redact_secret_in_debug() {
+        let info: HookSecretInfo =
+            serde_json::from_str(&hook_json(Some("super_secret_create"))).unwrap();
+        let debug = format!("{:?}", info);
+        assert!(!debug.contains("super_secret_create"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        let rotated: RotatedHookInfo =
+            serde_json::from_str(&hook_json(Some("super_secret_rotate"))).unwrap();
+        let debug = format!("{:?}", rotated);
+        assert!(!debug.contains("super_secret_rotate"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
     fn update_hook_request_snake_and_camel() {
         // PATCH bodies the CLI itself produces (camelCase) round-trip.
         let req = UpdateHookRequest {
@@ -731,7 +746,7 @@ pub struct HookInfo {
 
 /// A webhook subscription together with its signing secret — the create
 /// response. The secret is shown **once**; store it securely.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HookSecretInfo {
     pub id: uuid::Uuid,
@@ -749,9 +764,25 @@ pub struct HookSecretInfo {
     pub updated_at: DateTime<Utc>,
 }
 
+impl std::fmt::Debug for HookSecretInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookSecretInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("scopes", &self.scopes)
+            .field("enabled", &self.enabled)
+            .field("secret", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 /// The rotate-secret response: the subscription with its **new** signing
 /// secret. The old secret stops being valid immediately.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RotatedHookInfo {
     pub id: uuid::Uuid,
@@ -766,6 +797,22 @@ pub struct RotatedHookInfo {
     pub created_at: DateTime<Utc>,
     #[serde(alias = "updated_at")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for RotatedHookInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotatedHookInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("scopes", &self.scopes)
+            .field("enabled", &self.enabled)
+            .field("secret", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Request body for creating a webhook subscription.
