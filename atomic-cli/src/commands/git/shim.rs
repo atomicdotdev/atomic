@@ -367,7 +367,7 @@ pub(crate) fn journal_and_create_branch_cas_with_mapping(
 #[derive(Parser, Debug, Default)]
 #[command(
     name = "shim",
-    after_help = "Daily workflow:\n  atomic git shim enable      Connect this Git checkout to Atomic (imports if needed)\n  atomic git shim status      See whether Git and Atomic are in sync\n  atomic git shim sync        Sync Git HEAD and the current Atomic view (alias: reconcile)\n  atomic git shim switch      Switch Git and Atomic together to a view\n  atomic git shim publish     Publish a Draft view to a local Git branch\n  atomic git shim disable     Turn off the Git shim and uninstall hooks"
+    after_help = "Daily workflow:\n  atomic git shim enable      Connect this Git checkout to Atomic (imports if needed)\n  atomic git shim status      See whether Git and Atomic are in sync\n  atomic git shim sync        Sync Git HEAD and the current Atomic view (alias: reconcile)\n  atomic git shim switch      Switch Git and Atomic together to a view\n  atomic git shim branch      Create or update a local Git branch for a Draft view\n  atomic git shim disable     Turn off the Git shim and uninstall hooks"
 )]
 pub struct Shim {
     #[command(subcommand)]
@@ -422,17 +422,27 @@ pub enum ShimCommand {
     Reconcile,
     /// Switch Git and Atomic together to an existing mapped view.
     Switch { view: String },
-    /// Publish a Draft view to a local Git branch for pull requests.
+    /// Create or update a local Git branch for a Draft view.
     ///
-    /// Local-only: creates or fast-forwards the named branch at the draft's
-    /// verified projection commit while keeping the view as a Draft in Atomic.
-    /// Defaults to the current view when `<VIEW>` is omitted, and reuses the
-    /// already-published branch when `--branch` is omitted.
-    Publish {
-        /// Draft view to publish (defaults to the current view).
-        view: Option<String>,
+    /// Local-only (never pushes to a remote): creates or fast-forwards the
+    /// named Git branch at the draft's verified projection commit while
+    /// keeping the view as a Draft in Atomic. Defaults to the current view
+    /// when `--view` is omitted, and reuses the draft's existing Git branch
+    /// when `<NAME>` is omitted.
+    Branch {
         /// Local Git branch name to create or update (defaults to this view's
-        /// already-published branch).
+        /// existing published Git branch).
+        name: Option<String>,
+        /// Draft view to branch (defaults to the current view).
+        #[arg(long)]
+        view: Option<String>,
+    },
+    /// Compatibility alias for `atomic git shim branch`.
+    #[command(hide = true)]
+    Publish {
+        /// Draft view to branch (defaults to the current view).
+        view: Option<String>,
+        /// Local Git branch name to create or update.
         #[arg(long)]
         branch: Option<String>,
     },
@@ -520,6 +530,9 @@ impl Command for Shim {
             }
             ShimCommand::Switch { view } => switch(view),
             ShimCommand::Status => super::ref_mapping::run_status(),
+            ShimCommand::Branch { name, view } => {
+                super::ref_mapping::run_publish(view.as_deref(), name.as_deref())
+            }
             ShimCommand::Publish { view, branch } => {
                 super::ref_mapping::run_publish(view.as_deref(), branch.as_deref())
             }

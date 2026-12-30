@@ -8,9 +8,9 @@
 #      creates managed binding key, anchors, persists baseline).
 #   2. Agent Session 1 (OpenCode hooks): multi-turn edits auto-recorded onto
 #      a session draft view with readable Git projection commit messages.
-#   3. PR publication: `atomic git shim publish --branch <name>` without
-#      specifying the random draft name; follow-up turns advance the branch;
-#      `atomic git shim publish` with no flags is idempotent.
+#   3. Local PR branch: `atomic git shim branch <name>` without specifying the
+#      random draft name (optional `--view`); follow-up turns advance the
+#      branch; `atomic git shim branch` with no flags is idempotent.
 #   4. Local-review-first push gate: mid-session `git push` BEFORE
 #      `session-end` is refused by `pre-push` (`no same-session attestation`).
 #   5. Verified push after `session-end`: `session-end` signs the DID
@@ -85,7 +85,7 @@ printf 'pub fn mul(a: i32, b: i32) -> i32 { a * b }\n' >> src/lib.rs
 require_success "turn 1 stop" agent_hook stop '{"session_id":"ses-1"}'
 shim_clean "after agent turn 1"
 
-require_success "publish current agent draft without naming view" atomic git shim publish --branch pr/math-helpers
+require_success "create local PR branch for current agent draft without naming view" atomic git shim branch pr/math-helpers
 assert_success "PR branch created" git show-ref --verify --quiet refs/heads/pr/math-helpers
 
 require_success "turn 2 prompt" agent_hook user-prompt '{"session_id":"ses-1","prompt":"Add square helper"}'
@@ -93,7 +93,7 @@ printf 'pub fn square(x: i32) -> i32 { mul(x, x) }\n' >> src/lib.rs
 require_success "turn 2 stop" agent_hook stop '{"session_id":"ses-1"}'
 shim_clean "after agent turn 2"
 
-require_success "idempotent publish with no args" atomic git shim publish
+require_success "idempotent branch with no args" atomic git shim branch
 assert_output_contains "PR log has turn 1 message" "Add multiply helper" git log --format=%s main..pr/math-helpers
 assert_output_contains "PR log has turn 2 message" "Add square helper" git log --format=%s main..pr/math-helpers
 assert_output_not_contains "PR log omits generic placeholder" "Atomic record projection" git log --format=%s main..pr/math-helpers

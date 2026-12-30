@@ -428,7 +428,7 @@ pub(crate) fn remediation_for(status: RefSyncStatus) -> &'static str {
         }
         RefSyncStatus::Synchronized => "no action needed",
         RefSyncStatus::Unrepresentable => {
-            "the view no longer maps to a Git ref; republish via 'atomic git shim publish' or 'git switch -c'"
+            "the view no longer maps to a Git ref; create a branch via 'atomic git shim branch <name>' or 'git switch -c'"
         }
     }
 }
@@ -547,7 +547,7 @@ pub(crate) fn run_status() -> CliResult<()> {
         let (display_status, remediation) = if !view_exists {
             (
                 RefSyncStatus::Unrepresentable,
-                "view no longer exists; its Git ref was left untouched. republish via 'git switch -c' or 'atomic git shim publish'",
+                "view no longer exists; its Git ref was left untouched. create a new branch via 'git switch -c' or 'atomic git shim branch <name>'",
             )
         } else {
             let decision = classify_mapping_direction(&repo, &git, &mapping.view_name, &mapping)?;
@@ -664,8 +664,8 @@ pub(crate) fn run_publish(view: Option<&str>, branch: Option<&str>) -> CliResult
             .map(ToString::to_string)
             .ok_or_else(|| {
                 git_error(format!(
-                    "draft view '{view}' has no published Git branch yet; pass --branch <name> \
-                     (e.g. 'atomic git shim publish --branch feat/my-change')"
+                    "draft view '{view}' has no local Git branch yet; pass a branch name \
+                     (e.g. 'atomic git shim branch feat/my-change')"
                 ))
             })?,
     };

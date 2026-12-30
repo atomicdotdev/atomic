@@ -7,8 +7,8 @@
 #      hooks, provisions managed signing key, anchors, persists baseline).
 #   2. Status visibility: `atomic status` and `atomic git shim status`.
 #   3. Feature draft PR lifecycle: create draft, edit/rename/symlink, record
-#      with readable Git commit messages, `atomic git shim publish --branch`,
-#      push to bare remote, iterate with follow-up record + idempotent publish.
+#      with readable Git commit messages, `atomic git shim branch <name>`,
+#      push to bare remote, iterate with follow-up record + idempotent branch.
 #   4. Remote merge & sync: `atomic git shim switch main`, `git pull --ff-only`,
 #      `atomic git shim sync` (reconcile alias), verify.
 #   5. Everyday Git mutations: direct commit, amend, branch + binary + dir move,
@@ -87,14 +87,15 @@ assert_success "executable mode preserved in Git" bash -c 'git ls-tree HEAD scri
 assert_success "symlink preserved in Git" bash -c 'git ls-tree HEAD DOCS.md | grep -q "^120000 "'
 shim_clean "draft turn 1"
 
-require_success "publish current draft without naming view" atomic git shim publish --branch pr/greeting
+require_success "create local Git branch for current draft without naming view" atomic git shim branch pr/greeting
 assert_success "local PR branch created" git show-ref --verify --quiet refs/heads/pr/greeting
 require_success "push PR branch to origin" git push -q -u origin pr/greeting
 
-# Follow-up change on the same draft advances the published PR branch automatically
+# Follow-up change on the same draft advances the local PR branch automatically
 printf '/// Version constant\n' >> src/ver.rs
 require_success "record PR feedback commit" atomic record -am "docs: document version constant"
-require_success "idempotent re-publish with no flags" atomic git shim publish
+require_success "idempotent re-branch with no flags" atomic git shim branch
+require_success "explicit --view flag accepted by branch" atomic git shim branch --view feat-greeting
 assert_output_contains "PR branch includes both readable commits" "docs: document version constant" git log -1 --format=%s pr/greeting
 require_success "push updated PR branch" git push -q origin pr/greeting
 

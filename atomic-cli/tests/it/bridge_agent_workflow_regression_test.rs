@@ -499,15 +499,16 @@ fn agent_draft_publish_defaults_to_current_view_and_tracks_followup_turns() {
     fs::write(f.root().join("tracked.txt"), b"turn 1 edit\n").unwrap();
     f.hook("stop");
 
-    // Publish the current agent draft WITHOUT looking up its random view name.
-    let pub1 = f.atomic(&["git", "shim", "publish", "--branch", "pr/agent-work"]);
+    // Create a local Git branch for the current agent draft WITHOUT looking up
+    // its random view name.
+    let pub1 = f.atomic(&["git", "shim", "branch", "pr/agent-work"]);
     assert!(
         pub1.contains("pr/agent-work") && pub1.contains("git push -u origin pr/agent-work"),
         "{pub1}"
     );
     let tip1 = run_git(&["rev-parse", "refs/heads/pr/agent-work"]);
 
-    // Turn 2 on the same agent draft automatically advances the published branch.
+    // Turn 2 on the same agent draft automatically advances the local branch.
     f.hook("user-prompt");
     fs::write(f.root().join("tracked.txt"), b"turn 1 edit\nturn 2 fix\n").unwrap();
     f.hook("stop");
@@ -519,11 +520,20 @@ fn agent_draft_publish_defaults_to_current_view_and_tracks_followup_turns() {
         "follow-up agent turn must advance the published branch"
     );
 
-    // Re-running `publish` with no arguments is idempotent and points at the branch.
-    let pub2 = f.atomic(&["git", "shim", "publish"]);
+    // Re-running `branch` with no arguments (or explicit --view) is idempotent.
+    let pub2 = f.atomic(&["git", "shim", "branch"]);
     assert!(
         pub2.contains("already published on branch 'pr/agent-work'"),
         "{pub2}"
+    );
+    let current_view = fs::read_to_string(f.root().join(".atomic/current_view"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let pub3 = f.atomic(&["git", "shim", "branch", "--view", &current_view]);
+    assert!(
+        pub3.contains("already published on branch 'pr/agent-work'"),
+        "{pub3}"
     );
     assert_eq!(
         run_git(&["show", "pr/agent-work:tracked.txt"]).trim(),
@@ -677,7 +687,7 @@ fn enable_trusts_host_identity_so_completed_agent_session_pushes_cleanly() {
     fs::write(repo_dir.join("app.txt"), b"base\nfeature\n").unwrap();
     run_hook("stop", r#"{"session_id":"ses-trust-push"}"#);
 
-    let published = run_atomic(&["git", "shim", "publish", "--branch", "pr/feature"]);
+    let published = run_atomic(&["git", "shim", "branch", "pr/feature"]);
     assert!(
         published.status.success(),
         "publish failed: {}{}",
