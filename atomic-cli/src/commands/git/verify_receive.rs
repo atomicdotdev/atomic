@@ -115,10 +115,10 @@ pub(crate) fn verify_receive_updates(
         }
 
         match verify_ref_update(&repo, &git_repo, old, new, ref_name) {
-            Ok(delta) => {
+            Ok((checked, managed)) => {
                 verified += 1;
                 print_info(&format!(
-                    "{ref_name}: verified {delta} change(s) at the receiving boundary"
+                    "{ref_name}: verified {checked} change(s) ({managed} managed) at the receiving boundary"
                 ));
             }
             Err(reason) => refusals.push(ReceiveRefusal {
@@ -177,16 +177,18 @@ fn is_unprotected(ref_name: &str, unprotected: &[String]) -> bool {
         .any(|prefix| ref_name.starts_with(prefix.as_str()))
 }
 
-/// Verify one ref update: resolve the projection state at the new tip,
-/// compute the view's change delta, and run the trusted provenance gate.
+/// Verify one ref update: resolve the projection state directly from the new
+/// tip (never walking past unprojected commits), verify that the tip's Git
+/// tree equals the projected tree of that ingested Atomic state, compute the
+/// view's change delta, and run the trusted provenance gate.
 fn verify_ref_update(
     repo: &Repository,
     git_repo: &GitRepository,
     old: git2::Oid,
     new: git2::Oid,
-    ref_name: &str,
-) -> Result<usize, String> {
-    let (view, new_merkle) = resolve_projection_state(git_repo, new).ok_or_else(|| {
+    _ref_name: &str,
+) -> Result<(usize, usize), String> {
+    let (view, new_merkle) = resolve_commit_projection_state(git_repo, new).ok_or_else(|| {
         format!(
             "new tip {new} carries no Atomic-View/Atomic-State projection trailers; the \
              receiving boundary cannot verify it (deploy an Atomic-controlled remote so every \
@@ -195,7 +197,7 @@ fn verify_ref_update(
     })?;
 
     // The state must be ingested on the receiving side before verification.
-    let view_id = {
+    let (view_id, view_head_state) = {
         use atomic_core::pristine::ViewTxnT;
         let txn = repo
             .pristine()
@@ -203,7 +205,7 @@ fn verify_ref_update(
             .map_err(|error| format!("cannot open the receiving pristine: {error}"))?;
         txn.get_view(&view)
             .map_err(|error| format!("cannot read view '{view}': {error}"))?
-            .map(|view_state| view_state.id)
+            .map(|view_state| (view_state.id, view_state.state))
             .ok_or_else(|| {
                 format!(
                     "view '{view}' from projection trailers is not present on this boundary; \
@@ -219,10 +221,45 @@ fn verify_ref_update(
         )
     })?;
 
+    // Prove the proposed Git commit's actual tree equals the projected tree of
+    // `(view, new_merkle)` under the repository's conversion policy so forged
+    // projection trailers on a modified tree cannot slip past the boundary.
+    let new_commit = git_repo
+        .find_commit(new)
+        .map_err(|error| format!("cannot read new tip commit {new}: {error}"))?;
+    let actual_tree = new_commit.tree_id();
+    let policy = super::parallel::conversion_policy(git_repo)
+        .map_err(|error| format!("cannot resolve conversion policy: {error}"))?;
+    let projected = if view_head_state == new_merkle {
+        repo.project_tree(&view, &policy)
+    } else {
+        repo.project_tree_at_state(&view, new_merkle, &policy)
+    }
+    .map_err(|error| {
+        format!(
+            "cannot project view '{view}' at state {} to verify commit {new}: {error}",
+            new_merkle.to_base32()
+        )
+    })?;
+    if git2::Oid::from_bytes(projected.git.root.as_bytes()) != Ok(actual_tree) {
+        let expected_hex: String = projected
+            .git
+            .root
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        return Err(format!(
+            "new tip {new} tree {actual_tree} does not match projected tree {expected_hex} for \
+             view '{view}' at state {}",
+            new_merkle.to_base32()
+        ));
+    }
+
     let seq_old = if old.is_zero() {
         None
     } else {
-        let old_merkle = resolve_projection_state(git_repo, old)
+        let old_merkle = resolve_commit_projection_state(git_repo, old)
             .map(|(old_view, old_merkle)| {
                 if old_view == view {
                     Ok(old_merkle)
@@ -257,7 +294,7 @@ fn verify_ref_update(
     let closure = atomic_repository::repository::provenance_gate::reachable_closure(repo, &delta)
         .map_err(|error| format!("cannot compute the reachable closure: {error}"))?;
     match repo.evaluate_publication_gate(&closure, &gate_config(repo), None, None) {
-        Ok(verdict) if verdict.allowed() => Ok(verdict.managed_changes),
+        Ok(verdict) if verdict.allowed() => Ok((verdict.checked, verdict.managed_changes)),
         Ok(verdict) => Err(format!(
             "managed provenance gate refused ({}/{} managed of {} checked):\n{}",
             verdict.managed_changes,
@@ -281,21 +318,21 @@ fn gate_config(
         )
 }
 
-/// Walk first-parent history from `tip` to the nearest projection commit and
-/// return `(view, Merkle)` from its trailers.
-fn resolve_projection_state(git_repo: &GitRepository, tip: git2::Oid) -> Option<(String, Merkle)> {
-    let mut commit = git_repo.find_commit(tip).ok()?;
-    for _ in 0..1000 {
-        let message = commit.message().unwrap_or("");
-        let view = parse_trailer(message, "Atomic-View");
-        let state =
-            parse_trailer(message, "Atomic-State").and_then(|s| Merkle::from_base32(s.as_bytes()));
-        if let (Some(view), Some(state)) = (view, state) {
-            return Some((view, state));
-        }
-        commit = commit.parent(0).ok()?;
-    }
-    None
+/// Read `(view, Merkle)` projection trailers directly from `tip`.
+///
+/// Never walks first-parent ancestors: an unprojected Git commit stacked on
+/// top of an earlier projection commit carries unverified content and must be
+/// refused at the receiving boundary.
+fn resolve_commit_projection_state(
+    git_repo: &GitRepository,
+    tip: git2::Oid,
+) -> Option<(String, Merkle)> {
+    let commit = git_repo.find_commit(tip).ok()?;
+    let message = commit.message().unwrap_or("");
+    let view = parse_trailer(message, "Atomic-View")?;
+    let state =
+        parse_trailer(message, "Atomic-State").and_then(|s| Merkle::from_base32(s.as_bytes()))?;
+    Some((view, state))
 }
 
 fn state_seq(repo: &Repository, view_id: u64, merkle: &Merkle) -> Option<u64> {
@@ -450,5 +487,116 @@ mod tests {
         let result =
             verify_receive_updates(dir.path(), &[], &format!("{tip} {zero} refs/heads/scratch"));
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Create a closed Atomic+Git repo containing one recorded change on `main`
+    /// and a Git projection commit whose tree and trailers match that state.
+    fn setup_projected_commit() -> (TempDir, git2::Oid, String, Merkle) {
+        let dir = TempDir::new().unwrap();
+        let git = GitRepository::init(dir.path()).unwrap();
+        let repo = Repository::init_with_view(dir.path(), "main").unwrap();
+        let working_copy = repo.require_working_copy_id().unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), b"hello\n").unwrap();
+        repo.record_with_message(
+            working_copy,
+            "record tracked",
+            atomic_repository::RecordOptions::new()
+                .with_all(true)
+                .include_untracked(true)
+                .save_to_store(true),
+        )
+        .unwrap();
+
+        let view_name = "main".to_string();
+        let state = repo.get_view_info(&view_name).unwrap().state;
+        let policy = crate::commands::git::parallel::conversion_policy(&git).unwrap();
+        let project = repo.project_tree(&view_name, &policy).unwrap();
+        let odb = git.odb().unwrap();
+        for (expected, object) in project.git.objects.iter() {
+            let kind = match object.kind {
+                atomic_repository::GitObjectKind::Blob => git2::ObjectType::Blob,
+                atomic_repository::GitObjectKind::Tree => git2::ObjectType::Tree,
+            };
+            let written = odb.write(kind, &object.bytes).unwrap();
+            assert_eq!(written.as_bytes(), expected.as_bytes());
+        }
+        let tree_oid = git2::Oid::from_bytes(project.git.root.as_bytes()).unwrap();
+        let tree = git.find_tree(tree_oid).unwrap();
+        let sig = git2::Signature::now("T", "t@example.com").unwrap();
+        let message = format!(
+            "Atomic record projection\n\nAtomic-View: {view_name}\nAtomic-State: {}\n",
+            state.to_base32()
+        );
+        let projected_oid = git
+            .commit(Some("refs/heads/main"), &sig, &sig, &message, &tree, &[])
+            .unwrap();
+        drop(repo);
+        (dir, projected_oid, view_name, state)
+    }
+
+    #[test]
+    fn valid_projected_commit_update_is_accepted() {
+        let (dir, projected_oid, _view, _state) = setup_projected_commit();
+        let zero = "0000000000000000000000000000000000000000";
+        let result = verify_receive_updates(
+            dir.path(),
+            &[],
+            &format!("{zero} {projected_oid} refs/heads/main"),
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn unprojected_commit_stacked_on_projection_commit_is_refused() {
+        let (dir, projected_oid, _view, _state) = setup_projected_commit();
+        let git = GitRepository::open(dir.path()).unwrap();
+        let parent = git.find_commit(projected_oid).unwrap();
+        let blob = git.blob(b"UNPROJECTED CONTENT\n").unwrap();
+        let mut builder = git.treebuilder(None).unwrap();
+        builder
+            .insert("tracked.txt", blob, git2::FileMode::Blob.into())
+            .unwrap();
+        let tree = git.find_tree(builder.write().unwrap()).unwrap();
+        let sig = git2::Signature::now("Attacker", "a@example.com").unwrap();
+        let stacked = git
+            .commit(None, &sig, &sig, "plain unprojected commit", &tree, &[&parent])
+            .unwrap();
+
+        let error = verify_receive_updates(
+            dir.path(),
+            &[],
+            &format!("{projected_oid} {stacked} refs/heads/main"),
+        )
+        .expect_err("unprojected commit stacked on a projection commit must be refused");
+        assert!(error.to_string().contains("refused 1 of 1"), "{error}");
+    }
+
+    #[test]
+    fn forged_trailers_on_modified_tree_is_refused() {
+        let (dir, projected_oid, view, state) = setup_projected_commit();
+        let git = GitRepository::open(dir.path()).unwrap();
+        let parent = git.find_commit(projected_oid).unwrap();
+        let blob = git.blob(b"FORGED TREE CONTENT\n").unwrap();
+        let mut builder = git.treebuilder(None).unwrap();
+        builder
+            .insert("tracked.txt", blob, git2::FileMode::Blob.into())
+            .unwrap();
+        let tree = git.find_tree(builder.write().unwrap()).unwrap();
+        let sig = git2::Signature::now("Attacker", "a@example.com").unwrap();
+        let forged_msg = format!(
+            "Forged projection\n\nAtomic-View: {view}\nAtomic-State: {}\n",
+            state.to_base32()
+        );
+        let forged = git
+            .commit(None, &sig, &sig, &forged_msg, &tree, &[&parent])
+            .unwrap();
+
+        let error = verify_receive_updates(
+            dir.path(),
+            &[],
+            &format!("{projected_oid} {forged} refs/heads/main"),
+        )
+        .expect_err("forged projection trailers over a different Git tree must be refused");
+        assert!(error.to_string().contains("refused 1 of 1"), "{error}");
     }
 }

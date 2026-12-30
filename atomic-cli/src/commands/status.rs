@@ -295,7 +295,8 @@ impl Status {
             .map_err(CliError::Repository)?;
         crate::commands::status_git::apply_git_informed_overlays(&repo, &root, &mut status)?;
         crate::commands::git::ref_mapping::print_divergence_notices(&repo)?;
-        if repo.shim_workspace_active().map_err(CliError::Repository)? {
+        let shim_active = repo.shim_workspace_active().map_err(CliError::Repository)?;
+        if shim_active {
             if let Ok(git) = git2::Repository::discover(&root) {
                 if git.state() != git2::RepositoryState::Clean {
                     status.add_notice(format!("Git operation in progress ({:?})", git.state()));
@@ -315,7 +316,16 @@ impl Status {
                     .snapshot_status(working_copy)
                     .map_err(CliError::Repository)?,
             );
-            self.print_long_format(&status)
+            let shim_summary = if shim_active {
+                crate::commands::git::ref_mapping::current_view_shim_summary(
+                    &repo,
+                    &root,
+                    status.view(),
+                )?
+            } else {
+                None
+            };
+            self.print_long_format_with_shim(&status, shim_summary.as_deref())
         }
     }
 
@@ -382,7 +392,18 @@ impl Status {
     }
 
     /// Print the status in long (human-readable) format.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn print_long_format(&self, status: &RepositoryStatus) -> CliResult<()> {
+        self.print_long_format_with_shim(status, None)
+    }
+
+    /// Print the status in long (human-readable) format with an optional Git
+    /// shim sync summary line.
+    fn print_long_format_with_shim(
+        &self,
+        status: &RepositoryStatus,
+        shim_summary: Option<&str>,
+    ) -> CliResult<()> {
         // Print view info
         print!("On view ");
         println!("{}", style_view(status.view()));
@@ -398,6 +419,10 @@ impl Status {
             };
             print!("State: ");
             println!("{}", hash(&short_state));
+        }
+
+        if let Some(summary) = shim_summary {
+            println!("Git shim: {summary}");
         }
 
         print_blank();
@@ -859,7 +884,16 @@ impl Command for Status {
                 .snapshot_status(working_copy)
                 .map_err(|error| CliError::Internal(error.into()))?;
             self.print_snapshot_status(&snapshot);
-            self.print_long_format(&status)
+            let shim_summary = if repo.shim_workspace_active().map_err(CliError::Repository)? {
+                crate::commands::git::ref_mapping::current_view_shim_summary(
+                    &repo,
+                    &repo_root,
+                    status.view(),
+                )?
+            } else {
+                None
+            };
+            self.print_long_format_with_shim(&status, shim_summary.as_deref())
         }
     }
 }

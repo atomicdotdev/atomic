@@ -423,3 +423,252 @@ fn agent_in_nested_sandbox_does_not_project_to_the_hosts_git() {
     assert_eq!(fs::read(f.root().join("tracked.txt")).unwrap(), b"base\n");
     f.atomic(&["git", "shim", "verify"]);
 }
+
+#[test]
+fn agent_session_start_auto_reconciles_clean_git_movement_between_sessions() {
+    let f = Fixture::new();
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(f.root())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // User makes a normal Git commit on main between agent sessions (clean tree).
+    fs::write(f.root().join("tracked.txt"), b"human git commit\n").unwrap();
+    run_git(&["add", "tracked.txt"]);
+    run_git(&["commit", "-qm", "human: update tracked via git"]);
+
+    // Starting an agent session auto-reconciles the clean Git movement instead
+    // of failing with a stale-baseline error.
+    f.hook("session-start");
+    f.atomic(&["git", "shim", "verify"]);
+
+    f.hook("user-prompt");
+    fs::write(
+        f.root().join("tracked.txt"),
+        b"human git commit\nagent follow-up\n",
+    )
+    .unwrap();
+    f.hook("stop");
+    f.atomic(&["git", "shim", "verify"]);
+
+    // Projected commit carries a real message, not the generic placeholder.
+    let subject = run_git(&["log", "-1", "--format=%s"]);
+    assert!(
+        !subject.trim().is_empty() && subject.trim() != "Atomic record projection",
+        "expected readable commit subject, got: {subject}"
+    );
+    let body = run_git(&["log", "-1", "--format=%B"]);
+    assert!(body.contains("Atomic-View:"), "{body}");
+    assert!(body.contains("Atomic-Changes:"), "{body}");
+}
+
+#[test]
+fn agent_draft_publish_defaults_to_current_view_and_tracks_followup_turns() {
+    let f = Fixture::new();
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(f.root())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    f.hook("session-start");
+    f.hook("user-prompt");
+    fs::write(f.root().join("tracked.txt"), b"turn 1 edit\n").unwrap();
+    f.hook("stop");
+
+    // Publish the current agent draft WITHOUT looking up its random view name.
+    let pub1 = f.atomic(&["git", "shim", "publish", "--branch", "pr/agent-work"]);
+    assert!(
+        pub1.contains("pr/agent-work") && pub1.contains("git push -u origin pr/agent-work"),
+        "{pub1}"
+    );
+    let tip1 = run_git(&["rev-parse", "refs/heads/pr/agent-work"]);
+
+    // Turn 2 on the same agent draft automatically advances the published branch.
+    f.hook("user-prompt");
+    fs::write(f.root().join("tracked.txt"), b"turn 1 edit\nturn 2 fix\n").unwrap();
+    f.hook("stop");
+    f.atomic(&["git", "shim", "verify"]);
+
+    let tip2 = run_git(&["rev-parse", "refs/heads/pr/agent-work"]);
+    assert_ne!(
+        tip1, tip2,
+        "follow-up agent turn must advance the published branch"
+    );
+
+    // Re-running `publish` with no arguments is idempotent and points at the branch.
+    let pub2 = f.atomic(&["git", "shim", "publish"]);
+    assert!(
+        pub2.contains("already published on branch 'pr/agent-work'"),
+        "{pub2}"
+    );
+    assert_eq!(
+        run_git(&["show", "pr/agent-work:tracked.txt"]).trim(),
+        "turn 1 edit\nturn 2 fix"
+    );
+}
+
+#[test]
+fn enable_trusts_host_identity_so_completed_agent_session_pushes_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let remote = temp.path().join("origin.git");
+    let repo_dir = temp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git_in = |dir: &Path, args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("ATOMIC_CONFIG_DIR", home.join(".atomic"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+    };
+    let run_atomic = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_atomic"))
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("HOME", &home)
+            .env("ATOMIC_CONFIG_DIR", home.join(".atomic"))
+            .env("ATOMIC_SERVICE", "local")
+            .env("ATOMIC_NONINTERACTIVE", "1")
+            .env("NO_COLOR", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+    };
+    let run_hook = |verb: &str, payload: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_atomic"))
+            .args(["agent", "hooks", "opencode", verb, "--foreground"])
+            .current_dir(&repo_dir)
+            .env("HOME", &home)
+            .env("ATOMIC_CONFIG_DIR", home.join(".atomic"))
+            .env("ATOMIC_SERVICE", "local")
+            .env("ATOMIC_NONINTERACTIVE", "1")
+            .env("NO_COLOR", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "hook {verb} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Provision a real default Atomic identity on this host.
+    let id_new = run_atomic(&[
+        "identity",
+        "new",
+        "--email",
+        "dev@example.invalid",
+        "--set-default",
+        "dev",
+    ]);
+    assert!(
+        id_new.status.success(),
+        "identity new failed: {}{}",
+        String::from_utf8_lossy(&id_new.stdout),
+        String::from_utf8_lossy(&id_new.stderr)
+    );
+
+    // Initialize bare remote + plain Git checkout.
+    assert!(run_git_in(temp.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]).status.success());
+    assert!(run_git_in(&repo_dir, &["init", "-q", "-b", "main"]).status.success());
+    assert!(run_git_in(&repo_dir, &["config", "user.name", "Dev"]).status.success());
+    assert!(run_git_in(&repo_dir, &["config", "user.email", "dev@example.invalid"]).status.success());
+    assert!(run_git_in(&repo_dir, &["remote", "add", "origin", remote.to_str().unwrap()]).status.success());
+    fs::write(repo_dir.join("app.txt"), b"base\n").unwrap();
+    assert!(run_git_in(&repo_dir, &["add", "app.txt"]).status.success());
+    assert!(run_git_in(&repo_dir, &["commit", "-qm", "initial"]).status.success());
+    assert!(run_git_in(&repo_dir, &["push", "-q", "-u", "origin", "main"]).status.success());
+
+    // One-command enable: auto-imports, installs hooks, anchors, and trusts
+    // the host's configured identity DID in [git.trust] signers.
+    let enabled = run_atomic(&["git", "shim", "enable"]);
+    let enabled_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&enabled.stdout),
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    assert!(enabled.status.success(), "enable failed:\n{enabled_text}");
+    assert!(
+        enabled_text.contains("Trusted local identity 'dev'"),
+        "enable must trust host identity DID:\n{enabled_text}"
+    );
+
+    // Run an agent turn and publish to a PR branch.
+    run_hook("session-start", r#"{"session_id":"ses-trust-push"}"#);
+    run_hook(
+        "user-prompt",
+        r#"{"session_id":"ses-trust-push","prompt":"Add feature line"}"#,
+    );
+    fs::write(repo_dir.join("app.txt"), b"base\nfeature\n").unwrap();
+    run_hook("stop", r#"{"session_id":"ses-trust-push"}"#);
+
+    let published = run_atomic(&["git", "shim", "publish", "--branch", "pr/feature"]);
+    assert!(
+        published.status.success(),
+        "publish failed: {}{}",
+        String::from_utf8_lossy(&published.stdout),
+        String::from_utf8_lossy(&published.stderr)
+    );
+
+    // Mid-session push MUST still be refused (local review/session-end first).
+    let mid_push = run_git_in(&repo_dir, &["push", "origin", "pr/feature"]);
+    assert!(
+        !mid_push.status.success(),
+        "mid-session push before session-end must remain refused"
+    );
+
+    // End the agent session (mints DID-signed attestation), then push cleanly
+    // WITHOUT `--no-verify` and WITHOUT hand-editing `.atomic/config.toml`.
+    run_hook("session-end", r#"{"session_id":"ses-trust-push"}"#);
+    let post_push = run_git_in(&repo_dir, &["push", "-u", "origin", "pr/feature"]);
+    assert!(
+        post_push.status.success(),
+        "post-session push must succeed cleanly:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&post_push.stdout),
+        String::from_utf8_lossy(&post_push.stderr)
+    );
+}

@@ -110,6 +110,9 @@ pub(crate) fn enable_shim(root: &Path, mirror_ignores: bool) -> CliResult<()> {
 
     migrate_legacy_import_hooks(&hooks_dir, &binary)?;
 
+    let mut installed_hooks: Vec<&'static str> = Vec::new();
+    let mut refreshed_hooks: Vec<&'static str> = Vec::new();
+
     let hook_path = hooks_dir.join("post-checkout");
     let script = dispatcher_script(&binary, "hook-post-checkout").map_err(|error| {
         git_error(format!(
@@ -122,14 +125,8 @@ pub(crate) fn enable_shim(root: &Path, mirror_ignores: bool) -> CliResult<()> {
             hook_path.display()
         ))
     })? {
-        DispatcherInstall::Installed => print_info(&format!(
-            "Installed Atomic advisory post-checkout dispatcher at {}",
-            hook_path.display()
-        )),
-        DispatcherInstall::Refreshed => print_info(&format!(
-            "Refreshed Atomic advisory post-checkout dispatcher at {}",
-            hook_path.display()
-        )),
+        DispatcherInstall::Installed => installed_hooks.push("post-checkout"),
+        DispatcherInstall::Refreshed => refreshed_hooks.push("post-checkout"),
         DispatcherInstall::Unmanaged => print_unmanaged_instructions(
             &format!(
                 "existing post-checkout hook '{}' is not Atomic-owned and was left untouched",
@@ -148,31 +145,11 @@ pub(crate) fn enable_shim(root: &Path, mirror_ignores: bool) -> CliResult<()> {
     // commit, and the managed inseparable-commit policy (RFC §19 Q2) stays
     // UNDECIDED — no snapshot gating or fail-closed behavior is implemented
     // until the owner resolves it.
-    for (hook_name, subcommand, purpose, forward_state_arg) in [
-        (
-            "pre-commit",
-            "hook-pre-commit",
-            "pre-commit capture evidence (managed sessions only, advisory)",
-            false,
-        ),
-        (
-            "pre-push",
-            "hook-pre-push",
-            "pre-push provenance verification (advisory to the guarantee; refuses locally)",
-            false,
-        ),
-        (
-            "post-rewrite",
-            "hook-post-rewrite",
-            "post-rewrite evidence (operation linkage only)",
-            false,
-        ),
-        (
-            "reference-transaction",
-            "hook-reference-transaction",
-            "reference-transaction evidence (ref movement only)",
-            true,
-        ),
+    for (hook_name, subcommand, forward_state_arg) in [
+        ("pre-commit", "hook-pre-commit", false),
+        ("pre-push", "hook-pre-push", false),
+        ("post-rewrite", "hook-post-rewrite", false),
+        ("reference-transaction", "hook-reference-transaction", true),
     ] {
         let hook_path = hooks_dir.join(hook_name);
         // CB-12B: the pre-push dispatcher propagates a local refusal's exit
@@ -194,14 +171,8 @@ pub(crate) fn enable_shim(root: &Path, mirror_ignores: bool) -> CliResult<()> {
                 hook_path.display()
             ))
         })? {
-            DispatcherInstall::Installed => print_info(&format!(
-                "Installed Atomic advisory {purpose} dispatcher at {}",
-                hook_path.display()
-            )),
-            DispatcherInstall::Refreshed => print_info(&format!(
-                "Refreshed Atomic advisory {purpose} dispatcher at {}",
-                hook_path.display()
-            )),
+            DispatcherInstall::Installed => installed_hooks.push(hook_name),
+            DispatcherInstall::Refreshed => refreshed_hooks.push(hook_name),
             DispatcherInstall::Unmanaged => {
                 let command = format!(
                     "{} git shim {subcommand} || true",
@@ -219,15 +190,23 @@ pub(crate) fn enable_shim(root: &Path, mirror_ignores: bool) -> CliResult<()> {
         }
     }
 
-    // CB-13D (RFC §11.2 rule 2): enable never edits Git's own monitoring
-    // configuration. Changes to `core.fsmonitor` and `core.untrackedCache`
-    // require the user's explicit consent, so Atomic reports the exact
-    // commands instead of setting them. The `native` notify tier is
-    // explicitly unshipped in the first release (RFC §11.2 rule 7).
-    print_info(
-        "Atomic did not change core.fsmonitor or core.untrackedCache; enabling them is a \
-         separate explicit decision, e.g. 'git config core.fsmonitor true' and \
-         'git config core.untrackedCache true'",
+    if !installed_hooks.is_empty() {
+        print_info(&format!(
+            "Installed {} advisory Git hook(s) ({})",
+            installed_hooks.len(),
+            installed_hooks.join(", ")
+        ));
+    }
+    if !refreshed_hooks.is_empty() {
+        print_info(&format!(
+            "Refreshed {} advisory Git hook(s) ({})",
+            refreshed_hooks.len(),
+            refreshed_hooks.join(", ")
+        ));
+    }
+
+    tracing::debug!(
+        "Atomic did not modify core.fsmonitor or core.untrackedCache; users enable those explicitly in git config"
     );
 
     Ok(())

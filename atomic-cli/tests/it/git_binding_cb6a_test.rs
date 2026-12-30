@@ -337,3 +337,247 @@ fn latest_change_hash(repo: &atomic_repository::Repository) -> atomic_core::Hash
         .map(|entry| entry.hash)
         .expect("at least one recorded change")
 }
+
+#[test]
+fn publish_refuses_when_view_does_not_project_to_git_head() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let root = temp.path().join("repo");
+    fs::create_dir_all(&root).expect("repo");
+
+    // Native Atomic repo + matching Git baseline, then record a second Atomic
+    // change WITHOUT reconciling/projecting to Git HEAD.
+    assert_success(
+        &atomic(&root, &home, &["init", "--no-vault", "--view", "main"]),
+        "atomic init",
+    );
+    fs::write(root.join("app.txt"), b"base\n").expect("write base");
+    assert_success(&atomic(&root, &home, &["add", "app.txt"]), "add base");
+    assert_success(
+        &atomic(&root, &home, &["record", "-m", "base"]),
+        "record base",
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(&root)
+            .status()
+            .expect("git init")
+            .success(),
+        "git init"
+    );
+    {
+        let git = git2::Repository::open(&root).expect("open git");
+        let mut config = git.config().expect("git config");
+        config.set_str("user.name", "Test").expect("user.name");
+        config
+            .set_str("user.email", "test@example.com")
+            .expect("user.email");
+        let mut index = git.index().expect("index");
+        index.add_path(Path::new("app.txt")).expect("stage");
+        index.write().expect("write index");
+        let tree = git
+            .find_tree(index.write_tree().expect("write tree"))
+            .expect("find tree");
+        let sig = git2::Signature::now("Test", "test@example.com").expect("sig");
+        git.commit(Some("HEAD"), &sig, &sig, "base", &tree, &[])
+            .expect("commit");
+    }
+
+    let key_file = write_key_file(temp.path(), "binding-key.hex", 0x33);
+    assert_success(
+        &atomic(
+            &root,
+            &home,
+            &[
+                "git",
+                "shim",
+                "enable",
+                "--no-refspecs",
+                "--binding-key-file",
+                key_file.to_str().unwrap(),
+            ],
+        ),
+        "shim enable",
+    );
+    let anchor_refs = binding_ref_names(&root);
+    assert_eq!(anchor_refs.len(), 1, "enable creates the Anchor binding");
+
+    // Advance Atomic without updating Git HEAD (atomic-ahead).
+    fs::write(root.join("app.txt"), b"base\nsecond\n").expect("write second");
+    assert_success(
+        &atomic(&root, &home, &["record", "-am", "second"]),
+        "record second",
+    );
+
+    let refused = atomic(
+        &root,
+        &home,
+        &[
+            "git",
+            "shim",
+            "binding",
+            "publish",
+            "--key-file",
+            key_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !refused.status.success(),
+        "binding publish must refuse when view tree != Git HEAD tree:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr),
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        combined.contains("does not match Git HEAD tree") && combined.contains("reconcile"),
+        "refusal should explain mismatch and remediation: {combined}"
+    );
+    assert_eq!(
+        binding_ref_names(&root),
+        anchor_refs,
+        "refused publish must not create any new binding ref"
+    );
+
+    // After reconciling, binding publish succeeds cleanly.
+    assert_success(
+        &atomic(&root, &home, &["git", "shim", "reconcile"]),
+        "reconcile",
+    );
+    assert_success(
+        &atomic(
+            &root,
+            &home,
+            &[
+                "git",
+                "shim",
+                "binding",
+                "publish",
+                "--key-file",
+                key_file.to_str().unwrap(),
+            ],
+        ),
+        "binding publish after reconcile",
+    );
+    assert_eq!(binding_ref_names(&root).len(), 2);
+}
+
+#[test]
+fn verify_resolves_fetched_binding_ref_without_local_store() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let publisher = temp.path().join("publisher");
+    fs::create_dir_all(&publisher).expect("publisher");
+    setup_fixture(&publisher, &home);
+
+    let key_file = write_key_file(temp.path(), "binding-key.hex", 0x34);
+    assert_success(
+        &atomic(
+            &publisher,
+            &home,
+            &[
+                "git",
+                "shim",
+                "binding",
+                "publish",
+                "--key-file",
+                key_file.to_str().unwrap(),
+            ],
+        ),
+        "binding publish",
+    );
+    let id_hex = {
+        let repo = atomic_repository::Repository::open_readonly(&publisher).expect("open atomic");
+        repo.binding_ids().expect("ids")[0].to_hex()
+    };
+
+    // Push branch and binding ref to a bare remote, then clone into a fresh
+    // receiver with an empty local Atomic binding store.
+    let remote = temp.path().join("origin.git");
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "-q", remote.to_str().unwrap()])
+            .status()
+            .expect("init bare")
+            .success(),
+        "init bare"
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "push",
+                "-q",
+                remote.to_str().unwrap(),
+                "refs/heads/*:refs/heads/*",
+                "refs/atomic/bindings/*:refs/atomic/bindings/*",
+            ])
+            .current_dir(&publisher)
+            .status()
+            .expect("push")
+            .success(),
+        "push to remote"
+    );
+
+    let receiver = temp.path().join("receiver");
+    assert!(
+        Command::new("git")
+            .args(["clone", "-q", remote.to_str().unwrap(), receiver.to_str().unwrap()])
+            .status()
+            .expect("clone")
+            .success(),
+        "clone receiver"
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/atomic/bindings/*:refs/atomic/bindings/*",
+            ])
+            .current_dir(&receiver)
+            .status()
+            .expect("fetch bindings")
+            .success(),
+        "fetch bindings"
+    );
+    assert_success(
+        &atomic(&receiver, &home, &["init", "--no-vault", "--view", "main"]),
+        "receiver atomic init",
+    );
+
+    // Trust the publisher's signer in the receiver's config.
+    let keypair = {
+        let hex = fs::read_to_string(&key_file).unwrap();
+        let mut secret = [0u8; 32];
+        for (index, byte) in secret.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        KeyPair::from_secret_key(SecretKey::from_bytes(&secret))
+    };
+    let did = atomic_canonical::did::did_for_public_key(&keypair.public);
+    let mut cfg = fs::read_to_string(receiver.join(".atomic/config.toml")).unwrap();
+    cfg.push_str(&format!("\n[git.trust]\nsigners = [\"{did}\"]\n"));
+    fs::write(receiver.join(".atomic/config.toml"), cfg).unwrap();
+
+    // Verify by full hex AND by short prefix even though the local redb store
+    // holds zero bindings.
+    let verified = atomic(&receiver, &home, &["git", "shim", "binding", "verify", &id_hex]);
+    assert_success(&verified, "verify fetched binding by full id");
+    let verified_out = String::from_utf8_lossy(&verified.stdout);
+    assert!(verified_out.contains("recomputed-ok"), "{verified_out}");
+    assert!(verified_out.contains("provenance: trusted"), "{verified_out}");
+
+    let verified_prefix = atomic(
+        &receiver,
+        &home,
+        &["git", "shim", "binding", "verify", &id_hex[..12]],
+    );
+    assert_success(&verified_prefix, "verify fetched binding by prefix");
+}
