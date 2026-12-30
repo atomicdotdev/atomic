@@ -2749,12 +2749,14 @@ impl Repository {
         // would grow the journal per insert (see
         // cross_view_insert_does_not_append_deferred_tree_ops). The
         // projection still publishes its prerequisites.
-        let tree_projection = if already_in_graph {
+        let empty_replay = already_in_graph
+            .then(|| Change::empty(ChangeHeader::new("insert replay (no tree ops)")));
+        let tree_projection = if let Some(ref replay) = empty_replay {
             self.plan_tree_projection(
                 &mut txn,
                 change_id,
                 *hash,
-                &Change::empty(ChangeHeader::new("insert replay (no tree ops)")),
+                replay,
                 &[],
                 preserve_existing_tree_paths,
             )?

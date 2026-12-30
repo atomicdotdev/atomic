@@ -14,9 +14,9 @@ use atomic_repository::repository::observability::{
 };
 use atomic_repository::{
     compare_project_to_worktree, compare_project_to_worktree_with_index, graph_visibility_closure,
-    observe_git_index, observe_worktree, verify_prospective_equivalence, GitAttributesFilter,
-    GitObjectKind, InsertOptions, ProjectTree, Repository, RepositoryError, StatusOptions,
-    WorkspaceTxnMode,
+    observe_git_index, observe_worktree_tracked, verify_prospective_equivalence,
+    GitAttributesFilter, GitObjectKind, InsertOptions, ProjectTree, Repository, RepositoryError,
+    StatusOptions, WorkspaceTxnMode,
 };
 use clap::{Parser, Subcommand};
 use git2::{
@@ -2154,6 +2154,26 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
     expected_tree: &GitObjectId,
     git_tree: &GitObjectId,
 ) -> CliResult<CheckpointRefresh> {
+    refresh_checkpoint_after_verified_import_with_project(
+        repo,
+        working_copy,
+        git,
+        view,
+        expected_tree,
+        git_tree,
+        None,
+    )
+}
+
+pub(crate) fn refresh_checkpoint_after_verified_import_with_project(
+    repo: &Repository,
+    working_copy: WorkingCopyId,
+    git: &GitRepository,
+    view: &str,
+    expected_tree: &GitObjectId,
+    git_tree: &GitObjectId,
+    preverified: Option<(atomic_core::types::Merkle, atomic_repository::ProjectTree)>,
+) -> CliResult<CheckpointRefresh> {
     if repo
         .desired_view_name(working_copy)
         .map_err(CliError::from)?
@@ -2184,9 +2204,18 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
     }
 
     let policy = conversion_policy(git)?;
-    let project = repo
-        .project_tree(view, &policy)
-        .map_err(|error| git_error(format!("cannot verify imported Atomic tree: {error}")))?;
+    let view_state = repo.get_view_info(view).map_err(CliError::from)?.state;
+    let project = match preverified {
+        Some((verified_state, project))
+            if verified_state == view_state
+                && project.manifest.conversion_policy_root == policy.root().content_key =>
+        {
+            project
+        }
+        _ => repo
+            .project_tree(view, &policy)
+            .map_err(|error| git_error(format!("cannot verify imported Atomic tree: {error}")))?,
+    };
     let import_proof = verify_prospective_equivalence(&project, expected_tree)
         .map_err(|error| git_error(format!("imported Atomic tree diverged from Git: {error}")))?;
 
@@ -2198,11 +2227,7 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
         return Ok(CheckpointRefresh::SkippedUnsupportedHead);
     };
     let tree_id = tree.id().to_string();
-    let atomic_state = repo
-        .get_view_info(view)
-        .map_err(CliError::from)?
-        .state
-        .to_string();
+    let atomic_state = view_state.to_string();
     let checkpoint = ShimCheckpoint {
         version: checkpoint::CHECKPOINT_VERSION,
         view: view.to_string(),
@@ -2463,9 +2488,11 @@ fn verify() -> CliResult<ShimSnapshot> {
     ));
 
     // Layer 2 — manifest: the durable projection builds and equals the Git
-    // HEAD tree.
+    // HEAD tree. Computed once and reused across Layers 3, 4, alignment, and
+    // final equivalence so large repositories are never re-projected 4 times.
     let mut projected_tree: Option<atomic_core::operation::GitObjectId> = None;
-    match repo.project_tree(&view_name, &policy) {
+    let project_result = repo.project_tree(&view_name, &policy);
+    match &project_result {
         Ok(project) => {
             let head_tree: Option<git2::Oid> = git
                 .head()
@@ -2507,7 +2534,8 @@ fn verify() -> CliResult<ShimSnapshot> {
     }
 
     // Layer 3 — index: the stage-0 index tree matches the manifest projection.
-    match atomic_repository::observe_git_index(&root, &policy) {
+    let index_result = atomic_repository::observe_git_index(&root, &policy);
+    match &index_result {
         Ok(index_state) => {
             let index_ok = match (&index_state.tree, &projected_tree) {
                 (Some(index_tree), Some(projected)) => index_tree == projected,
@@ -2532,22 +2560,23 @@ fn verify() -> CliResult<ShimSnapshot> {
     }
 
     // Layer 4 — worktree: physical bytes match under the conversion policy.
+    // Observes only paths tracked by the projection or stage-0 index so
+    // ignored build trees (e.g. target/, node_modules/) are never traversed.
+    let mut cached_observed: Option<atomic_repository::WorktreeObservation> = None;
     let worktree_verdict = (|| -> Result<bool, String> {
-        let index_state = atomic_repository::observe_git_index(&root, &policy)
-            .map_err(|error| error.to_string())?;
-        let observed =
-            atomic_repository::observe_worktree(&root, Some(&index_state), &filter, &policy)
-                .map_err(|error| error.to_string())?;
-        let project = repo
-            .project_tree(&view_name, &policy)
+        let index_state = index_result.as_ref().map_err(|error| error.to_string())?;
+        let project = project_result.as_ref().map_err(|error| error.to_string())?;
+        let observed = observe_worktree_tracked(&root, project, index_state, &filter, &policy)
             .map_err(|error| error.to_string())?;
         let report = atomic_repository::compare_project_to_worktree_with_index(
-            &project,
+            project,
             &observed,
-            &index_state,
+            index_state,
             &policy,
         );
-        Ok(report.is_equivalent())
+        let ok = report.is_equivalent();
+        cached_observed = Some(observed);
+        Ok(ok)
     })();
     match worktree_verdict {
         Ok(true) => verdicts.push((
@@ -2622,15 +2651,27 @@ fn verify() -> CliResult<ShimSnapshot> {
     }
 
     // CB-8A/§7.5: an attached HEAD follows the branch rule; a detached HEAD
-    // aligns with the desired view's projection.
-    let (branch, head, tree) = workspace_head_aligned(&repo, working_copy, &git)?;
+    // aligns with the desired view's projection. Reuse the projection, index,
+    // and tracked worktree observation already computed above.
+    let project = project_result.expect("manifest verdict passed");
+    let index_state = index_result.expect("index verdict passed");
+    let observed = cached_observed.expect("worktree verdict passed");
+    let (branch, head, tree) = workspace_head_aligned_with_project(
+        &repo,
+        working_copy,
+        &git,
+        Some((&view_name, &project)),
+    )?;
     require_clean_git_worktree(&git)?;
-    verify_complete_equivalence(&repo, &branch, &root, &git, "Git shim verification")?;
-    let atomic_state = repo
-        .get_view_info(&branch)
-        .map_err(CliError::from)?
-        .state
-        .to_string();
+    super::parallel::verify_complete_equivalence_with_observed(
+        &project,
+        &index_state,
+        &observed,
+        &policy,
+        &git,
+        "Git shim verification",
+    )?;
+    let atomic_state = view_info.state.to_string();
 
     Ok(ShimSnapshot {
         view: branch,
@@ -2740,6 +2781,15 @@ pub(crate) fn workspace_head_aligned(
     working_copy: WorkingCopyId,
     git: &GitRepository,
 ) -> CliResult<(String, git2::Oid, git2::Oid)> {
+    workspace_head_aligned_with_project(repo, working_copy, git, None)
+}
+
+fn workspace_head_aligned_with_project(
+    repo: &Repository,
+    working_copy: WorkingCopyId,
+    git: &GitRepository,
+    cached_project: Option<(&str, &ProjectTree)>,
+) -> CliResult<(String, git2::Oid, git2::Oid)> {
     let head_obs = observe_head(git).map_err(observation_error)?;
     match &head_obs {
         HeadObservation::Attached { symref, .. } => {
@@ -2777,13 +2827,21 @@ pub(crate) fn workspace_head_aligned(
                 git_error(format!("cannot read detached Git HEAD commit: {error}"))
             })?;
             let tree_id = commit.tree_id();
-            let policy = conversion_policy(git)?;
-            let project = repo.project_tree(&desired_view, &policy).map_err(|error| {
-                git_error(format!(
-                    "cannot project Atomic view '{desired_view}': {error}"
-                ))
-            })?;
-            if project.git.root.as_bytes() != tree_id.as_bytes() {
+            let projected_root = match cached_project {
+                Some((view, project)) if view == desired_view => project.git.root.clone(),
+                _ => {
+                    let policy = conversion_policy(git)?;
+                    repo.project_tree(&desired_view, &policy)
+                        .map_err(|error| {
+                            git_error(format!(
+                                "cannot project Atomic view '{desired_view}': {error}"
+                            ))
+                        })?
+                        .git
+                        .root
+                }
+            };
+            if projected_root.as_bytes() != tree_id.as_bytes() {
                 return Err(git_error(format!(
                     "detached Git HEAD tree {tree_id} does not match the projection of view '{desired_view}'"
                 )));
@@ -2998,7 +3056,7 @@ pub(crate) fn project_atomic_to_git(
     let index = observe_git_index(root, &policy)
         .map_err(|error| git_error(format!("cannot observe Git index: {error}")))?;
     let filter = GitAttributesFilter::for_repository(root);
-    let worktree = observe_worktree(root, Some(&index), &filter, &policy)
+    let worktree = observe_worktree_tracked(root, &project, &index, &filter, &policy)
         .map_err(|error| git_error(format!("cannot observe Git worktree: {error}")))?;
     let report = compare_project_to_worktree_with_index(&project, &worktree, &index, &policy);
     if !report.is_equivalent() {

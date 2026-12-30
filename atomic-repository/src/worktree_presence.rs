@@ -51,6 +51,18 @@ impl WorktreeEntries {
     /// followed; the final component's own metadata is returned as-is (a
     /// symlink reports itself).
     pub fn exact_metadata(&mut self, relative: &Path) -> io::Result<Option<fs::Metadata>> {
+        Ok(self
+            .exact_path_and_metadata(relative)?
+            .map(|(_, metadata)| metadata))
+    }
+
+    /// Resolved on-disk path and metadata of `relative` when every component
+    /// exists on disk under its exact name (with NFC/NFD equivalence) and
+    /// every ancestor is a real directory.
+    pub fn exact_path_and_metadata(
+        &mut self,
+        relative: &Path,
+    ) -> io::Result<Option<(PathBuf, fs::Metadata)>> {
         let mut current = self.root.clone();
         for component in relative.components() {
             let Component::Normal(name) = component else {
@@ -66,7 +78,7 @@ impl WorktreeEntries {
             current.push(spelled);
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) => Ok(Some(metadata)),
+            Ok(metadata) => Ok(Some((current, metadata))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }

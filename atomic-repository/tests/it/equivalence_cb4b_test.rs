@@ -11,7 +11,8 @@ use atomic_core::change::InodeKind;
 use atomic_core::{GitHashAlgorithm, GitObjectId, SetId};
 use atomic_repository::{
     compare_project_state, compare_project_to_index, compare_project_to_worktree,
-    observe_git_index, observe_worktree, ContentFilter, ContentFilterError, ConversionPolicy,
+    compare_project_to_worktree_with_index, observe_git_index, observe_worktree,
+    observe_worktree_tracked, ContentFilter, ContentFilterError, ConversionPolicy,
     EquivalenceClaims, FilterDirection, FilteredContent, GitIndexEntry, GitIndexState,
     ManifestDisposition, MismatchKind, ObservationError, PhysicalKind, ProjectTree, RepoPath,
     RepositoryEntry, RepositoryManifest, WorktreeEntry, WorktreeObservation,
@@ -269,6 +270,101 @@ fn worktree_observer_retains_gitlink_identity_without_recursing() {
     );
     assert_eq!(worktree.entries[0].gitlink.as_ref(), Some(&oid));
     assert!(compare_project_to_worktree(&project, &worktree, &policy).is_equivalent());
+}
+
+#[test]
+fn worktree_observers_skip_ignored_directories_while_keeping_tracked_entries() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.name", "Tester"]);
+    git(root, &["config", "user.email", "tester@example.com"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    git(root, &["config", "core.filemode", "true"]);
+    git(root, &["config", "core.symlinks", "true"]);
+    git(root, &["config", "core.ignorecase", "false"]);
+    git(root, &["config", "core.precomposeunicode", "false"]);
+
+    fs::write(root.join(".gitignore"), b"target/\n*.log\n").unwrap();
+    fs::write(root.join("tracked.txt"), b"tracked\n").unwrap();
+    fs::create_dir_all(root.join("target/nested")).unwrap();
+    fs::write(root.join("target/kept.txt"), b"forced\n").unwrap();
+    fs::write(
+        root.join("target/nested/artifact.bin"),
+        b"ignored build output\n",
+    )
+    .unwrap();
+    fs::write(root.join("debug.log"), b"ignored log\n").unwrap();
+    fs::write(root.join("scratch.txt"), b"untracked scratch\n").unwrap();
+
+    git(root, &["add", ".gitignore", "tracked.txt"]);
+    git(root, &["add", "-f", "target/kept.txt"]);
+    git(root, &["commit", "-qm", "initial"]);
+
+    let mut policy = ConversionPolicy::new(GitHashAlgorithm::Sha1);
+    policy.platform.case_sensitive = true;
+    let index = observe_git_index(root, &policy).unwrap();
+
+    let manifest = RepositoryManifest::new(
+        SetId::ZERO,
+        policy.root().content_key,
+        vec![
+            RepositoryEntry::new(
+                RepoPath::from_bytes(b".gitignore").unwrap(),
+                b"target/\n*.log\n".to_vec(),
+                0o644,
+                InodeKind::Regular,
+                None,
+                ManifestDisposition::Included,
+            )
+            .unwrap(),
+            RepositoryEntry::new(
+                RepoPath::from_bytes(b"tracked.txt").unwrap(),
+                b"tracked\n".to_vec(),
+                0o644,
+                InodeKind::Regular,
+                None,
+                ManifestDisposition::Included,
+            )
+            .unwrap(),
+            RepositoryEntry::new(
+                RepoPath::from_bytes(b"target/kept.txt").unwrap(),
+                b"forced\n".to_vec(),
+                0o644,
+                InodeKind::Regular,
+                None,
+                ManifestDisposition::Included,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let project = ProjectTree::from_manifest(manifest, &policy).unwrap();
+
+    let full = observe_worktree(root, Some(&index), &IdentityFilter, &policy).unwrap();
+    let full_paths: BTreeSet<String> = full.entries.iter().map(|e| e.path.escaped()).collect();
+    assert!(full_paths.contains(".gitignore"));
+    assert!(full_paths.contains("tracked.txt"));
+    assert!(full_paths.contains("target/kept.txt"));
+    assert!(full_paths.contains("scratch.txt"));
+    assert!(!full_paths.contains("target/nested/artifact.bin"));
+    assert!(!full_paths.contains("debug.log"));
+
+    let tracked =
+        observe_worktree_tracked(root, &project, &index, &IdentityFilter, &policy).unwrap();
+    let tracked_paths: BTreeSet<String> =
+        tracked.entries.iter().map(|e| e.path.escaped()).collect();
+    assert_eq!(
+        tracked_paths,
+        BTreeSet::from([
+            ".gitignore".to_string(),
+            "target/kept.txt".to_string(),
+            "tracked.txt".to_string(),
+        ])
+    );
+    assert!(
+        compare_project_to_worktree_with_index(&project, &tracked, &index, &policy).is_equivalent()
+    );
 }
 
 #[test]

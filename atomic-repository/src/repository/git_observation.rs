@@ -471,13 +471,16 @@ fn git_name_order(
 /// Observe physical worktree state without following symlinks.
 ///
 /// Gitlink directories are retained as single explicit entries when identified
-/// by the index; their contents are never traversed.
+/// by the index; their contents are never traversed. Untracked paths ignored
+/// by Git (`.gitignore`, `.git/info/exclude`, global excludes) are skipped
+/// unless they or a descendant are tracked in stage-0 of the Git index.
 pub fn observe_worktree(
     root: &Path,
     index: Option<&GitIndexState>,
     filter: &dyn ContentFilter,
     policy: &ConversionPolicy,
 ) -> Result<WorktreeObservation, ObservationError> {
+    use rayon::prelude::*;
     if !cfg!(unix) || !policy.platform.lossless_unix_paths {
         return Err(ObservationError::UnsupportedPlatform);
     }
@@ -499,7 +502,24 @@ pub fn observe_worktree(
         .filter(|(_, entry)| entry.mode == 0o160000)
         .map(|(path, _)| path.clone())
         .collect();
-    let mut entries = Vec::new();
+    let mut tracked_ancestors: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    for tracked_path in stage_zero.keys() {
+        if let Ok(native) = tracked_path.to_native() {
+            let mut cursor = native.parent();
+            while let Some(parent) = cursor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if !tracked_ancestors.insert(parent.to_path_buf()) {
+                    break;
+                }
+                cursor = parent.parent();
+            }
+        }
+    }
+    let git_repo = git2::Repository::open(root).ok();
+    let mut pending: Vec<(RepoPath, PathBuf, PathBuf, fs::Metadata)> = Vec::new();
     let mut walker = WalkDir::new(root).follow_links(false).into_iter();
     while let Some(next) = walker.next() {
         let entry = next.map_err(|error| ObservationError::WorktreeIo {
@@ -526,6 +546,17 @@ pub fn observe_worktree(
             }
             continue;
         }
+        if let Some(ref git) = git_repo {
+            if !stage_zero.contains_key(&path)
+                && !tracked_ancestors.contains(relative)
+                && git.is_path_ignored(relative).unwrap_or(false)
+            {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+        }
         let metadata =
             fs::symlink_metadata(entry.path()).map_err(|error| ObservationError::WorktreeIo {
                 path: path.escaped(),
@@ -538,73 +569,198 @@ pub fn observe_worktree(
         if is_gitlink {
             walker.skip_current_dir();
         }
-        let physical_kind = if metadata.file_type().is_symlink() {
-            PhysicalKind::Symlink
-        } else if metadata.is_file() {
-            PhysicalKind::Regular
-        } else if metadata.is_dir() {
-            PhysicalKind::Directory
-        } else {
-            PhysicalKind::Other
+        pending.push((
+            path,
+            relative.to_path_buf(),
+            entry.path().to_path_buf(),
+            metadata,
+        ));
+    }
+    let mut entries = pending
+        .into_par_iter()
+        .map(|(path, relative, abs_path, metadata)| {
+            observe_single_worktree_entry(
+                path,
+                &relative,
+                &abs_path,
+                &metadata,
+                &stage_zero,
+                filter,
+                policy,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(WorktreeObservation::new(platform, entries))
+}
+
+/// Observe physical worktree state for only the paths tracked by `project` or
+/// stage-0 of `index`, without walking untracked or ignored directories.
+///
+/// Used by shim gates (`verify`, `reconcile`, `publish`) whose equivalence
+/// verdict ignores untracked worktree paths (`drop_untracked_extras`). Uses
+/// [`crate::worktree_presence::WorktreeEntries`] so case-only mismatches and
+/// symlinked ancestors behave identically to a non-following tree walk.
+pub fn observe_worktree_tracked(
+    root: &Path,
+    project: &ProjectTree,
+    index: &GitIndexState,
+    filter: &dyn ContentFilter,
+    policy: &ConversionPolicy,
+) -> Result<WorktreeObservation, ObservationError> {
+    use rayon::prelude::*;
+    if !cfg!(unix) || !policy.platform.lossless_unix_paths {
+        return Err(ObservationError::UnsupportedPlatform);
+    }
+    let platform = detect_platform_capabilities(root, policy)?;
+    if platform != policy.platform {
+        return Err(ObservationError::PlatformMismatch {
+            expected: format!("{:?}", policy.platform),
+            observed: format!("{platform:?}"),
+        });
+    }
+    let stage_zero: BTreeMap<RepoPath, &GitIndexEntry> = index
+        .entries
+        .iter()
+        .filter(|entry| entry.stage == 0)
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+    let gitlinks: BTreeSet<RepoPath> = stage_zero
+        .iter()
+        .filter(|(_, entry)| entry.mode == 0o160000)
+        .map(|(path, _)| path.clone())
+        .collect();
+
+    let mut candidates: BTreeSet<RepoPath> = stage_zero.keys().cloned().collect();
+    for entry in &project.manifest.entries {
+        let raw = match std::str::from_utf8(entry.path.as_bytes()) {
+            Ok(escaped) => super::project_tree::unescape_repo_path(escaped)
+                .map_err(|error| ObservationError::InvalidPath(error.to_string()))?,
+            Err(_) => entry.path.as_bytes().to_vec(),
         };
-        let worktree_bytes = match physical_kind {
-            PhysicalKind::Regular => {
-                fs::read(entry.path()).map_err(|error| ObservationError::WorktreeIo {
+        let repo_path = RepoPath::from_bytes(&raw)
+            .map_err(|error| ObservationError::InvalidPath(error.to_string()))?;
+        candidates.insert(repo_path);
+    }
+
+    let mut presence = crate::worktree_presence::WorktreeEntries::new(root);
+    let mut pending: Vec<(RepoPath, PathBuf, PathBuf, fs::Metadata)> =
+        Vec::with_capacity(candidates.len());
+    for path in candidates {
+        let first = path.components().next().unwrap_or_default();
+        if first == b".git" || first == b".atomic" {
+            continue;
+        }
+        let relative = path
+            .to_native()
+            .map_err(|error| ObservationError::InvalidPath(error.to_string()))?;
+        let Some((abs_path, metadata)) =
+            presence
+                .exact_path_and_metadata(&relative)
+                .map_err(|error| ObservationError::WorktreeIo {
                     path: path.escaped(),
                     message: error.to_string(),
                 })?
-            }
-            PhysicalKind::Symlink => symlink_target_bytes(entry.path(), &path)?,
-            PhysicalKind::Directory | PhysicalKind::Other => Vec::new(),
+        else {
+            continue;
         };
-        let (repository_bytes_after_clean, filter_warnings) = match physical_kind {
-            PhysicalKind::Regular => {
-                let filtered = filter.clean(relative, &worktree_bytes).map_err(|error| {
-                    ObservationError::Filter {
-                        path: path.escaped(),
-                        message: error.to_string(),
-                    }
-                })?;
-                (Some(filtered.bytes), filtered.warnings)
-            }
-            PhysicalKind::Symlink => (Some(worktree_bytes.clone()), Vec::new()),
-            PhysicalKind::Directory | PhysicalKind::Other => (None, Vec::new()),
-        };
-        let repository_content_after_clean =
-            repository_bytes_after_clean.as_deref().map(content_key);
-        let disposition = policy
-            .exclusions
-            .exclusion(&path)
-            .map(ManifestDisposition::Excluded)
-            .unwrap_or(ManifestDisposition::Included);
-        let indexed = stage_zero.get(&path).copied();
-        let repository_kind = indexed.and_then(|entry| match entry.mode {
-            0o100644 | 0o100755 => Some(atomic_core::change::InodeKind::Regular),
-            0o120000 => Some(atomic_core::change::InodeKind::Symlink),
-            0o160000 => Some(atomic_core::change::InodeKind::Gitlink),
-            _ => None,
-        });
-        let gitlink = indexed
-            .filter(|entry| entry.mode == 0o160000)
-            .and_then(|entry| entry.oid.clone());
-        entries.push(WorktreeEntry {
-            path,
-            physical_kind,
-            repository_kind,
-            gitlink,
-            mode: unix_mode(&metadata),
-            size: metadata.len(),
-            worktree_content: content_key(&worktree_bytes),
-            worktree_bytes,
-            repository_bytes_after_clean,
-            repository_content_after_clean,
-            disposition,
-            filter_warnings,
-            filter_error: None,
-        });
+        let is_gitlink = gitlinks.contains(&path);
+        if metadata.is_dir() && !is_gitlink {
+            continue;
+        }
+        pending.push((path, relative, abs_path, metadata));
     }
+
+    let mut entries = pending
+        .into_par_iter()
+        .map(|(path, relative, abs_path, metadata)| {
+            observe_single_worktree_entry(
+                path,
+                &relative,
+                &abs_path,
+                &metadata,
+                &stage_zero,
+                filter,
+                policy,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(WorktreeObservation::new(platform, entries))
+}
+
+fn observe_single_worktree_entry(
+    path: RepoPath,
+    relative: &Path,
+    abs_path: &Path,
+    metadata: &fs::Metadata,
+    stage_zero: &BTreeMap<RepoPath, &GitIndexEntry>,
+    filter: &dyn ContentFilter,
+    policy: &ConversionPolicy,
+) -> Result<WorktreeEntry, ObservationError> {
+    let physical_kind = if metadata.file_type().is_symlink() {
+        PhysicalKind::Symlink
+    } else if metadata.is_file() {
+        PhysicalKind::Regular
+    } else if metadata.is_dir() {
+        PhysicalKind::Directory
+    } else {
+        PhysicalKind::Other
+    };
+    let worktree_bytes = match physical_kind {
+        PhysicalKind::Regular => {
+            fs::read(abs_path).map_err(|error| ObservationError::WorktreeIo {
+                path: path.escaped(),
+                message: error.to_string(),
+            })?
+        }
+        PhysicalKind::Symlink => symlink_target_bytes(abs_path, &path)?,
+        PhysicalKind::Directory | PhysicalKind::Other => Vec::new(),
+    };
+    let (repository_bytes_after_clean, filter_warnings) = match physical_kind {
+        PhysicalKind::Regular => {
+            let filtered = filter.clean(relative, &worktree_bytes).map_err(|error| {
+                ObservationError::Filter {
+                    path: path.escaped(),
+                    message: error.to_string(),
+                }
+            })?;
+            (Some(filtered.bytes), filtered.warnings)
+        }
+        PhysicalKind::Symlink => (Some(worktree_bytes.clone()), Vec::new()),
+        PhysicalKind::Directory | PhysicalKind::Other => (None, Vec::new()),
+    };
+    let repository_content_after_clean = repository_bytes_after_clean.as_deref().map(content_key);
+    let disposition = policy
+        .exclusions
+        .exclusion(&path)
+        .map(ManifestDisposition::Excluded)
+        .unwrap_or(ManifestDisposition::Included);
+    let indexed = stage_zero.get(&path).copied();
+    let repository_kind = indexed.and_then(|entry| match entry.mode {
+        0o100644 | 0o100755 => Some(atomic_core::change::InodeKind::Regular),
+        0o120000 => Some(atomic_core::change::InodeKind::Symlink),
+        0o160000 => Some(atomic_core::change::InodeKind::Gitlink),
+        _ => None,
+    });
+    let gitlink = indexed
+        .filter(|entry| entry.mode == 0o160000)
+        .and_then(|entry| entry.oid.clone());
+    Ok(WorktreeEntry {
+        path,
+        physical_kind,
+        repository_kind,
+        gitlink,
+        mode: unix_mode(metadata),
+        size: metadata.len(),
+        worktree_content: content_key(&worktree_bytes),
+        worktree_bytes,
+        repository_bytes_after_clean,
+        repository_content_after_clean,
+        disposition,
+        filter_warnings,
+        filter_error: None,
+    })
 }
 
 #[cfg(unix)]

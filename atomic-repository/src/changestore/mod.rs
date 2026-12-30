@@ -72,9 +72,9 @@ mod tests;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
-use atomic_core::change::{Change, VerifiedChange};
+use atomic_core::change::{Change, VerifiedChange, VerifiedChangeMetadata};
 use atomic_core::types::{Base32, Hash};
 
 // Re-export iterator types used by the public API
@@ -120,7 +120,9 @@ pub struct ChangeStore {
     ///
     /// We use `RwLock` for thread-safe interior mutability, allowing
     /// concurrent read access while ensuring exclusive write access.
-    pub(crate) cache: RwLock<LruCache<Hash, Change>>,
+    /// Stored behind `Arc` so read-only callers can inspect cached changes
+    /// without deep-cloning contents and graph hunks.
+    pub(crate) cache: RwLock<LruCache<Hash, Arc<Change>>>,
 
     /// Parsed, hash-verified changes keyed by hash. Change files are
     /// content-addressed and write-once, so a verified parse is immutable
@@ -381,7 +383,7 @@ impl ChangeStore {
 
         // Add to cache
         if let Ok(mut cache) = self.cache.write() {
-            cache.insert(hash, change.clone());
+            cache.insert(hash, Arc::new(change.clone()));
         }
 
         log::debug!(
@@ -417,6 +419,12 @@ impl ChangeStore {
     /// println!("Message: {}", change.hashed.header.message);
     /// ```
     pub fn load_change(&self, hash: &Hash) -> ChangeStoreResult<Change> {
+        Ok((*self.load_change_arc(hash)?).clone())
+    }
+
+    /// Load a change from disk or cache as an `Arc<Change>`, avoiding a deep
+    /// clone of `contents` and `hunks` on cache hits.
+    pub fn load_change_arc(&self, hash: &Hash) -> ChangeStoreResult<Arc<Change>> {
         #[cfg(test)]
         self.loads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -426,7 +434,7 @@ impl ChangeStore {
             if let Ok(mut cache) = self.cache.write() {
                 if let Some(change) = cache.get(hash) {
                     log::trace!("Cache hit for change {}", hash.to_base32());
-                    return Ok(change.clone());
+                    return Ok(Arc::clone(change));
                 }
             }
         }
@@ -458,12 +466,70 @@ impl ChangeStore {
             });
         }
 
+        let arc = Arc::new(change);
         // Add to cache
         if let Ok(mut cache) = self.cache.write() {
-            cache.insert(*hash, change.clone());
+            cache.insert(*hash, Arc::clone(&arc));
         }
 
-        Ok(change)
+        Ok(arc)
+    }
+
+    /// Load and cryptographically verify a change's metadata (header, kind,
+    /// dependencies, provenance, and touched semantic file paths) without
+    /// decompressing `GRAPH` or `CONTENT` sections when possible.
+    pub(crate) fn load_change_metadata(
+        &self,
+        hash: &Hash,
+    ) -> ChangeStoreResult<VerifiedChangeMetadata> {
+        if let Ok(cache) = self.cache.read() {
+            if let Some(change) = cache.peek(hash) {
+                let file_paths = change
+                    .file_ops()
+                    .iter()
+                    .map(|op| op.path())
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                return Ok(VerifiedChangeMetadata {
+                    header: change.hashed.header.clone(),
+                    kind: change.kind().clone(),
+                    dependencies: change.dependencies().to_vec(),
+                    provenance: change.provenance().to_vec(),
+                    file_paths: Some(file_paths),
+                });
+            }
+        }
+
+        let path = self.change_path(hash);
+        if !path.exists() {
+            return Err(ChangeStoreError::NotFound {
+                hash: hash.to_base32(),
+            });
+        }
+
+        let file = File::open(&path)?;
+        let mut reader = BufReader::new(file);
+        let (mut meta, computed_hash) = Change::deserialize_metadata(&mut reader)?;
+        if computed_hash != *hash {
+            return Err(ChangeStoreError::HashMismatch {
+                expected: hash.to_base32(),
+                computed: computed_hash.to_base32(),
+            });
+        }
+        if meta.file_paths.is_none() {
+            let change = self.load_change_arc(hash)?;
+            meta.file_paths = Some(
+                change
+                    .file_ops()
+                    .iter()
+                    .map(|op| op.path())
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        Ok(meta)
     }
 
     /// Calls served by [`Self::load_change`] since the last reset.
@@ -589,7 +655,7 @@ impl ChangeStore {
         let copied = copy_content_from_change(hash, &change, start, end, buf)?;
 
         if let Ok(mut cache) = self.cache.write() {
-            cache.insert(*hash, change);
+            cache.insert(*hash, Arc::new(change));
         }
 
         Ok(copied)

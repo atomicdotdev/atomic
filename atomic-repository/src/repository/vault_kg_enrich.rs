@@ -109,22 +109,165 @@ impl Repository {
         Ok(())
     }
 
+    fn load_change_metadata(
+        &self,
+        hash: &Hash,
+    ) -> Result<atomic_core::change::VerifiedChangeMetadata, RepositoryError> {
+        self.change_store
+            .load_change_metadata(hash)
+            .map_err(|e| match e {
+                crate::ChangeStoreError::NotFound { hash } => {
+                    RepositoryError::ChangeNotFound { hash }
+                }
+                other => RepositoryError::Database(other.to_string()),
+            })
+    }
+
     pub(super) fn project_vcs_kg(
         &self,
         txn: &mut impl atomic_core::KgProjectionTxn,
     ) -> Result<KgEnrichStats, RepositoryError> {
+        use rayon::prelude::*;
+
+        let hashes: Vec<Hash> = self
+            .change_store
+            .iter_changes()
+            .map(|res| res.map_err(|e| RepositoryError::Database(e.to_string())))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Load and cryptographically verify every stored change's metadata ONCE
+        // in parallel, skipping GRAPH/CONTENT decompression whenever possible.
+        let loaded: Vec<(Hash, atomic_core::change::VerifiedChangeMetadata)> = hashes
+            .par_iter()
+            .map(|hash| self.load_change_metadata(hash).map(|meta| (*hash, meta)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let verified: std::collections::HashMap<Hash, atomic_core::change::VerifiedChangeMetadata> =
+            loaded.into_iter().collect();
+
+        let project = txn.kg_project()?;
+        let mut existing_findings: std::collections::HashSet<String> = txn
+            .all_kg_nodes()?
+            .into_iter()
+            .filter(|node| {
+                node.metadata
+                    .as_ref()
+                    .and_then(|m| m.get("finding_code"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("UnresolvedReference")
+            })
+            .map(|node| node.id)
+            .collect();
+
+        let mut seen_authors = std::collections::HashSet::new();
+        let mut seen_files = std::collections::HashSet::new();
+        let mut projected_changes = std::collections::HashSet::with_capacity(verified.len());
         let mut stats = KgEnrichStats::default();
-        for hash in self.change_store.iter_changes() {
-            let hash = hash.map_err(|e| RepositoryError::Database(e.to_string()))?;
-            let change = self.load_change(&hash)?;
-            if change.kind().is_snapshot() {
+
+        // Pass 1: upsert every non-snapshot change node as "projected" first so
+        // dependency edges never create temporary "reference-only" placeholders
+        // that immediately get overwritten when their owner is visited.
+        for (&hash, meta) in &verified {
+            if meta.kind.is_snapshot() {
                 continue;
             }
-            stats.files += self.project_change_kg(txn, &hash, &change)?;
+            let id = iri::mint_change(&hash);
+            let header = &meta.header;
+            let mut node = KgNode::new(&id, C::Change, &hash.to_base32()[..12], "vcs")
+                .with_summary(&header.message)
+                .with_metadata(serde_json::json!({
+                    "hash": hash.to_base32(),
+                    "created_at": header.timestamp.to_rfc3339(),
+                    "object_availability": "available",
+                    "projection_completeness": "projected"
+                }));
+            crate::workflow_usage::set_change_records(
+                &mut node,
+                Some(crate::workflow_usage::change_records_from_provenance(
+                    &meta.provenance,
+                    &hash,
+                )),
+            )?;
+            txn.upsert_kg_node(&node)?;
+            projected_changes.insert(hash);
             stats.changes += 1;
+
+            for author in &header.authors {
+                let author_id = iri::mint_identity(&project, &author.name);
+                if seen_authors.insert(author_id.clone()) {
+                    txn.upsert_kg_node(&KgNode::new(&author_id, C::Identity, &author.name, "vcs"))?;
+                }
+                txn.upsert_kg_edge(&KgEdge::new(&id, author_id, P::AuthoredBy))?;
+            }
+
+            if let Some(paths) = &meta.file_paths {
+                let unique_paths: std::collections::BTreeSet<&str> = paths
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                for path in &unique_paths {
+                    let file_id = iri::mint_file(&project, path);
+                    if seen_files.insert(file_id.clone()) {
+                        txn.upsert_kg_node(
+                            &KgNode::new(
+                                &file_id,
+                                C::File,
+                                path.rsplit('/').next().unwrap_or(path),
+                                "vcs",
+                            )
+                            .with_metadata(serde_json::json!({"path": path})),
+                        )?;
+                    }
+                    txn.upsert_kg_edge(&KgEdge::new(&id, file_id, P::ModifiesFile))?;
+                }
+                stats.files += unique_paths.len();
+            }
         }
+
+        // Pass 2: link dependencies using the already-verified metadata map.
+        let mut seen_ref_only = std::collections::HashSet::new();
+        for (&hash, meta) in &verified {
+            if meta.kind.is_snapshot() {
+                continue;
+            }
+            let id = iri::mint_change(&hash);
+            let mut missing_dependency = false;
+            for dep in &meta.dependencies {
+                if verified.contains_key(dep) {
+                    let target = iri::mint_change(dep);
+                    if !projected_changes.contains(dep)
+                        && seen_ref_only.insert(*dep)
+                        && txn.get_kg_node(&target)?.is_none()
+                    {
+                        txn.upsert_kg_node(
+                            &KgNode::new(&target, C::Change, &dep.to_base32()[..12], "vcs")
+                                .with_metadata(serde_json::json!({
+                                    "hash": dep.to_base32(),
+                                    "object_availability": "available",
+                                    "projection_completeness": "reference-only"
+                                })),
+                        )?;
+                    }
+                    txn.upsert_kg_edge(&KgEdge::new(&id, target, P::DirectlyDependsOnChange))?;
+                } else {
+                    missing_dependency = true;
+                    txn.kg_finding(
+                        "UnresolvedReference",
+                        &id,
+                        "A change dependency is not stored locally",
+                    )?;
+                }
+            }
+            if !missing_dependency {
+                let finding_id = iri::mint_finding(&project, "UnresolvedReference", &id);
+                if existing_findings.remove(&finding_id) {
+                    txn.del_kg_node(&finding_id)?;
+                }
+            }
+        }
+
         stats.views = self.project_view_kg(txn)?;
-        self.refresh_change_availability_kg(txn)?;
+        self.refresh_change_availability_kg_with_verified(txn, Some(&verified))?;
         Ok(stats)
     }
 
@@ -153,7 +296,7 @@ impl Repository {
         let mut missing_dependency = false;
         for hash in change.dependencies() {
             // Registration and filesystem existence are not integrity evidence.
-            let available = match self.load_change(hash) {
+            let available = match self.load_change_metadata(hash) {
                 Ok(_) => true,
                 Err(RepositoryError::ChangeNotFound { .. }) => false,
                 Err(error) => return Err(error),
@@ -214,28 +357,53 @@ impl Repository {
         &self,
         txn: &mut impl atomic_core::KgProjectionTxn,
     ) -> Result<(), RepositoryError> {
+        self.refresh_change_availability_kg_with_verified(txn, None)
+    }
+
+    fn refresh_change_availability_kg_with_verified(
+        &self,
+        txn: &mut impl atomic_core::KgProjectionTxn,
+        verified: Option<
+            &std::collections::HashMap<Hash, atomic_core::change::VerifiedChangeMetadata>,
+        >,
+    ) -> Result<(), RepositoryError> {
         for mut node in txn.all_kg_nodes()? {
             if !node.has_type(C::Change) {
                 continue;
             }
             let hash = iri::parse_change(&node.id)
                 .map_err(|error| RepositoryError::Serialization(error.to_string()))?;
-            let availability = match self.load_change(&hash) {
-                Ok(change) if !change.kind().is_snapshot() => {
-                    if node
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("projection_completeness"))
-                        .and_then(serde_json::Value::as_str)
-                        != Some("projected")
-                    {
-                        self.project_change_kg(txn, &hash, &change)?;
+            let is_projected = node
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("projection_completeness"))
+                .and_then(serde_json::Value::as_str)
+                == Some("projected");
+            let availability = if let Some(verified) = verified {
+                match verified.get(&hash) {
+                    Some(meta) if !meta.kind.is_snapshot() => {
+                        if !is_projected {
+                            let change = self.load_change(&hash)?;
+                            self.project_change_kg(txn, &hash, &change)?;
+                        }
+                        continue;
                     }
-                    continue;
+                    Some(_) => "available",
+                    None => "absent",
                 }
-                Ok(_) => "available",
-                Err(RepositoryError::ChangeNotFound { .. }) => "absent",
-                Err(error) => return Err(error),
+            } else {
+                match self.load_change_metadata(&hash) {
+                    Ok(meta) if !meta.kind.is_snapshot() => {
+                        if !is_projected {
+                            let change = self.load_change(&hash)?;
+                            self.project_change_kg(txn, &hash, &change)?;
+                        }
+                        continue;
+                    }
+                    Ok(_) => "available",
+                    Err(RepositoryError::ChangeNotFound { .. }) => "absent",
+                    Err(error) => return Err(error),
+                }
             };
             let metadata = node.metadata.get_or_insert_with(|| serde_json::json!({}));
             metadata["object_availability"] = availability.into();

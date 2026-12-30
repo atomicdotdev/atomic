@@ -504,8 +504,13 @@ impl ParallelImporter {
         let total = stream.ordered.len();
         let (merges, empty, files) = (stream.merges, stream.empty, stream.files);
         let started = Instant::now();
-        let outcome =
-            self.import_graph_stream_rolling(repo, stream.tip, limits, &stream.ordered)?;
+        let outcome = self.import_graph_stream_rolling_inner(
+            repo,
+            stream.tip,
+            limits,
+            &stream.ordered,
+            true,
+        )?;
         let kind = if self.options.span_stream {
             "span"
         } else {
@@ -520,6 +525,9 @@ impl ParallelImporter {
             empty_commits: empty,
             files_processed: files,
             phase2_duration: started.elapsed(),
+            verified_project: outcome
+                .verified_project
+                .map(|project| (outcome.state, project)),
             ..Default::default()
         })
     }
@@ -657,6 +665,7 @@ impl ParallelImporter {
                 state: target_state,
                 private_publish_seconds: 0.0,
                 final_proof_promotion_seconds: 0.0,
+                verified_project: None,
             });
         }
         let mut batch = Vec::new();
@@ -742,6 +751,7 @@ impl ParallelImporter {
         let policy = conversion_policy(&git)?;
         let ordered = self.collect_commit_oids_from_tip(&git, tip)?;
         verify_commit_closure_objects_with_shallow(&git, &ordered, &HashSet::new())?;
+        let mut seen_trees = HashSet::new();
         for oid in &ordered {
             let commit = git
                 .find_commit(*oid)
@@ -756,19 +766,59 @@ impl ParallelImporter {
             // Share the ordinary importer's kind/mode validation. The parser
             // already carries raw Git names through the reversible escape;
             // there is no stream-specific character or UTF-8 restriction.
-            validate_import_tree_capabilities(&git, &tree, "")?;
+            validate_import_tree_capabilities(&git, &tree, "", &mut seen_trees)?;
+        }
+        Ok((git, policy, ordered))
+    }
+
+    /// Lightweight re-check after preflight already ran `graph_stream_inputs`:
+    /// verifies bindings, boundaries, and that the exact content-addressed
+    /// first-parent commit chain matches `expected_order` without re-walking
+    /// every historical Git tree a second time.
+    fn graph_stream_inputs_recheck(
+        &self,
+        tip: Oid,
+        expected_order: &[Oid],
+    ) -> CliResult<(GitRepository, ConversionPolicy, Vec<Oid>)> {
+        let git = self.open_git_repo()?;
+        if crate::commands::git::import::has_binding_transport(&git)? {
+            return Err(git_error("direct stream does not restore Atomic binding transport; use --no-stream for the ordinary importer"));
+        }
+        if !detect_git_boundaries(&git)?.is_empty() {
+            return Err(git_error(
+                "direct stream refuses shallow/promisor/replacement/graft boundaries",
+            ));
+        }
+        let policy = conversion_policy(&git)?;
+        let ordered = self.collect_commit_oids_from_tip(&git, tip)?;
+        if ordered != expected_order {
+            return Err(git_error(
+                "pinned Git stream history changed after preflight",
+            ));
         }
         Ok((git, policy, ordered))
     }
 
     /// Read ahead at most 500 commits and publish up to 100 at a time. Both
     /// queued input blob reservations and prepared batches have explicit caps.
+    #[cfg(test)]
     fn import_graph_stream_rolling(
         &self,
         repo: &mut Repository,
         tip: Oid,
         limits: GitStreamLimits,
         expected_order: &[Oid],
+    ) -> CliResult<GitStreamOutcome> {
+        self.import_graph_stream_rolling_inner(repo, tip, limits, expected_order, false)
+    }
+
+    fn import_graph_stream_rolling_inner(
+        &self,
+        repo: &mut Repository,
+        tip: Oid,
+        limits: GitStreamLimits,
+        expected_order: &[Oid],
+        prevalidated: bool,
     ) -> CliResult<GitStreamOutcome> {
         use std::collections::VecDeque;
         use std::io::IsTerminal;
@@ -782,12 +832,17 @@ impl ParallelImporter {
         {
             return Err(git_error("direct stream requires graph-only fresh first-parent import into the current empty view"));
         }
-        let (git, policy, ordered) = self.graph_stream_inputs(tip)?;
-        if ordered != expected_order {
-            return Err(git_error(
-                "pinned Git stream history changed after preflight",
-            ));
-        }
+        let (git, policy, ordered) = if prevalidated {
+            self.graph_stream_inputs_recheck(tip, expected_order)?
+        } else {
+            let (git, policy, ordered) = self.graph_stream_inputs(tip)?;
+            if ordered != expected_order {
+                return Err(git_error(
+                    "pinned Git stream history changed after preflight",
+                ));
+            }
+            (git, policy, ordered)
+        };
         let positions: HashMap<_, _> = ordered
             .iter()
             .copied()

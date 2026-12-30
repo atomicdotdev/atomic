@@ -1832,13 +1832,14 @@ impl Import {
                 if let (Some(expected_tree), Some(git_tree)) =
                     (expected_git_tree.as_ref(), raw_git_tree.as_ref())
                 {
-                    super::shim::refresh_checkpoint_after_verified_import(
+                    super::shim::refresh_checkpoint_after_verified_import_with_project(
                         &repo,
                         working_copy,
                         &git_repo,
                         &branch_name,
                         expected_tree,
                         git_tree,
+                        stats.verified_project,
                     )?;
                     checkpoint_refreshed = true;
                 }

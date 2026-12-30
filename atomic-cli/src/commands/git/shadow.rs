@@ -26,8 +26,8 @@ use atomic_objects::content_key;
 use atomic_repository::{
     compare_project_state, compare_project_state_tolerating_untracked, compare_project_to_index,
     compare_project_to_worktree, compare_project_to_worktree_with_index, observe_git_index,
-    observe_worktree, ConversionPolicy, EquivalenceClaims, GitAttributesFilter, GitObjectKind,
-    ManifestRoot, MismatchKind, ProjectTree, Repository,
+    observe_worktree_tracked, ConversionPolicy, EquivalenceClaims, GitAttributesFilter,
+    GitObjectKind, ManifestRoot, MismatchKind, ProjectTree, Repository,
 };
 
 use crate::error::{CliError, CliResult};
@@ -326,7 +326,7 @@ fn verify_git_publication_with_policy(
     let filter = GitAttributesFilter::new(repo_root, filters);
     let index = observe_git_index(repo_root, &policy)
         .map_err(|error| git_error(format!("cannot observe Git index: {error}")))?;
-    let worktree = observe_worktree(repo_root, Some(&index), &filter, &policy)
+    let worktree = observe_worktree_tracked(repo_root, &project, &index, &filter, &policy)
         .map_err(|error| git_error(format!("cannot observe Git worktree: {error}")))?;
     let report = if require_index_equivalence {
         let claims = EquivalenceClaims {

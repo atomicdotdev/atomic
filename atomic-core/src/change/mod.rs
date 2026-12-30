@@ -122,7 +122,7 @@ pub use attestation::{
     ATTESTATION_EXTENSION,
 };
 pub use attribute::{AttrValueError, InodeAttr, InodeAttrName, InodeKind};
-pub use change::{Change, ChangeError, HashedChange};
+pub use change::{Change, ChangeError, HashedChange, VerifiedChangeMetadata};
 pub use classification::{
     CausalFrontier, ChangeKind, ChangeOrigin, ChangeValidationError, Derivation, GitDerivation,
     VerifiedCausalFrontier,

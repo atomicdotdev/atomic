@@ -271,4 +271,4 @@ pub use file_ops::{
     apply_file_ops, apply_file_ops_batched, apply_file_ops_batched_groups,
     apply_file_ops_batched_with_inodes, ApplyFileOpsStats,
 };
-pub use graph_batch::CachedWriteGraphTxn;
+pub use graph_batch::{ApplyGraphCache, CachedWriteGraphTxn};

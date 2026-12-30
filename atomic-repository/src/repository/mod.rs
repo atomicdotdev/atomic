@@ -178,10 +178,11 @@ pub use filter::{
 };
 pub use git_observation::{
     observe_colocated_git_readiness, observe_git_index, observe_git_metadata, observe_worktree,
-    ColocatedGitForm, ColocatedGitReadiness, GitAdminEntryKind, GitAdminPathObservation,
-    GitHeadObservation, GitObservationToken, GitOperationMarker, GitOperationMarkerObservation,
-    GitOperationObservation, ObservationError, OwnedHookDispatcher, WorkspaceGitObservation,
-    WorkspaceGitRepositoryObservation, ATOMIC_DISPATCHER_MARKER, ATOMIC_LEGACY_MARKER_BEGIN,
+    observe_worktree_tracked, ColocatedGitForm, ColocatedGitReadiness, GitAdminEntryKind,
+    GitAdminPathObservation, GitHeadObservation, GitObservationToken, GitOperationMarker,
+    GitOperationMarkerObservation, GitOperationObservation, ObservationError, OwnedHookDispatcher,
+    WorkspaceGitObservation, WorkspaceGitRepositoryObservation, ATOMIC_DISPATCHER_MARKER,
+    ATOMIC_LEGACY_MARKER_BEGIN,
 };
 pub use ignore_mirror::{
     check_ignore_policy, mirror_ignores, IgnoreMirrorError, IgnorePolicyReport,
