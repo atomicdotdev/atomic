@@ -37,38 +37,31 @@ pub enum BindingCommand {
     /// Sign and publish a binding for the current Git HEAD and Atomic view.
     Publish {
         /// File holding the hex-encoded 32-byte Ed25519 secret key.
+        /// Defaults to the managed local key at `<config-dir>/shim-binding.key`.
         #[arg(long)]
-        key_file: PathBuf,
-        /// Attach the bounded `changes.pack` fallback to the binding tree
-        /// (RFC §8.6): the hash-verified V3 change files of the effective
-        /// closure, for receivers that cannot reach an Atomic remote.
-        /// Private sidecars and unhashed bodies never enter the pack.
+        key_file: Option<PathBuf>,
+        /// Attach a hash-verified changes.pack fallback to the binding tree
+        /// for receivers that cannot reach an Atomic remote.
         #[arg(long)]
         with_changes_pack: bool,
         /// Attach the complete conflict-object pack to the binding tree
-        /// (RFC §8.3, CB-8B). Requires the current view to have persisted
-        /// unresolved conflicts; the pack is the canonical conflict object
-        /// and is identity-verified against the conflict snapshot's
-        /// `atomic-conflict <hash>` header at restore time.
+        /// (requires persisted unresolved conflicts on the current view).
         #[arg(long)]
         with_conflicts_pack: bool,
     },
-    /// Verify a published binding: signature, bound fields, and Git content.
+    /// Verify a binding's signature, bound Git content, and trust policy.
     Verify {
         /// Binding id (64 hex characters) or an unambiguous prefix.
         id: String,
     },
-    /// Fetch a published binding's change closure: Atomic remote first,
-    /// bounded `changes.pack` fallback (RFC §8.6, CB-6B).
+    /// Fetch a published binding's change closure (Atomic remote first, changes.pack fallback).
     ///
-    /// Fetch caches verified change files only — it never advances view
-    /// membership, refs, or working-copy state. Incompleteness (missing
-    /// objects, shallow boundaries, unavailable fallback) is explicit.
+    /// Caches verified change files locally without modifying view membership,
+    /// refs, or the working tree.
     Fetch {
         /// Binding id (64 hex characters) or an unambiguous prefix.
         id: String,
-        /// Atomic remote name or URL to prefer for change objects. Without
-        /// it, only the binding's own changes.pack fallback is available.
+        /// Atomic remote name or URL to prefer for change objects.
         #[arg(long)]
         remote: Option<String>,
         /// Remote request timeout in seconds.
@@ -78,10 +71,10 @@ pub enum BindingCommand {
         #[arg(short = 'k', long)]
         insecure: bool,
     },
-    /// Resurrect a published binding's exact original state into a view
-    /// (RFC §5.2, CB-6C): closure fetch (remote first, pack fallback),
-    /// isolated projection proof against the bound Git tree and SetId, then
-    /// exact membership restoration in binding Merkle order.
+    /// Restore a published binding's exact original Atomic state into a view.
+    ///
+    /// Fetches the change closure, verifies the projected Git tree and SetId,
+    /// and restores exact membership in binding Merkle order.
     Resurrect {
         /// Binding id (64 hex characters) or an unambiguous prefix.
         id: String,
@@ -98,27 +91,16 @@ pub enum BindingCommand {
         #[arg(long)]
         to_view: Option<String>,
     },
-    /// CB-10B bounded create-only publication queue (RFC §8.6, §8.5).
-    ///
-    /// Publishes every stored binding that still lacks its local
-    /// create-only `refs/atomic/bindings/<shard>/<id>` ref, in deterministic
-    /// order, through the journaled CAS machinery — bounded per run and
-    /// idempotent on retry. With `--remote`, the binding namespace then
-    /// transfers create-only (`--force-with-lease=<ref>:` requires each
-    /// remote ref to not exist), and publication is reported only after
-    /// `git ls-remote` verifies that the remote holds every ref at its exact
-    /// target. Stale/external remote refs are never overwritten.
+    /// Publish any local bindings missing their create-only refs (and optionally push them to a remote).
     Queue {
-        /// Remote to transfer the binding namespace to (optional; local
-        /// publication always runs).
+        /// Remote to push the binding namespace to (optional; local publication always runs).
         #[arg(long)]
         remote: Option<String>,
         /// Maximum number of bindings to publish locally per run.
         #[arg(long, default_value_t = super::transport::QUEUE_MAX_DEFAULT)]
         max: usize,
-        /// Explicit opt-in to the DEGRADED `refs/heads/atomic/bindings/*`
-        /// fallback when the host rejects the binding namespace. Never
-        /// automatic and not semantically equivalent (RFC §8.6).
+        /// Explicit opt-in to the degraded refs/heads/atomic/bindings/*
+        /// fallback when a Git host rejects refs/atomic/bindings/*.
         #[arg(long)]
         degraded_head_fallback: bool,
     },
@@ -160,10 +142,87 @@ impl BindingCommand {
     }
 }
 
+/// Resolve the default managed local shim binding key path outside the repo:
+/// `$ATOMIC_CONFIG_DIR/shim-binding.key`, `$ATOMIC_HOME/shim-binding.key`, or
+/// `~/.atomic/shim-binding.key`.
+pub(crate) fn managed_binding_key_path() -> CliResult<PathBuf> {
+    let dir = std::env::var_os("ATOMIC_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ATOMIC_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(atomic_config::global_config_dir)
+        .ok_or_else(|| {
+            CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
+                message: "cannot locate Atomic config directory for the managed shim signing key; \
+                          pass --binding-key-file <PATH> explicitly"
+                    .to_string(),
+            })
+        })?;
+    Ok(dir.join("shim-binding.key"))
+}
+
+/// Return the managed local shim binding key path, generating a fresh 32-byte
+/// Ed25519 secret key with `0600` permissions if one does not exist yet.
+/// Returns `(path, created)`.
+pub(crate) fn ensure_managed_binding_key() -> CliResult<(PathBuf, bool)> {
+    let path = managed_binding_key_path()?;
+    if path.exists() {
+        return Ok((path, false));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
+                message: format!(
+                    "cannot create directory '{}' for managed shim signing key: {error}",
+                    parent.display()
+                ),
+            })
+        })?;
+    }
+    let secret = atomic_identity::keypair::SecretKey::generate();
+    let hex: String = secret
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    match open.open(&path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(hex.as_bytes()).map_err(|error| {
+                CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
+                    message: format!(
+                        "cannot write managed shim signing key '{}': {error}",
+                        path.display()
+                    ),
+                })
+            })?;
+            Ok((path, true))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok((path, false)),
+        Err(error) => Err(CliError::Repository(
+            atomic_repository::RepositoryError::InvalidOperation {
+                message: format!(
+                    "cannot create managed shim signing key '{}': {error}",
+                    path.display()
+                ),
+            },
+        )),
+    }
+}
+
 /// Load an explicit Ed25519 signing key file (64 hex characters).
-///
-/// CB-7A keeps binding/Anchor signatures on explicit key files only; no
-/// default identity is wired (managed signing is CB-12B).
 pub(crate) fn load_signing_key(key_file: &Path) -> CliResult<atomic_identity::keypair::KeyPair> {
     let text = std::fs::read_to_string(key_file).map_err(|error| {
         CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
@@ -257,8 +316,30 @@ pub(crate) fn assemble_changes_pack_from_view(
     })
 }
 
-fn publish(key_file: PathBuf, with_changes_pack: bool, with_conflicts_pack: bool) -> CliResult<()> {
-    let keypair = load_signing_key(&key_file)?;
+fn publish(
+    key_file: Option<PathBuf>,
+    with_changes_pack: bool,
+    with_conflicts_pack: bool,
+) -> CliResult<()> {
+    let resolved_key = match key_file {
+        Some(path) => path,
+        None => {
+            let default_path = managed_binding_key_path()?;
+            if !default_path.exists() {
+                return Err(CliError::Repository(
+                    atomic_repository::RepositoryError::InvalidOperation {
+                        message: format!(
+                            "no --key-file provided and no managed shim signing key exists at '{}'; \
+                             run 'atomic git shim enable' first or pass --key-file <PATH>",
+                            default_path.display()
+                        ),
+                    },
+                ));
+            }
+            default_path
+        }
+    };
+    let keypair = load_signing_key(&resolved_key)?;
     let root = find_repository_root()?;
     let mut repo = Repository::open(root.clone()).map_err(CliError::from)?;
     let workspace = enter_workspace(&mut repo, atomic_repository::WorkspaceTxnMode::Reconcile)?;
@@ -280,6 +361,27 @@ fn publish(key_file: PathBuf, with_changes_pack: bool, with_conflicts_pack: bool
     let commit = git
         .find_commit(head)
         .map_err(|error| git_map(error.to_string()))?;
+    if !with_conflicts_pack {
+        // Refuse to sign a binding whose Atomic view does not actually project
+        // to the bound Git HEAD tree: otherwise the signed binding is
+        // dead-on-arrival and will be rejected by `binding resurrect`.
+        let policy = super::parallel::conversion_policy(&git)?;
+        let project = repo
+            .project_tree(&view_name, &policy)
+            .map_err(|error| git_map(format!("cannot project view '{view_name}': {error}")))?;
+        if git2::Oid::from_bytes(project.git.root.as_bytes()) != Ok(commit.tree_id()) {
+            return Err(CliError::Repository(
+                atomic_repository::RepositoryError::InvalidOperation {
+                    message: format!(
+                        "view '{view_name}' projects to Git tree {}, which does not match Git \
+                         HEAD tree {}; run 'atomic git shim reconcile' before publishing a binding",
+                        hex_bytes(project.git.root.as_bytes()),
+                        commit.tree_id(),
+                    ),
+                },
+            ));
+        }
+    }
     let raw_commit = git
         .odb()
         .map_err(|error| git_map(error.to_string()))?
@@ -347,8 +449,6 @@ fn publish(key_file: PathBuf, with_changes_pack: bool, with_conflicts_pack: bool
             })
         })?,
     };
-    let id = binding.id();
-
     let id = binding.id();
 
     // Optional bounded fallback pack (RFC §8.6): only hash-verified V3
@@ -538,11 +638,7 @@ fn verify(id: &str) -> CliResult<()> {
     let repo = Repository::open_readonly(root.clone()).map_err(CliError::from)?;
     let git = open_git(&root)?;
 
-    let binding = if id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()) {
-        resolve_by_hex(&repo, id)?
-    } else {
-        resolve_by_prefix(&repo, id)?
-    };
+    let binding = resolve_binding_local_or_published(&repo, &git, id)?;
 
     verify_binding_cryptography(&binding).map_err(|error| {
         CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
@@ -606,54 +702,69 @@ fn verify(id: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn resolve_by_hex(repo: &Repository, id: &str) -> CliResult<GitStateBinding> {
-    let ids = repo.binding_ids().map_err(CliError::from)?;
-    for candidate in ids {
-        if candidate.to_hex() == id.to_ascii_lowercase() {
-            return repo
-                .load_binding(&candidate)
-                .map_err(CliError::from)?
-                .ok_or_else(|| {
-                    CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
-                        message: format!("binding {id} not stored"),
-                    })
-                });
+/// Resolve a binding (full id or unambiguous prefix) from either the local
+/// repository store or create-only `refs/atomic/bindings/*` Git refs,
+/// deduplicating by binding id so fetched bindings verify without requiring
+/// prior local storage.
+fn resolve_binding_local_or_published(
+    repo: &Repository,
+    git: &GitRepository,
+    id: &str,
+) -> CliResult<GitStateBinding> {
+    let lower = id.to_ascii_lowercase();
+    let is_full_hex = id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit());
+    let matches_id = |hex: &str| {
+        if is_full_hex {
+            hex == lower
+        } else {
+            hex.starts_with(&lower)
+        }
+    };
+
+    let mut matches: std::collections::BTreeMap<String, GitStateBinding> =
+        std::collections::BTreeMap::new();
+
+    for candidate in repo.binding_ids().map_err(CliError::from)? {
+        let hex = candidate.to_hex();
+        if matches_id(&hex) {
+            if let Some(binding) = repo.load_binding(&candidate).map_err(CliError::from)? {
+                matches.insert(hex, binding);
+            }
         }
     }
-    Err(CliError::Repository(
-        atomic_repository::RepositoryError::InvalidOperation {
-            message: format!("binding {id} is not stored locally"),
-        },
-    ))
-}
 
-fn resolve_by_prefix(repo: &Repository, prefix: &str) -> CliResult<GitStateBinding> {
-    let lower = prefix.to_ascii_lowercase();
-    let ids = repo.binding_ids().map_err(CliError::from)?;
-    let matches: Vec<_> = ids
-        .iter()
-        .filter(|id| id.to_hex().starts_with(&lower))
-        .collect();
-    match matches.as_slice() {
-        [id] => repo
-            .load_binding(id)
-            .map_err(CliError::from)?
-            .ok_or_else(|| {
-                CliError::Repository(atomic_repository::RepositoryError::InvalidOperation {
-                    message: format!("binding {prefix} is not stored locally"),
-                })
-            }),
-        [] => Err(CliError::Repository(
-            atomic_repository::RepositoryError::InvalidOperation {
-                message: format!("binding prefix {prefix} matches nothing"),
-            },
-        )),
-        many => Err(CliError::Repository(
+    let glob = format!("{}*", atomic_repository::BINDING_REF_PREFIX);
+    for reference in git
+        .references_glob(&glob)
+        .map_err(|error| git_map(format!("cannot enumerate binding refs: {error}")))?
+    {
+        let reference = reference.map_err(|error| git_map(error.to_string()))?;
+        let Ok(name) = reference.name() else {
+            continue;
+        };
+        let Some(target) = reference.target() else {
+            continue;
+        };
+        let binding = load_binding_at_ref(git, name, target)?;
+        let hex = binding.id().to_hex();
+        if matches_id(&hex) {
+            matches.entry(hex).or_insert(binding);
+        }
+    }
+
+    match matches.len() {
+        1 => Ok(matches.into_values().next().expect("single match")),
+        0 => Err(CliError::Repository(
             atomic_repository::RepositoryError::InvalidOperation {
                 message: format!(
-                    "binding prefix {prefix} is ambiguous: {} matches",
-                    matches.len()
+                    "binding {id} is not stored locally or published on any \
+                     refs/atomic/bindings/* ref"
                 ),
+            },
+        )),
+        n => Err(CliError::Repository(
+            atomic_repository::RepositoryError::InvalidOperation {
+                message: format!("binding prefix {id} is ambiguous: {n} matches"),
             },
         )),
     }

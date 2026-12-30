@@ -431,6 +431,11 @@ pub struct GitStreamOutcome {
     pub state: Merkle,
     pub private_publish_seconds: f64,
     pub final_proof_promotion_seconds: f64,
+    /// When the final promotion verified a complete `ProjectTree` with no
+    /// retained private entries outside the Git manifest, this carries that
+    /// exact verified `ProjectTree` stamped with the committed `SetId`, so
+    /// checkpoint refresh can reuse it if the view state has not advanced.
+    pub verified_project: Option<ProjectTree>,
 }
 
 /// Initially constrained to an empty repository/view. No content is visible in
@@ -454,6 +459,7 @@ pub struct GitGraphImportSession<'a> {
     batches: usize,
     publish_seconds: f64,
     span_mode: bool,
+    graph_cache: atomic_core::apply::ApplyGraphCache,
 }
 
 #[cfg(all(test, unix))]
@@ -527,6 +533,7 @@ impl<'a> GitGraphImportSession<'a> {
             batches: 0,
             publish_seconds: 0.0,
             span_mode: false,
+            graph_cache: atomic_core::apply::ApplyGraphCache::default(),
         })
     }
 
@@ -723,6 +730,7 @@ impl<'a> GitGraphImportSession<'a> {
             batches: resumed_batches,
             publish_seconds: 0.0,
             span_mode: true,
+            graph_cache: atomic_core::apply::ApplyGraphCache::default(),
         })
     }
 
@@ -899,36 +907,47 @@ impl<'a> GitGraphImportSession<'a> {
             },
             current_operation_timestamp_ms(),
         )?;
+        let mut batch_graph_cache = std::mem::take(&mut self.graph_cache);
         let result = (|| {
             let mut txn = lock.begin_write_immediate()?;
+            let mut batch_tree = self.repo.begin_batch_tree_projection(&txn)?;
             let mut closure = self.base_hashes.clone();
             closure.extend_from_slice(&self.hashes);
-            for entry in entries {
-                self.repo.apply_synthesized_change_in_txn(
-                    &mut txn,
-                    &self.stage,
-                    &entry.hash,
-                    &entry.bytes,
-                    &entry.change,
-                    &entry.deleted,
-                    true,
-                    &Default::default(),
-                    &[],
-                    &StagedExpectation::empty(),
-                    Some(&entry.sha),
-                    &closure,
-                    &[],
-                )?;
-                let id = txn
-                    .get_internal(&entry.hash)?
-                    .ok_or_else(|| invalid("applied stream change has no id"))?;
-                txn.put_git_sha(&entry.sha, id)?;
-                closure.push(entry.hash);
-                #[cfg(all(test, unix))]
-                if !self.base_prefix.is_empty() && entry.sha == entries[0].sha {
-                    pause_incremental_batch_for_test(operation.id(), entries, "before-commit");
+            {
+                let mut batch_state = super::synthesis::BatchSynthesisState {
+                    graph_cache: &mut batch_graph_cache,
+                    tree_projection: &mut batch_tree,
+                };
+                for entry in entries {
+                    self.repo.apply_synthesized_change_in_batch_txn(
+                        &mut txn,
+                        &self.stage,
+                        &entry.hash,
+                        &entry.bytes,
+                        &entry.change,
+                        &entry.deleted,
+                        true,
+                        &Default::default(),
+                        &[],
+                        &StagedExpectation::empty(),
+                        Some(&entry.sha),
+                        &closure,
+                        &[],
+                        &mut batch_state,
+                    )?;
+                    let id = txn
+                        .get_internal(&entry.hash)?
+                        .ok_or_else(|| invalid("applied stream change has no id"))?;
+                    txn.put_git_sha(&entry.sha, id)?;
+                    closure.push(entry.hash);
+                    #[cfg(all(test, unix))]
+                    if !self.base_prefix.is_empty() && entry.sha == entries[0].sha {
+                        pause_incremental_batch_for_test(operation.id(), entries, "before-commit");
+                    }
                 }
             }
+            self.repo
+                .finish_batch_tree_projection(&mut txn, &self.stage, batch_tree)?;
             txn.commit()
         })();
         #[cfg(all(test, unix))]
@@ -937,6 +956,8 @@ impl<'a> GitGraphImportSession<'a> {
         }
         match result {
             Ok(()) => {
+                // Only retain the monotonic graph cache after the batch commit succeeds.
+                self.graph_cache = batch_graph_cache;
                 self.repo
                     .apply_operation_metadata_locked(&lock, operation.id())?;
                 #[cfg(all(test, unix))]
@@ -1129,6 +1150,7 @@ impl<'a> GitGraphImportSession<'a> {
             },
             current_operation_timestamp_ms(),
         )?;
+        let mut committed_set_id = None;
         let result = (|| {
             let mut txn = lock.begin_write_immediate()?;
             for hash in &self.hashes {
@@ -1140,18 +1162,19 @@ impl<'a> GitGraphImportSession<'a> {
             txn.update_view(&target)?;
             self.repo
                 .realign_tree_projection_in_txn(&mut txn, &self.target)?;
-            self.repo.verify_staged_projection(
-                &txn,
-                &self.target,
-                &last,
-                &[],
-                &expectation,
-                &last_hash,
-                true,
-            )?;
+            let projection = self
+                .repo
+                .verify_staged_projection_returning_tree(
+                    &txn,
+                    &self.target,
+                    &last,
+                    &[],
+                    &expectation,
+                    &last_hash,
+                    true,
+                )?
+                .ok_or_else(|| invalid("final stream verification returned no tree projection"))?;
             // Git omits empty directories: check the complete namespace too.
-            let visibility = super::filter::graph_visibility_closure(&*txn, &target)?;
-            let projection = self.repo.project_tree_for_visibility(&*txn, &visibility)?;
             let mut paths = std::collections::BTreeSet::new();
             for path in expectation.tree.as_ref().unwrap().entries.keys() {
                 for ancestor in std::path::Path::new(path).ancestors() {
@@ -1175,6 +1198,10 @@ impl<'a> GitGraphImportSession<'a> {
                     "final stream namespace has missing/extra paths or directories",
                 ));
             }
+            if self.retained_private.is_empty() {
+                committed_set_id =
+                    Some(crate::effective_projection_identity(&*txn, &target)?.set_id);
+            }
             txn.commit()
         })();
         match result {
@@ -1190,12 +1217,18 @@ impl<'a> GitGraphImportSession<'a> {
                 return Err(error);
             }
         }
+        let verified_project = committed_set_id.map(|set_id| {
+            let mut verified = project.clone();
+            verified.manifest.set_id = set_id;
+            verified
+        });
         Ok(GitStreamOutcome {
             commits: self.hashes.len(),
             batches: self.batches,
             state: target_after,
             private_publish_seconds: self.publish_seconds,
             final_proof_promotion_seconds: started.elapsed().as_secs_f64(),
+            verified_project,
         })
     }
 }
@@ -2074,33 +2107,79 @@ mod tests {
         assert!(!dot.join("bridge.lock").exists());
     }
 
-    /// Copy a repository while it is still open: the copy is what a killed
-    /// process leaves behind, a database redb must repair before reading.
-    fn copy_of_open_repository(source: &std::path::Path) -> tempfile::TempDir {
-        fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let target = to.join(entry.file_name());
-                if entry.file_type().unwrap().is_dir() {
-                    copy_dir(&entry.path(), &target);
-                } else {
-                    std::fs::copy(entry.path(), &target).unwrap();
-                }
+    /// Hold a repository database open in a child process, then kill the
+    /// child: the leftover database is what a killed process leaves
+    /// behind, one redb must repair before reading.
+    ///
+    /// This replaces a Unix fixture that copied the repository while it
+    /// was still open. Windows cannot reproduce that copy — redb holds a
+    /// byte-range lock over the open database, so every second-handle read
+    /// fails with a sharing violation (OS error 33) — but killing a real
+    /// holder produces the same unclosed state on every platform.
+    fn kill_a_database_holder(root: &std::path::Path) {
+        const HOLD_ENV: &str = "ATOMIC_TEST_HOLD_OPEN_DB";
+        if let Some(held) = std::env::var_os(HOLD_ENV) {
+            let _repo = Repository::open(std::path::PathBuf::from(held)).unwrap();
+            println!("ATOMIC_TEST_DB_HELD");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
             }
         }
-        let copy = tempfile::tempdir().unwrap();
-        copy_dir(source, copy.path());
-        copy
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repository::git_stream::tests::git_import_preflight_repairs_a_database_left_by_a_killed_process",
+                "--nocapture",
+            ])
+            .env(HOLD_ENV, root)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) if line.contains("ATOMIC_TEST_DB_HELD") => {
+                        let _ = send.send(Ok(()));
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = send.send(Err(error.to_string()));
+                        return;
+                    }
+                }
+            }
+            let _ = send.send(Err("child exited before holding the database".to_string()));
+        });
+        let ready = receive.recv_timeout(std::time::Duration::from_secs(60));
+        let killed = child.kill();
+        let _ = child.wait();
+        if ready.is_ok() {
+            reader.join().unwrap();
+        }
+        ready
+            .expect("child timed out")
+            .expect("child did not hold the database open");
+        killed.expect("child must be killed while the database is open");
     }
 
     #[test]
     fn git_import_preflight_repairs_a_database_left_by_a_killed_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let killed = copy_of_open_repository(dir.path());
-        let dry_run = copy_of_open_repository(dir.path());
-        drop(repo);
+        let killed = tempfile::tempdir().unwrap();
+        let dry_run = tempfile::tempdir().unwrap();
+        {
+            let repo = Repository::init(killed.path()).unwrap();
+            drop(repo);
+        }
+        {
+            let repo = Repository::init(dry_run.path()).unwrap();
+            drop(repo);
+        }
+        kill_a_database_holder(killed.path());
+        kill_a_database_holder(dry_run.path());
         let database =
             |root: &std::path::Path| root.join(".atomic").join(super::super::DATABASE_FILE);
         assert!(

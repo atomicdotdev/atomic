@@ -441,6 +441,139 @@ mod tests {
         assert_eq!(json, "{}");
     }
 
+    // -- CreateHookRequest / UpdateHookRequest --
+
+    #[test]
+    fn create_hook_request_omits_absent_scopes() {
+        let req = CreateHookRequest {
+            name: "ci".to_string(),
+            url: "https://ci.example.test/hooks".to_string(),
+            events: vec!["views.landed".to_string()],
+            scopes: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(
+            !json.contains("scopes"),
+            "None lets the server default apply"
+        );
+        let back: CreateHookRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.name, "ci");
+        assert!(back.scopes.is_none());
+    }
+
+    #[test]
+    fn create_hook_request_carries_scopes() {
+        let req = CreateHookRequest {
+            name: "ci".to_string(),
+            url: "https://ci.example.test/hooks".to_string(),
+            events: vec!["views.landed".to_string()],
+            scopes: Some(vec!["draft".to_string(), "shared".to_string()]),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("scopes"));
+        let back: CreateHookRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.scopes.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn update_hook_request_empty_is_empty_object() {
+        let req = UpdateHookRequest::default();
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(json, "{}", "absent fields keep their current values");
+    }
+
+    #[test]
+    fn update_hook_request_partial() {
+        let req = UpdateHookRequest {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("enabled"));
+        assert!(!json.contains("url"));
+    }
+
+    // -- HookInfo / HookSecretInfo / RotatedHookInfo --
+
+    /// The server serializes snake_case; the client accepts both spellings.
+    fn hook_json(secret: Option<&str>) -> String {
+        let mut v = serde_json::json!({
+            "id": "00000000-0000-0000-0000-0000000000aa",
+            "name": "ci",
+            "url": "https://ci.example.test/hooks",
+            "events": ["views.landed"],
+            "scopes": ["shared"],
+            "enabled": true,
+            "created_at": "2026-12-29T10:00:00Z",
+            "updated_at": "2026-12-29T10:00:00Z"
+        });
+        if let Some(secret) = secret {
+            v["secret"] = serde_json::json!(secret);
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn hook_info_deserializes_snake_case_and_carries_no_secret() {
+        let info: HookInfo = serde_json::from_str(&hook_json(None)).unwrap();
+        assert_eq!(info.name, "ci");
+        assert_eq!(info.events, vec!["views.landed".to_string()]);
+        assert_eq!(info.scopes, vec!["shared".to_string()]);
+        assert!(info.enabled);
+        assert_eq!(info.created_at.to_rfc3339(), "2026-12-29T10:00:00+00:00");
+    }
+
+    #[test]
+    fn hook_info_deserializes_camel_case() {
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-0000000000aa",
+            "name": "ci",
+            "url": "https://ci.example.test/hooks",
+            "events": ["views.landed"],
+            "scopes": ["shared"],
+            "enabled": false,
+            "createdAt": "2026-12-29T10:00:00Z",
+            "updatedAt": "2026-12-29T10:00:00Z"
+        }"#;
+        let info: HookInfo = serde_json::from_str(json).unwrap();
+        assert!(!info.enabled);
+    }
+
+    #[test]
+    fn hook_secret_info_carries_the_secret() {
+        let info: HookSecretInfo = serde_json::from_str(&hook_json(Some("abc123"))).unwrap();
+        assert_eq!(info.secret, "abc123");
+        let rotated: RotatedHookInfo = serde_json::from_str(&hook_json(Some("new456"))).unwrap();
+        assert_eq!(rotated.secret, "new456");
+    }
+
+    #[test]
+    fn hook_secret_types_redact_secret_in_debug() {
+        let info: HookSecretInfo =
+            serde_json::from_str(&hook_json(Some("super_secret_create"))).unwrap();
+        let debug = format!("{:?}", info);
+        assert!(!debug.contains("super_secret_create"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        let rotated: RotatedHookInfo =
+            serde_json::from_str(&hook_json(Some("super_secret_rotate"))).unwrap();
+        let debug = format!("{:?}", rotated);
+        assert!(!debug.contains("super_secret_rotate"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn update_hook_request_snake_and_camel() {
+        // PATCH bodies the CLI itself produces (camelCase) round-trip.
+        let req = UpdateHookRequest {
+            url: Some("https://ci2.example.test/hooks".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: UpdateHookRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.url.as_deref(), Some("https://ci2.example.test/hooks"));
+    }
+
     // -- CreateProjectRequest --
 
     #[test]
@@ -582,4 +715,135 @@ pub struct PushDelegationRequest {
 pub struct RevokeDelegationRequest {
     /// The signed `DelegationRevocation` document.
     pub revocation: serde_json::Value,
+}
+
+// ---------------------------------------------------------------------------
+// Project webhook subscriptions (`atomic hook …`)
+// ---------------------------------------------------------------------------
+
+/// A webhook subscription returned by the management API.
+///
+/// Deliberately secret-free: the signing secret is returned only by the
+/// create ([`HookSecretInfo`]) and rotate-secret ([`RotatedHookInfo`])
+/// responses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookInfo {
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// Absolute http/https destination the events are POSTed to.
+    pub url: String,
+    /// Subscribed event types (e.g. `views.landed`).
+    pub events: Vec<String>,
+    /// Subscribed view scopes (`draft`, `shared`, or both).
+    pub scopes: Vec<String>,
+    pub enabled: bool,
+    #[serde(alias = "created_at")]
+    pub created_at: DateTime<Utc>,
+    #[serde(alias = "updated_at")]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A webhook subscription together with its signing secret — the create
+/// response. The secret is shown **once**; store it securely.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookSecretInfo {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub url: String,
+    pub events: Vec<String>,
+    pub scopes: Vec<String>,
+    pub enabled: bool,
+    /// HMAC-SHA256 signing secret (hex). Not shown again — use
+    /// rotate-secret to obtain a new one.
+    pub secret: String,
+    #[serde(alias = "created_at")]
+    pub created_at: DateTime<Utc>,
+    #[serde(alias = "updated_at")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for HookSecretInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookSecretInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("scopes", &self.scopes)
+            .field("enabled", &self.enabled)
+            .field("secret", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// The rotate-secret response: the subscription with its **new** signing
+/// secret. The old secret stops being valid immediately.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotatedHookInfo {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub url: String,
+    pub events: Vec<String>,
+    pub scopes: Vec<String>,
+    pub enabled: bool,
+    /// The new HMAC-SHA256 signing secret (hex). Not shown again.
+    pub secret: String,
+    #[serde(alias = "created_at")]
+    pub created_at: DateTime<Utc>,
+    #[serde(alias = "updated_at")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for RotatedHookInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotatedHookInfo")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("scopes", &self.scopes)
+            .field("enabled", &self.enabled)
+            .field("secret", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Request body for creating a webhook subscription.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateHookRequest {
+    /// URL-safe name, unique within the project.
+    pub name: String,
+    /// Absolute `http`/`https` destination.
+    pub url: String,
+    /// Event types to subscribe to (each from the supported set).
+    pub events: Vec<String>,
+    /// View scopes to subscribe to (`draft`, `shared`, or both). `None`
+    /// lets the server apply its default (`["shared"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+/// Request body for updating a webhook subscription — every field optional;
+/// absent fields keep their current values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateHookRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }

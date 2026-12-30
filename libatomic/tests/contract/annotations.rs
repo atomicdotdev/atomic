@@ -64,6 +64,7 @@ const SANDBOX_METHODS: &[(&str, &[&str])] = &[
         "ReviewService",
         &[
             "PrepareSourceReview",
+            "FindSourceReviews",
             "OpenReview",
             "RenderReview",
             "GenerateReview",

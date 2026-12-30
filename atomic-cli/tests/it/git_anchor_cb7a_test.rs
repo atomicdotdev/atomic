@@ -365,12 +365,12 @@ fn adopt_git_flag_is_explicitly_unavailable() {
 }
 
 #[test]
-fn enable_without_signing_key_reports_an_actionable_refusal() {
+fn enable_with_no_anchor_skips_anchor_creation() {
     let fixture = Colocated::new("anchor-no-key");
     let output = atomic(
         fixture.root.path(),
         fixture.home.path(),
-        &["git", "shim", "enable"],
+        &["git", "shim", "enable", "--no-anchor"],
     );
     assert!(output.status.success(), "hook integration still succeeds");
     let text = atomic_text(&output);
@@ -378,8 +378,76 @@ fn enable_without_signing_key_reports_an_actionable_refusal() {
     assert!(text.contains("--binding-key-file"), "{text}");
     assert!(
         fixture.binding_refs().is_empty(),
-        "no Anchor without an explicit signing key"
+        "no Anchor when --no-anchor is passed"
     );
+}
+
+#[test]
+fn enable_auto_provisions_managed_signing_key_and_anchors() {
+    let fixture = Colocated::new("anchor-auto-key");
+    let output = atomic(
+        fixture.root.path(),
+        fixture.home.path(),
+        &["git", "shim", "enable", "--no-refspecs"],
+    );
+    let text = atomic_text(&output);
+    assert!(
+        output.status.success(),
+        "enable without --binding-key-file must auto-provision key and anchor:\n{text}"
+    );
+    assert!(text.contains("Created local shim signing key"), "{text}");
+    assert!(text.contains("Anchor binding"), "{text}");
+    assert_eq!(fixture.binding_refs().len(), 1);
+    let managed_key = fixture.home.path().join(".atomic/shim-binding.key");
+    assert!(managed_key.exists(), "managed signing key must be created");
+
+    // Baseline mapping is already persisted and synchronized right after enable.
+    let status = atomic_ok(
+        fixture.root.path(),
+        fixture.home.path(),
+        &["git", "shim", "status"],
+    );
+    assert!(status.contains("synchronized"), "{status}");
+    assert!(!status.contains("unpersisted"), "{status}");
+
+    // `atomic status` surfaces the concise Git shim summary line.
+    let native_status = atomic_ok(fixture.root.path(), fixture.home.path(), &["status"]);
+    assert!(
+        native_status.contains("Git shim: synchronized"),
+        "{native_status}"
+    );
+}
+
+#[test]
+fn enable_in_plain_git_repo_auto_imports_and_anchors() {
+    let root = tempfile::TempDir::new().expect("repo tempdir");
+    let home = tempfile::TempDir::new().expect("home tempdir");
+    git_ok(root.path(), &["init", "-q", "-b", "main"]);
+    git_ok(root.path(), &["config", "user.name", "Test"]);
+    git_ok(root.path(), &["config", "user.email", "test@example.com"]);
+    fs::write(root.path().join("hello.txt"), b"hello world\n").unwrap();
+    git_ok(root.path(), &["add", "hello.txt"]);
+    git_ok(root.path(), &["commit", "-qm", "initial"]);
+
+    // One command from a plain Git repo: auto-imports, installs hooks,
+    // provisions managed key, anchors, and persists the synchronized mapping.
+    let enabled = atomic(
+        root.path(),
+        home.path(),
+        &["git", "shim", "enable", "--no-refspecs"],
+    );
+    let text = atomic_text(&enabled);
+    assert!(
+        enabled.status.success(),
+        "one-command enable in plain Git repo failed:\n{text}"
+    );
+    assert!(root.path().join(".atomic").exists());
+    assert!(text.contains("Anchor binding"), "{text}");
+
+    // `sync` alias works cleanly and verify passes.
+    let synced = atomic_ok(root.path(), home.path(), &["git", "shim", "sync"]);
+    assert!(synced.contains("already matches"), "{synced}");
+    atomic_ok(root.path(), home.path(), &["git", "shim", "verify"]);
 }
 
 #[test]

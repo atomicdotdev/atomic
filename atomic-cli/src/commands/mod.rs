@@ -131,6 +131,7 @@ pub mod query;
 
 // Storage management commands (always available)
 pub mod client;
+pub mod hook;
 pub mod project;
 pub mod workspace;
 pub(crate) mod workspace_txn;
@@ -154,6 +155,7 @@ pub use diagnostics::Diagnostics;
 pub use diff::Diff;
 pub use doctor::Doctor;
 pub use git::Git;
+pub use hook::HookCmd;
 pub use identity::Identity;
 pub use init::Init;
 pub use insert::Insert;

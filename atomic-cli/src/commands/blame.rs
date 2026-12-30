@@ -17,9 +17,8 @@
 use std::collections::HashMap;
 
 use atomic_core::change::Change;
-use atomic_core::crdt::queries::iter_trunk_branches_in_file_order;
-use atomic_core::crdt::tables::{decode_branch_id, decode_trunk_id};
-use atomic_core::pristine::{CrdtTxnT, GraphTxnT, TreeTxnT, ViewTxnT};
+use atomic_core::crdt::tables::decode_trunk_id;
+use atomic_core::pristine::{CrdtTxnT, ViewTxnT};
 use atomic_core::types::{Base32, Hash};
 use atomic_repository::Repository;
 
@@ -80,22 +79,22 @@ impl Command for Blame {
             .required_capability_version(SPAN_RANGE_CAPABILITY.id())
             .map_err(|e| CliError::Repository(e.into()))?
             .is_some();
+        if span_enabled && self.path.as_bytes().contains(&b'%') {
+            return Err(CliError::InvalidArgument {
+                message: "span blame cannot safely resolve percent-bearing paths yet".into(),
+            });
+        }
+        let visibility = atomic_repository::graph_visibility_closure(&txn, &view_state)
+            .map_err(CliError::Repository)?;
+        let binding = repo
+            .projected_path_binding_for_visibility(&txn, &visibility, &self.path)
+            .map_err(CliError::Repository)?
+            .ok_or_else(|| CliError::InvalidArgument {
+                message: format!("'{}' is absent or conflicted on view '{}'", self.path, view),
+            })?;
         let mut span_handled = false;
         if span_enabled {
             use atomic_core::pristine::span_patch_storage::{SpanPatchReadTxn, SpanRenderContext};
-            if self.path.as_bytes().contains(&b'%') {
-                return Err(CliError::InvalidArgument {
-                    message: "span blame cannot safely resolve percent-bearing paths yet".into(),
-                });
-            }
-            let visibility = atomic_repository::graph_visibility_closure(&txn, &view_state)
-                .map_err(CliError::Repository)?;
-            let binding = repo
-                .projected_path_binding_for_visibility(&txn, &visibility, &self.path)
-                .map_err(CliError::Repository)?
-                .ok_or_else(|| CliError::InvalidArgument {
-                    message: format!("'{}' is absent or conflicted on view '{}'", self.path, view),
-                })?;
             if !binding.directory
                 && txn
                     .span_root(binding.inode)
@@ -166,13 +165,18 @@ impl Command for Blame {
             }
         }
 
-        // The trunk must exist and hold graph content. Binary/opaque trunks
-        // are attributed at line granularity only when the CRDT layer bound
-        // branches; otherwise the command fails explicitly rather than
-        // printing fabricated lines.
+        // The trunk must exist for this view's projected inode and hold graph
+        // content. Binary/opaque trunks are attributed at line granularity only
+        // when the CRDT layer bound branches; otherwise the command fails
+        // explicitly rather than printing fabricated lines.
         if !span_handled {
-            let trunk = txn
-                .get_trunk_by_path(&self.path)
+            if binding.directory {
+                return Err(CliError::InvalidArgument {
+                    message: format!("'{}' is a directory, not a tracked text file", self.path),
+                });
+            }
+            let trunk_key = txn
+                .get_crdt_inode_trunk(binding.inode.get())
                 .map_err(|e| CliError::Repository(e.into()))?
                 .ok_or_else(|| CliError::InvalidArgument {
                     message: format!(
@@ -180,52 +184,34 @@ impl Command for Blame {
                         path = self.path
                     ),
                 })?;
+            let trunk = decode_trunk_id(&trunk_key);
 
-            let branch_ids: Vec<atomic_core::crdt::BranchId> =
-                iter_trunk_branches_in_file_order(&txn, trunk)
-                    .map_err(|e| CliError::Repository(e.into()))?;
-            let branch_keys: Vec<[u8; 12]> = branch_ids
-                .iter()
-                .map(atomic_core::crdt::tables::encode_branch_id)
-                .collect();
+            // Liveness, file order, and each line's latest visible content
+            // range all come from a single localized fold of this view's
+            // closure; shared branch/path rows hold other views' and
+            // unrecorded state.
+            let semantic_lines = repo
+                .view_semantic_lines_in_order(&txn, &view, &visibility, trunk)
+                .map_err(CliError::Repository)?;
 
-            for branch_key in branch_keys {
-                let branch = txn
-                    .get_crdt_branch(&branch_key)
-                    .map_err(|e| CliError::Repository(e.into()))?;
-                let Some(branch) = branch else { continue };
-                if !branch.state.is_alive() {
+            for (index, semantic_line) in semantic_lines.iter().enumerate() {
+                let Some((owner, start, end)) = semantic_line.vertex else {
+                    skipped_unbound += 1;
                     continue;
+                };
+                if let std::collections::hash_map::Entry::Vacant(slot) = changes.entry(owner) {
+                    slot.insert(repo.load_change(&owner).map_err(CliError::Repository)?);
                 }
-                let Some(vertex) = txn
-                    .get_crdt_branch_vertex(&branch_key)
-                    .map_err(|e| CliError::Repository(e.into()))?
-                else {
-                    skipped_unbound += 1;
-                    continue;
-                };
-                let Some(owner) = txn
-                    .get_external(vertex.change)
-                    .map_err(|e| CliError::Repository(e.into()))?
-                else {
-                    skipped_unbound += 1;
-                    continue;
-                };
-                let change = match changes.get(&owner) {
-                    Some(change) => change.clone(),
-                    None => repo.load_change(&owner).map_err(CliError::Repository)?,
-                };
-                let start = usize::try_from(vertex.start.get()).unwrap_or(0);
-                let end = usize::try_from(vertex.end.get()).unwrap_or(0);
+                let change = &changes[&owner];
+                let start = usize::try_from(start.get()).unwrap_or(0);
+                let end = usize::try_from(end.get()).unwrap_or(0);
                 let content: Vec<u8> = if start <= end && end <= change.contents.len() {
                     change.contents[start..end].to_vec()
                 } else {
                     Vec::new()
                 };
-                changes.insert(owner, change);
-                let decoded = decode_branch_id(&branch_key);
                 lines.push(LineAttribution {
-                    line_number: decoded.branch_idx() as usize + 1,
+                    line_number: index + 1,
                     owners: vec![owner],
                     content,
                 });

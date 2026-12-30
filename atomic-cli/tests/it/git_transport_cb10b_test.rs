@@ -497,6 +497,53 @@ fn queue_remote_transfer_is_create_only_and_verified_before_publication_report()
     let _ = local_target;
 }
 
+#[test]
+fn queue_remote_transfer_succeeds_with_installed_pre_push_hook() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let publisher = temp.path().join("publisher");
+    fs::create_dir_all(&publisher).expect("publisher");
+    let key = write_key_file(temp.path(), "key.hex", 0x5c);
+
+    // Full shim-enabled repo WITH `.git/hooks/pre-push` installed by `enable`.
+    setup_native_publisher(&publisher, &home, &key);
+    assert!(
+        publisher.join(".git/hooks/pre-push").exists(),
+        "shim enable must have installed the pre-push hook"
+    );
+
+    let remote_dir = temp.path().join("origin.git");
+    make_remote_and_fetch_refspecs(&publisher, &remote_dir, "origin");
+
+    // `binding queue --remote origin` holds the redb lock across transfer;
+    // it must not deadlock on `.git/hooks/pre-push`.
+    let first = atomic(
+        &publisher,
+        &home,
+        &["git", "shim", "binding", "queue", "--remote", "origin"],
+    );
+    assert_success(&first, "queue --remote with installed pre-push hook");
+    assert!(
+        output_text(&first).contains("Verified"),
+        "expected verified remote publication: {}",
+        output_text(&first)
+    );
+
+    // Repeat is idempotent and also succeeds without lock contention.
+    let second = atomic(
+        &publisher,
+        &home,
+        &["git", "shim", "binding", "queue", "--remote", "origin"],
+    );
+    assert_success(&second, "idempotent retry with installed pre-push hook");
+    assert!(
+        output_text(&second).contains("Verified"),
+        "expected verified idempotent retry: {}",
+        output_text(&second)
+    );
+}
+
 // ── AC-1: remote expected-old leases on mapped-ref pushes ───────────────
 
 #[test]

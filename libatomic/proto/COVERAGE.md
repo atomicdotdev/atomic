@@ -23,7 +23,7 @@ completion engine are load-bearing surfaces.
 
 ---
 
-## 1. Method inventory (119 RPCs / 17 services, contract revision 3)
+## 1. Method inventory (114 RPCs / 16 services, contract revision 3)
 
 | Service | RPCs | Scopes |
 |---|---|---|
@@ -40,8 +40,7 @@ completion engine are load-bearing surfaces.
 | SyncService | PushChanges, PullChanges, ListRemotes, ManageRemotes, BindRemoteProject, PreviewSyncIdentity | all LOCAL |
 | GitInteropService | ImportFromGit, PreviewGitImport, PushToGit | LOCAL |
 | TriageService | ListTriageCandidates | BOTH |
-| InsightsService | GetUsageInsights, ListIntentInsights, GetIntentInsights, ListOutcomeInsights, GetOverviewInsights | all BOTH |
-| ReviewService | GenerateReview, RenderReview, PrepareSourceReview, GetReview, InspectReviews | BOTH |
+| ReviewService | GenerateReview, RenderReview, PrepareSourceReview, FindSourceReviews, GetReview, InspectReviews | BOTH |
 | ReviewService | OpenReview, ApproveReview, CancelReviewJob | LOCAL |
 | MaintenanceService | Repair, CheckRepository, ReindexWorkspace, CompactDatabase | LOCAL, BOTH, LOCAL, LOCAL |
 | ReactorService | Publish, PublishStream, Subscribe, Replay, CheckpointConsumer | all BOTH (contract draft) |
@@ -166,8 +165,9 @@ daemon, never the write queue.
 | `triage candidates` | read-only | TriageService.ListTriageCandidates |
 | `review` / `triage review` migration alias | read-only | ReviewService.GenerateReview |
 | `review --html` / text projections | read-only | ReviewService.RenderReview |
-| `review publish --source ID --dry-run` | read-only | ReviewService.PrepareSourceReview |
-| `review publish --source ID` | local workspace mutation | PrepareSourceReview then OpenReview (exact pinned subject) |
+| `review publish --source ID [--fresh] --dry-run` | read-only | ReviewService.PrepareSourceReview |
+| find retained reviews for source/change | read-only | ReviewService.FindSourceReviews |
+| `review publish --source ID [--fresh]` | local workspace mutation | PrepareSourceReview then OpenReview (exact pinned subject) |
 | read generated review | read-only | ReviewService.GetReview |
 | `review publish REVIEW --approve` | explicit local signing/workspace mutation | ReviewService.ApproveReview (confirmation and exact review revision) |
 | `review publish inspect` | read-only | ReviewService.InspectReviews |

@@ -42,7 +42,7 @@ mod disable;
 mod enable;
 pub(crate) mod explain;
 mod hooks;
-mod identity;
+pub(crate) mod identity;
 mod lifecycle;
 mod provenance_rpc;
 mod publication;

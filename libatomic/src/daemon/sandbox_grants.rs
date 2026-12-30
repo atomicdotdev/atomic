@@ -104,6 +104,7 @@ pub const SANDBOX_METHODS: &[(&str, &str)] = &[
     ("AttestationService", "ListAttestations"),
     ("KnowledgeService", "QueryGraph"),
     ("ReviewService", "PrepareSourceReview"),
+    ("ReviewService", "FindSourceReviews"),
     ("ReviewService", "OpenReview"),
     ("ReviewService", "RenderReview"),
     ("ReviewService", "GenerateReview"),

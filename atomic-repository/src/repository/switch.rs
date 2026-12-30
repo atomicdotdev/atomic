@@ -604,7 +604,11 @@ impl Repository {
                 GraphVisibilityClosure::try_from_membership_lenient(&txn, &new_membership)
                     .map_err(|e| RepositoryError::Database(e.to_string()))?;
             let old_projection = self.project_tree_for_visibility(&txn, &old_visibility)?;
-            let new_projection = self.project_tree_for_visibility(&txn, &new_visibility)?;
+            let new_projection = if old_visibility == new_visibility {
+                old_projection.clone()
+            } else {
+                self.project_tree_for_visibility(&txn, &new_visibility)?
+            };
             let mut old_files = HashSet::new();
             let mut old_directories = HashSet::new();
             for (path, item) in old_projection.present {
@@ -714,12 +718,8 @@ impl Repository {
             );
         }
         let phase_start = std::time::Instant::now();
-        self.validate_materialization_with_visibility(
-            working_copy,
-            None,
-            new_visibility.clone(),
-            new_view_id,
-        )?;
+        let prepared_mat =
+            self.prepare_switch_materialization(working_copy, new_visibility.clone(), new_view_id)?;
         if trace_switch {
             eprintln!(
                 "[switch timing] preflight_render elapsed={:?}",
@@ -865,16 +865,43 @@ impl Repository {
             );
         }
         let phase_start = std::time::Instant::now();
-        self.for_each_switch_target_file(&files_to_write, view, |path, bytes| {
-            let target = EffectTarget::FilesystemPath {
-                path: path.to_string(),
+        // Index already-planned FilesystemPath effects by path in O(E) instead
+        // of scanning `effects` linearly per file, and observe remaining
+        // on-disk files in parallel with rayon while reusing `prepared_mat`.
+        let mut planned_state: HashMap<String, EffectValue> = HashMap::with_capacity(effects.len());
+        for effect in &effects {
+            if let EffectTarget::FilesystemPath { path } = &effect.target {
+                planned_state.insert(path.clone(), effect.expected_new.clone());
+            }
+        }
+        let uncached_disk_paths: Vec<&String> = files_to_write
+            .iter()
+            .filter(|path| !planned_state.contains_key(*path))
+            .collect();
+        let observed_disk: HashMap<String, EffectValue> = {
+            use rayon::prelude::*;
+            uncached_disk_paths
+                .par_iter()
+                .map(|path| -> Result<(String, EffectValue), RepositoryError> {
+                    let target = EffectTarget::FilesystemPath {
+                        path: (*path).clone(),
+                    };
+                    let val = self.observe_filesystem_effect(working_copy, &target)?;
+                    Ok(((*path).clone(), val))
+                })
+                .collect::<Result<HashMap<_, _>, _>>()?
+        };
+        let mut planned_file_writes: HashSet<String> = HashSet::new();
+        for path in &files_to_write {
+            let target = EffectTarget::FilesystemPath { path: path.clone() };
+            let mut expected_old = match planned_state.get(path) {
+                Some(val) => val.clone(),
+                None => observed_disk.get(path).cloned().ok_or_else(|| {
+                    RepositoryError::InvalidOperation {
+                        message: format!("missing disk observation for switch target '{path}'"),
+                    }
+                })?,
             };
-            let mut expected_old = effects
-                .iter()
-                .rev()
-                .find(|effect| effect.target == target)
-                .map(|effect| effect.expected_new.clone())
-                .unwrap_or(self.observe_filesystem_effect(working_copy, &target)?);
             if matches!(
                 &expected_old,
                 EffectValue::File(state) if state.kind == FileKind::Directory
@@ -885,13 +912,19 @@ impl Repository {
                     expected_old,
                     expected_new: EffectValue::Absent,
                 });
+                planned_state.insert(path.clone(), EffectValue::Absent);
                 expected_old = EffectValue::Absent;
             }
-            let bytes = bytes.ok_or_else(|| RepositoryError::InvalidOperation {
-                message: format!(
-                    "target view '{view}' projects '{path}' as a file without materialized content"
-                ),
-            })?;
+            let content_hash =
+                prepared_mat
+                    .file_hashes
+                    .get(path)
+                    .copied()
+                    .ok_or_else(|| RepositoryError::InvalidOperation {
+                        message: format!(
+                            "target view '{view}' projects '{path}' as a file without materialized content"
+                        ),
+                    })?;
             let materialization = new_file_materialization
                 .get(path)
                 .copied()
@@ -913,9 +946,11 @@ impl Repository {
             let expected_new = EffectValue::File(FileState {
                 kind,
                 mode,
-                content: Hash::of(&bytes),
+                content: content_hash,
             });
             if expected_old != expected_new {
+                planned_state.insert(path.clone(), expected_new.clone());
+                planned_file_writes.insert(path.clone());
                 effects.push(EffectPlan {
                     ordinal: effects.len() as u32,
                     target,
@@ -923,8 +958,7 @@ impl Repository {
                     expected_new,
                 });
             }
-            Ok(())
-        })?;
+        }
 
         if trace_switch {
             eprintln!(
@@ -1079,14 +1113,13 @@ impl Repository {
 
         // ── Phase 4: Materialize the new view's tracked files from graph ─
         //
-        // Run a complete target materialization. Scoped FILE_INDEX entries let
-        // unchanged files skip writes while still proving the whole desired view
-        // was output successfully before its materialized state is recorded.
-        let result = self.materialize_parallel_with_visibility_journaled(
+        // Reuse the validated parallel render prepared in Phase 0 so switching
+        // never re-renders all tracked files a third time.
+        let result = self.execute_prepared_switch_materialization(
             working_copy,
-            None,
-            new_visibility.clone(),
             new_view_id,
+            prepared_mat,
+            &planned_file_writes,
             &mut filesystem_executor,
         )?;
         filesystem_executor.complete_remaining(view)?;

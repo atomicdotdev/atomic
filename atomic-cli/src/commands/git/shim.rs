@@ -14,9 +14,9 @@ use atomic_repository::repository::observability::{
 };
 use atomic_repository::{
     compare_project_to_worktree, compare_project_to_worktree_with_index, graph_visibility_closure,
-    observe_git_index, observe_worktree, verify_prospective_equivalence, GitAttributesFilter,
-    GitObjectKind, InsertOptions, ProjectTree, Repository, RepositoryError, StatusOptions,
-    WorkspaceTxnMode,
+    observe_git_index, observe_worktree_tracked, verify_prospective_equivalence,
+    GitAttributesFilter, GitObjectKind, InsertOptions, ProjectTree, Repository, RepositoryError,
+    StatusOptions, WorkspaceTxnMode,
 };
 use clap::{Parser, Subcommand};
 use git2::{
@@ -363,9 +363,12 @@ pub(crate) fn journal_and_create_branch_cas_with_mapping(
     Ok(())
 }
 
-/// Reconcile and verify a clean, attached Git checkout against Atomic.
+/// Connect a Git checkout to Atomic so Git and Atomic stay verified and in sync.
 #[derive(Parser, Debug, Default)]
-#[command(name = "shim")]
+#[command(
+    name = "shim",
+    after_help = "Daily workflow:\n  atomic git shim enable      Connect this Git checkout to Atomic (imports if needed)\n  atomic git shim status      See whether Git and Atomic are in sync\n  atomic git shim sync        Sync Git HEAD and the current Atomic view (alias: reconcile)\n  atomic git shim switch      Switch Git and Atomic together to a view\n  atomic git shim branch      Create or update a local Git branch for a Draft view\n  atomic git shim disable     Turn off the Git shim and uninstall hooks"
+)]
 pub struct Shim {
     #[command(subcommand)]
     pub command: ShimCommand,
@@ -373,112 +376,116 @@ pub struct Shim {
 
 #[derive(Subcommand, Debug, Default)]
 pub enum ShimCommand {
-    /// Incrementally import Git HEAD, verify it, and record shim metadata.
-    #[default]
-    Reconcile,
-    /// Read-only comparison of Git HEAD and the current Atomic view.
-    Verify,
-    /// Switch Git and Atomic together to an existing view.
-    Switch { view: String },
-    /// Report per-view ref-mapping reconciliation status (CB-10A).
+    /// Enable the Git shim, install advisory hooks, and anchor the baseline.
     ///
-    /// Read-only: it observes the persisted mapping, the mapped ref tip and
-    /// the Atomic state, and reports Synchronized/GitAhead/AtomicAhead/
-    /// Diverged/Unrepresentable with explicit remediation. It never
-    /// materializes or moves anything.
-    Status,
-    /// Explicitly publish a Draft view to a Git branch (RFC §8.1).
-    ///
-    /// Publication is never implicit: this journals the branch creation at
-    /// the draft's projection commit as an expected-old ref operation and
-    /// records the branch-backed mapping. The view stays a Draft in Atomic;
-    /// the mapping's local ref becomes `refs/heads/<branch>`.
-    Publish {
-        /// The Draft view to publish.
-        view: String,
-        /// The branch to publish it on.
-        #[arg(long)]
-        branch: String,
-    },
-    /// Enable the advisory Git checkout event shim and anchor shim state.
-    ///
-    /// With `--mirror-ignores`, `.atomicignore` patterns that are not already
-    /// represented in Git ignore sources are mirrored into a managed
-    /// `.git/info/exclude` block. This is explicit consent (RFC §9.4);
-    /// without it, status reports an ignore-policy divergence instead.
-    ///
-    /// CB-10B transport (RFC §8.6): when a remote is configured (`--remote`,
-    /// default `origin`), enable adds the explicit
-    /// `+refs/atomic/bindings/*` and `+refs/atomic/views/*` fetch refspecs so
-    /// binding refs transfer with every fetch. A missing remote is reported
-    /// as a notice, not an error — refspecs need a configured remote.
-    ///
-    /// CB-7A anchoring (RFC §7): after the hook integration is installed,
-    /// enable proves complete repository/index/worktree equivalence and only
-    /// then creates the signed Anchor binding and the verified working-copy
-    /// checkpoint. Mismatches report a typed refusal offering
-    /// `--adopt-atomic`; unbound adoption and `--adopt-git` remain
-    /// gated (CB-9B/9C).
+    /// Configures Git hooks, adds fetch refspecs for Atomic bindings/views on
+    /// `--remote` (unless `--no-refspecs` is passed), verifies that Git and
+    /// Atomic match, and writes a signed Anchor binding plus checkpoint.
     Enable {
-        /// Consent to mirroring .atomicignore into .git/info/exclude.
+        /// Mirror .atomicignore entries into .git/info/exclude.
         #[arg(long)]
         mirror_ignores: bool,
-        /// Explicit remediation: project the current Atomic state onto Git
-        /// HEAD through the safe Atomic-origin path before anchoring. Refuses
-        /// dirty worktrees; never silently merges.
+        /// Project the current Atomic view onto Git HEAD before anchoring.
         #[arg(long)]
         adopt_atomic: bool,
-        /// Explicitly unavailable until Phase 9 foreign synthesis (CB-9B/9C).
+        /// Unavailable: foreign Git adoption is not yet implemented.
         #[arg(long)]
         adopt_git: bool,
-        /// File holding the hex-encoded 32-byte Ed25519 secret key that signs
-        /// the Anchor binding. Without it the Anchor cannot be created.
+        /// Path to a hex-encoded 32-byte Ed25519 secret key file used to sign
+        /// the Anchor binding. If omitted, uses (or creates) a local key at
+        /// `<config-dir>/shim-binding.key`.
         #[arg(long)]
         binding_key_file: Option<PathBuf>,
-        /// Attach the bounded `changes.pack` fallback to the Anchor's
-        /// binding tree (RFC §8.6, CB-10B): the hash-verified V3 change
-        /// files of the effective closure, for receivers that cannot reach
-        /// an Atomic remote. Private sidecars and unhashed bodies never
-        /// enter the pack; assembly refuses them closed.
+        /// Skip creating a signed Anchor binding (install hooks and opt in only).
+        #[arg(long)]
+        no_anchor: bool,
+        /// Attach a hash-verified changes.pack fallback to the Anchor binding
+        /// for receivers without an Atomic remote.
         #[arg(long)]
         with_changes_pack: bool,
-        /// Remote to configure the RFC §8.6 fetch refspecs on.
+        /// Git remote to configure binding/view fetch refspecs on.
         #[arg(long, default_value = "origin")]
         remote: String,
-        /// Skip the RFC §8.6 fetch-refspec configuration (local-only repos).
+        /// Skip fetch-refspec configuration (for local-only repositories).
         #[arg(long)]
         no_refspecs: bool,
     },
-    /// Mirror .atomicignore into the managed .git/info/exclude block
-    /// (explicit consent).
-    MirrorIgnores,
-    /// Roll the shim back: record `[git.shim] enabled = false` in the
-    /// repository configuration (review R4: the tested rollback path).
+    /// Show sync status for each mapped Git branch and Atomic view.
     ///
-    /// The advisory dispatchers installed by `enable` remain on disk —
-    /// they are advisory evidence hooks, not the guarantee (RFC §10.3) —
-    /// and the automatic telemetry sink stops writing once consent is
-    /// withdrawn. Run `atomic git shim enable` again to re-record the
-    /// opt-in.
-    Disable,
-    /// Sign, publish, and verify immutable Git state bindings.
-    Binding {
-        #[command(subcommand)]
-        command: super::binding::BindingCommand,
+    /// Read-only: checks whether each view is synchronized, git-ahead,
+    /// atomic-ahead, or diverged, and prints the next command if action is
+    /// needed.
+    Status,
+    /// Sync Git HEAD and the current Atomic view (import Git commits or export Atomic changes).
+    #[default]
+    #[command(alias = "sync")]
+    Reconcile,
+    /// Switch Git and Atomic together to an existing mapped view.
+    Switch { view: String },
+    /// Create or update a local Git branch for a Draft view.
+    ///
+    /// Local-only (never pushes to a remote): creates or fast-forwards the
+    /// named Git branch at the draft's verified projection commit while
+    /// keeping the view as a Draft in Atomic. Defaults to the current view
+    /// when `--view` is omitted, and reuses the draft's existing Git branch
+    /// when `<NAME>` is omitted.
+    Branch {
+        /// Local Git branch name to create or update (defaults to this view's
+        /// existing published Git branch).
+        name: Option<String>,
+        /// Draft view to branch (defaults to the current view).
+        #[arg(long)]
+        view: Option<String>,
     },
-    /// Review squash/rewrite candidates with their evidence and identity
-    /// limits (CB-9B).
-    ///
-    /// Lists imported squash interpretations, rewrite candidates, merge
-    /// resolutions, and empty-commit interpretations recorded by the
-    /// importer, together with the hook evidence that links them to Git
-    /// operations. Evidence never establishes identity by itself: the
-    /// output states exactly what each evidence class can and cannot prove
-    /// (RFC §5.4).
+    /// Compatibility alias for `atomic git shim branch`.
+    #[command(hide = true)]
+    Publish {
+        /// Draft view to branch (defaults to the current view).
+        view: Option<String>,
+        /// Local Git branch name to create or update.
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Turn off the Git shim and remove Atomic-owned Git hooks.
+    Disable,
+    /// Run a read-only multi-layer check confirming Git HEAD, index, worktree, and Atomic match.
+    Verify,
+    /// Inspect imported merge, squash, and rewrite candidates with their evidence limits.
     Review {
         /// Restrict the review to one view's imported history.
         #[arg(long)]
         view: Option<String>,
+    },
+    /// Sign, verify, fetch, resurrect, and queue immutable Git state bindings.
+    Binding {
+        #[command(subcommand)]
+        command: super::binding::BindingCommand,
+    },
+    /// Server/CI receiving-side verifier for protected Git ref updates.
+    ///
+    /// Reads `<old> <new> <ref>` lines on stdin and fails closed unless every
+    /// protected update is a verified projection carrying trusted evidence.
+    VerifyReceive {
+        /// Ref prefixes to exempt from verification (everything else fails closed).
+        #[arg(long = "unprotected")]
+        unprotected: Vec<String>,
+    },
+    /// Watch Git metadata and reconcile reactively in the background (optional).
+    Watch {
+        /// Run one reactive pass and exit.
+        #[arg(long)]
+        once: bool,
+        /// Metadata polling interval in milliseconds.
+        #[arg(long, default_value_t = super::watch::DEFAULT_POLL_INTERVAL_MS)]
+        poll_ms: u64,
+    },
+    /// Mirror .atomicignore patterns into the managed .git/info/exclude block.
+    MirrorIgnores,
+    /// Cut over a legacy shadow-sync repository to the colocated Git shim.
+    Cutover {
+        /// Roll back the most recent verified cutover.
+        #[arg(long)]
+        rollback: bool,
     },
     /// Internal callback used only by the Atomic-owned post-checkout dispatcher.
     #[command(hide = true)]
@@ -487,48 +494,21 @@ pub enum ShimCommand {
         new_head: String,
         checkout_flag: String,
     },
-    /// Internal callback used only by the Atomic-owned post-rewrite
-    /// dispatcher: journals rewrite evidence (operation linkage only).
+    /// Internal callback used only by the Atomic-owned post-rewrite dispatcher.
     #[command(hide = true)]
     HookPostRewrite,
-    /// Internal callback used only by the Atomic-owned pre-commit dispatcher
-    /// (CB-12A): writes one authenticated commit-time capture per active
-    /// managed agent session. Advisory evidence only — it never blocks a
-    /// commit, and the RFC §19 Q2 inseparable-commit policy stays undecided.
+    /// Internal callback used only by the Atomic-owned pre-commit dispatcher.
     #[command(hide = true)]
     HookPreCommit,
-    /// Internal callback used only by the Atomic-owned reference-transaction
-    /// dispatcher: journals ref movement evidence only. Git passes the
-    /// transaction state as `argv[1]` (review blocker 5) and the
-    /// `<old> <new> <ref>` lines on stdin.
+    /// Internal callback used only by the Atomic-owned reference-transaction dispatcher.
     #[command(hide = true)]
     HookReferenceTransaction {
         /// Git's transaction state (committed|prepared|aborted).
         state: String,
     },
-    /// Local advisory pre-push verification (CB-12B, RFC §10.4/§11.1).
-    ///
-    /// Runs the same trusted provenance gate the publication boundaries run
-    /// and reports honestly: a local pass proves nothing about the remote,
-    /// and a local refusal blocks only this machine's push. Never starts a
-    /// nested push and performs no writes. Git invokes this with
-    /// `<local-ref> <local-oid> <remote-ref> <remote-oid>` lines on stdin.
+    /// Internal callback used only by the Atomic-owned pre-push dispatcher.
     #[command(hide = true)]
     HookPrePush,
-    /// Trusted receiving-side verifier (CB-12B, RFC §10.4/§12.10).
-    ///
-    /// Deploy on an Atomic-controlled remote, as a server pre-receive/update
-    /// hook, or behind a required CI status check. Reads Git's
-    /// `<old> <new> <ref>` ref-update lines on stdin and refuses protected
-    /// updates whose ingested state carries managed-session changes with
-    /// missing, tampered, untrusted, or incomplete evidence. Everything is
-    /// protected unless explicitly exempted via `--unprotected`.
-    VerifyReceive {
-        /// Ref prefixes to exempt from managed-provenance verification
-        /// (explicit deployment choice; everything else fails closed).
-        #[arg(long = "unprotected")]
-        unprotected: Vec<String>,
-    },
     /// Internal worker for one immutable deferred-observation request.
     #[command(hide = true)]
     ObserveDeferred {
@@ -536,43 +516,6 @@ pub enum ShimCommand {
         root: PathBuf,
         #[arg(long)]
         request: PathBuf,
-    },
-    /// Watch Git metadata and reconcile reactively (CB-13D, optional).
-    ///
-    /// The metadata-only shim watch daemon: an accelerator, never the
-    /// guarantee. It treats Git metadata differences as wake-up hints,
-    /// waits for at least 250 ms of silence with no Git index/ref locks
-    /// and no sequence operations, then runs the shared workspace
-    /// transaction path under a metadata-only budget — it never
-    /// materializes files and never moves Git refs; export-classified
-    /// runs are refused with a notice instead. Opt-in only via
-    /// `[git.shim] enabled = true` plus `[git.shim.watch] enabled`.
-    Watch {
-        /// Run exactly one reactive pass and exit (test/equivalence mode).
-        #[arg(long)]
-        once: bool,
-        /// Metadata re-observation interval in milliseconds.
-        #[arg(long, default_value_t = super::watch::DEFAULT_POLL_INTERVAL_MS)]
-        poll_ms: u64,
-    },
-    /// Cut the repository over to the colocated shim (CB-13B).
-    ///
-    /// The cutover is the exclusive enablement-state transition that ends
-    /// the two-writer window: it journals a `Cutover` metadata operation
-    /// and moves the `required-capability/git-bridge-cutover` row from
-    /// absent to the fenced version, after which the legacy shadow writer
-    /// refuses and the colocated shim owns writes. Requires the explicit
-    /// opt-in (`atomic git shim enable`) and full migration readiness;
-    /// hook, remote and unsupported surfaces are reported and refuse —
-    /// nothing is migrated partially.
-    ///
-    /// With `--rollback`, the most recent verified cutover is rolled back
-    /// through the journal's typed inverse: the shared repository head
-    /// must still denote the cutover, and newer format fences are kept.
-    Cutover {
-        /// Roll the verified cutover back (shared-head gated).
-        #[arg(long)]
-        rollback: bool,
     },
 }
 
@@ -587,70 +530,108 @@ impl Command for Shim {
             }
             ShimCommand::Switch { view } => switch(view),
             ShimCommand::Status => super::ref_mapping::run_status(),
-            ShimCommand::Publish { view, branch } => super::ref_mapping::run_publish(view, branch),
+            ShimCommand::Branch { name, view } => {
+                super::ref_mapping::run_publish(view.as_deref(), name.as_deref())
+            }
+            ShimCommand::Publish { view, branch } => {
+                super::ref_mapping::run_publish(view.as_deref(), branch.as_deref())
+            }
             ShimCommand::Enable {
                 mirror_ignores,
                 adopt_atomic,
                 adopt_git,
                 binding_key_file,
+                no_anchor,
                 with_changes_pack,
                 remote,
                 no_refspecs,
             } => {
-                let root = find_repository_root()?;
                 // The explicitly unavailable flag refuses before any mutation.
                 if *adopt_git {
                     return Err(anchor::adopt_git_refusal());
                 }
+                let root = match find_repository_root() {
+                    Ok(root) => root,
+                    Err(find_err) => {
+                        let cwd = std::env::current_dir().map_err(CliError::Io)?;
+                        let Ok(git) = GitRepository::discover(&cwd) else {
+                            return Err(find_err);
+                        };
+                        let Some(workdir) = git.workdir() else {
+                            return Err(git_error(
+                                "cannot enable the Git shim in a bare Git repository",
+                            ));
+                        };
+                        if git.head().is_err() {
+                            return Err(git_error(
+                                "Git HEAD is unborn (no commits yet); create the first Git commit \
+                                 before running 'atomic git shim enable'",
+                            ));
+                        }
+                        print_info(&format!(
+                            "No Atomic repository found in {}; importing Git history first...",
+                            workdir.display()
+                        ));
+                        super::import::Import::default().run()?;
+                        find_repository_root()?
+                    }
+                };
                 hooks::enable_shim(&root, *mirror_ignores)?;
-                // Review R4: the explicit CLI enable IS the consent, so it
-                // is recorded where it is consumed. The repository
-                // configuration now records `[git.shim] enabled = true`;
-                // `git shim disable` rolls it back.
                 if record_shim_opt_in(&root, true)? {
                     print_info(
-                        "Recorded explicit shim opt-in in the repository configuration ([git.shim] enabled = true).",
+                        "Enabled Git shim in .atomic/config.toml ([git.shim] enabled = true).",
                     );
                 }
-                // Report the default-enablement gate honestly (review R4:
-                // the helper gains a real consumer). Explicit opt-in is
-                // experimental consent, never default-rollout approval.
-                match shim_config(&root)?.git.shim.default_enablement() {
-                    Ok(()) => print_info(
-                        "All rollout gates are measured and passed; default (automatic) enablement still requires recorded owner approval of the thresholds.",
-                    ),
-                    Err(refusal) => print_info(&format!(
-                        "Default (automatic) enablement remains refused: {refusal}"
-                    )),
+                enroll_local_signing_identities_in_trust(&root)?;
+                if let Err(refusal) = shim_config(&root)?.git.shim.default_enablement() {
+                    tracing::debug!(%refusal, "default automatic shim enablement remains gated");
                 }
                 if *mirror_ignores {
                     hooks::mirror_ignores_with_consent(&root)?;
                 }
-                // CB-10B (RFC §8.6): explicit fetch refspecs on enable, before
-                // the anchor phase. A missing remote is a notice, not an
-                // error — binding refs need a configured remote to transfer.
                 if !*no_refspecs {
                     let git = open_git(&root)?;
                     match super::transport::configure_fetch_refspecs(&git, remote) {
-                        Ok(0) => print_info(&format!(
-                            "Fetch refspecs for refs/atomic/bindings/* and refs/atomic/views/* already configured on '{remote}'."
-                        )),
+                        Ok(0) => {}
                         Ok(added) => print_success(&format!(
-                            "Configured {added} explicit fetch refspec(s) on '{remote}' for refs/atomic/bindings/* and refs/atomic/views/* (RFC §8.6)."
+                            "Configured {added} fetch refspec(s) on '{remote}' for refs/atomic/bindings/* and refs/atomic/views/*."
                         )),
-                        Err(error) => print_warning(&format!(
-                            "fetch refspecs not configured: {error}; binding refs will not \
-                             transfer with fetch until 'atomic git shim enable --remote <name>' \
-                             succeeds"
-                        )),
+                        Err(error) => {
+                            if git.find_remote(remote).is_err() {
+                                print_warning(&format!(
+                                    "fetch refspecs not configured (no Git remote '{remote}' found); \
+                                     run 'atomic git shim enable --remote <name>' after adding a remote"
+                                ));
+                            } else {
+                                print_warning(&format!(
+                                    "fetch refspecs not configured: {error}; binding refs will not \
+                                     transfer with fetch until 'atomic git shim enable --remote <name>' \
+                                     succeeds"
+                                ));
+                            }
+                        }
                     }
                 }
+                let resolved_key_file = if *no_anchor {
+                    None
+                } else if let Some(explicit) = binding_key_file {
+                    Some(explicit.clone())
+                } else {
+                    let (path, created) = super::binding::ensure_managed_binding_key()?;
+                    if created {
+                        print_info(&format!(
+                            "Created local shim signing key at {}",
+                            path.display()
+                        ));
+                    }
+                    Some(path)
+                };
                 anchor::run_enable_anchor(
                     &root,
                     &anchor::EnableAnchorOptions {
                         adopt_atomic: *adopt_atomic,
                         adopt_git: *adopt_git,
-                        binding_key_file: binding_key_file.clone(),
+                        binding_key_file: resolved_key_file,
                         with_changes_pack: *with_changes_pack,
                     },
                 )
@@ -771,15 +752,111 @@ fn hook_root(hook_name: &str) -> CliResult<Option<PathBuf>> {
     find_repository_root().map(Some)
 }
 
+/// Journal an expected-old fast-forward branch update together with its
+/// durable mapping intent, verifying under Git's reference lock that
+/// `target_ref` is still a direct reference at `expected_old_oid`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn journal_and_update_branch_cas_with_mapping(
+    repo: &Repository,
+    working_copy: WorkingCopyId,
+    git: &GitRepository,
+    target_ref: &str,
+    expected_old_oid: Oid,
+    commit: Oid,
+    message: &str,
+    mapping_intent: atomic_core::operation::MetadataTransition,
+) -> CliResult<()> {
+    let observed_old = git
+        .find_reference(target_ref)
+        .ok()
+        .and_then(|reference| reference.target())
+        .and_then(canonical_ref_target);
+    let expected_old = GitRefTarget::Direct(
+        GitObjectId::new(GitHashAlgorithm::Sha1, expected_old_oid.as_bytes().to_vec())
+            .map_err(|error| git_error(error.to_string()))?,
+    );
+    if observed_old.as_ref() != Some(&expected_old) {
+        return Err(git_error(format!(
+            "refusing to update '{target_ref}': expected {expected_old_oid}, observed {observed_old:?}"
+        )));
+    }
+    let intended_new = GitRefTarget::Direct(
+        GitObjectId::new(GitHashAlgorithm::Sha1, commit.as_bytes().to_vec())
+            .map_err(|error| git_error(error.to_string()))?,
+    );
+    let evidence = atomic_core::Hash::of(
+        format!("atomic:bridge-ref-update:v1\0{target_ref}\0{expected_old_oid}\0{commit}")
+            .as_bytes(),
+    );
+    let prepared = repo
+        .prepare_shim_git_ref_write_with_metadata(
+            working_copy,
+            target_ref,
+            Some(expected_old),
+            intended_new,
+            evidence,
+            vec![mapping_intent],
+        )
+        .map_err(|error| {
+            git_error(format!(
+                "cannot journal '{target_ref}' (with its mapping intent) before updating: {error}"
+            ))
+        })?;
+
+    let mut transaction = git
+        .transaction()
+        .map_err(|error| git_error(format!("cannot start a Git reference transaction: {error}")))?;
+    transaction.lock_ref(target_ref).map_err(|error| {
+        git_error(format!(
+            "cannot lock '{target_ref}' for the transaction: {error}"
+        ))
+    })?;
+    let locked_tip = git
+        .find_reference(target_ref)
+        .ok()
+        .and_then(|reference| reference.target());
+    if locked_tip != Some(expected_old_oid) {
+        return Err(git_error(format!(
+            "refusing to update '{target_ref}': it moved while the publication transaction was \
+             being journaled (expected {expected_old_oid}, found {locked_tip:?}); nothing was written"
+        )));
+    }
+    transaction
+        .set_target(target_ref, commit, None, message)
+        .map_err(|error| {
+            git_error(format!(
+                "cannot stage '{target_ref}' in the transaction: {error}"
+            ))
+        })?;
+    transaction.commit().map_err(|error| {
+        git_error(format!(
+            "cannot commit the '{target_ref}' transaction: {error}"
+        ))
+    })?;
+
+    let observed_after = git
+        .find_reference(target_ref)
+        .ok()
+        .and_then(|reference| reference.target())
+        .and_then(canonical_ref_target);
+    repo.record_shim_git_ref_receipt(&prepared, observed_after.clone())
+        .map_err(|error| git_error(error.to_string()))?;
+    repo.complete_shim_git_write_with_metadata(prepared, observed_after)
+        .map_err(|error| git_error(error.to_string()))?;
+    Ok(())
+}
+
+/// Reconcile and verify a clean Git checkout against Atomic for `root`.
+pub(crate) fn reconcile_at(root: &Path) -> CliResult<()> {
+    linked_worktree::refuse_shim_command(root)?;
+    bracket_bridge_transaction(watcher_config(root), "shim-reconcile", || {
+        reconcile_transaction_budgeted(root, ReconcileEffectBudget::Command, None)
+    })
+}
+
 fn reconcile() -> CliResult<()> {
     let root = find_repository_root()?;
-    linked_worktree::refuse_shim_command(&root)?;
-    // The transaction brackets the FileWatcher with atomic-bridge enter/leave,
-    // including failure cleanup; shim-originated writes inside the span are
-    // self-suppressed so they never feed back into reconciliation.
-    bracket_bridge_transaction(watcher_config(&root), "shim-reconcile", || {
-        reconcile_transaction_budgeted(&root, ReconcileEffectBudget::Command, None)
-    })
+    reconcile_at(&root)
 }
 
 /// Load the repository configuration for `root` (review R4: the shim
@@ -805,6 +882,68 @@ fn record_shim_opt_in(root: &Path, enabled: bool) -> CliResult<bool> {
     let repo = Repository::open(root).map_err(CliError::from)?;
     repo.set_shim_consent(enabled, Some(observed))
         .map_err(CliError::from)
+}
+
+/// Enroll the host's active local Atomic signing identity DID(s) (selected
+/// agent identity and/or default identity) into `[git.trust] signers` during
+/// explicit `atomic git shim enable`. Never re-trusts a revoked signer, and
+/// never creates an identity store if none exists yet.
+fn enroll_local_signing_identities_in_trust(root: &Path) -> CliResult<()> {
+    let Ok(store) = atomic_identity::IdentityStore::open_default_existing() else {
+        print_info(
+            "No default Atomic signing identity found; run 'atomic identity new --set-default <name>' before pushing agent sessions.",
+        );
+        return Ok(());
+    };
+    let mut candidate_dids: Vec<(String, String)> = Vec::new();
+    if let Some((agent_name, _source)) =
+        crate::commands::agent::identity::resolve_effective_agent_identity()
+    {
+        if let Ok(identity) = store.load_by_name(&agent_name) {
+            let did = atomic_canonical::did::did_for_public_key(&identity.public_key);
+            candidate_dids.push((identity.name.clone(), did));
+        }
+    }
+    if let Ok(Some(default_identity)) = store.get_default() {
+        let did = atomic_canonical::did::did_for_public_key(&default_identity.public_key);
+        if !candidate_dids.iter().any(|(_, existing)| existing == &did) {
+            candidate_dids.push((default_identity.name.clone(), did));
+        }
+    }
+    if candidate_dids.is_empty() {
+        print_info(
+            "No default Atomic signing identity found; run 'atomic identity new --set-default <name>' before pushing agent sessions.",
+        );
+        return Ok(());
+    }
+
+    let config_path = Repository::canonical_dot_dir(root)
+        .map_err(CliError::from)?
+        .join("config.toml");
+    let mut config = atomic_config::RepoConfig::load(&config_path)
+        .map_err(|error| git_error(format!("cannot load repository configuration: {error}")))?;
+    let mut added: Vec<(String, String)> = Vec::new();
+    for (name, did) in candidate_dids {
+        // Revocation always wins: never re-trust an explicitly revoked signer.
+        if config.git.trust.revoked.iter().any(|entry| entry == &did) {
+            continue;
+        }
+        if !config.git.trust.signers.iter().any(|entry| entry == &did) {
+            config.git.trust.signers.push(did.clone());
+            added.push((name, did));
+        }
+    }
+    if !added.is_empty() {
+        config
+            .save(&config_path)
+            .map_err(|error| git_error(format!("cannot save repository configuration: {error}")))?;
+        for (name, did) in added {
+            print_info(&format!(
+                "Trusted local identity '{name}' ({did}) in [git.trust] signers."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The reachable CB-13B cutover entry point: the CLI command owns the
@@ -2154,6 +2293,26 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
     expected_tree: &GitObjectId,
     git_tree: &GitObjectId,
 ) -> CliResult<CheckpointRefresh> {
+    refresh_checkpoint_after_verified_import_with_project(
+        repo,
+        working_copy,
+        git,
+        view,
+        expected_tree,
+        git_tree,
+        None,
+    )
+}
+
+pub(crate) fn refresh_checkpoint_after_verified_import_with_project(
+    repo: &Repository,
+    working_copy: WorkingCopyId,
+    git: &GitRepository,
+    view: &str,
+    expected_tree: &GitObjectId,
+    git_tree: &GitObjectId,
+    preverified: Option<(atomic_core::types::Merkle, atomic_repository::ProjectTree)>,
+) -> CliResult<CheckpointRefresh> {
     if repo
         .desired_view_name(working_copy)
         .map_err(CliError::from)?
@@ -2184,9 +2343,18 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
     }
 
     let policy = conversion_policy(git)?;
-    let project = repo
-        .project_tree(view, &policy)
-        .map_err(|error| git_error(format!("cannot verify imported Atomic tree: {error}")))?;
+    let view_state = repo.get_view_info(view).map_err(CliError::from)?.state;
+    let project = match preverified {
+        Some((verified_state, project))
+            if verified_state == view_state
+                && project.manifest.conversion_policy_root == policy.root().content_key =>
+        {
+            project
+        }
+        _ => repo
+            .project_tree(view, &policy)
+            .map_err(|error| git_error(format!("cannot verify imported Atomic tree: {error}")))?,
+    };
     let import_proof = verify_prospective_equivalence(&project, expected_tree)
         .map_err(|error| git_error(format!("imported Atomic tree diverged from Git: {error}")))?;
 
@@ -2198,11 +2366,7 @@ pub(crate) fn refresh_checkpoint_after_verified_import(
         return Ok(CheckpointRefresh::SkippedUnsupportedHead);
     };
     let tree_id = tree.id().to_string();
-    let atomic_state = repo
-        .get_view_info(view)
-        .map_err(CliError::from)?
-        .state
-        .to_string();
+    let atomic_state = view_state.to_string();
     let checkpoint = ShimCheckpoint {
         version: checkpoint::CHECKPOINT_VERSION,
         view: view.to_string(),
@@ -2416,6 +2580,24 @@ fn operation_layer_verdict(
 }
 
 #[tracing::instrument(name = "verify", skip_all)]
+fn format_opt_git_object_id(oid: Option<&atomic_core::operation::GitObjectId>) -> String {
+    match oid {
+        Some(id) => id
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        None => "<none>".to_string(),
+    }
+}
+
+fn format_opt_git2_oid(oid: Option<&git2::Oid>) -> String {
+    match oid {
+        Some(id) => id.to_string(),
+        None => "<none>".to_string(),
+    }
+}
+
 fn verify() -> CliResult<ShimSnapshot> {
     let root = find_repository_root()?;
     // CB-13A R2: diagnosis is a read-only observation boundary. Opening for
@@ -2463,9 +2645,11 @@ fn verify() -> CliResult<ShimSnapshot> {
     ));
 
     // Layer 2 — manifest: the durable projection builds and equals the Git
-    // HEAD tree.
+    // HEAD tree. Computed once and reused across Layers 3, 4, alignment, and
+    // final equivalence so large repositories are never re-projected 4 times.
     let mut projected_tree: Option<atomic_core::operation::GitObjectId> = None;
-    match repo.project_tree(&view_name, &policy) {
+    let project_result = repo.project_tree(&view_name, &policy);
+    match &project_result {
         Ok(project) => {
             let head_tree: Option<git2::Oid> = git
                 .head()
@@ -2490,8 +2674,9 @@ fn verify() -> CliResult<ShimSnapshot> {
                     )
                 } else {
                     format!(
-                        "manifest projects to {:?} but Git HEAD tree is {:?}",
-                        projected, head_tree
+                        "manifest projects to {} but Git HEAD tree is {}",
+                        format_opt_git_object_id(projected.as_ref()),
+                        format_opt_git2_oid(head_tree.as_ref()),
                     )
                 },
             ));
@@ -2507,7 +2692,8 @@ fn verify() -> CliResult<ShimSnapshot> {
     }
 
     // Layer 3 — index: the stage-0 index tree matches the manifest projection.
-    match atomic_repository::observe_git_index(&root, &policy) {
+    let index_result = atomic_repository::observe_git_index(&root, &policy);
+    match &index_result {
         Ok(index_state) => {
             let index_ok = match (&index_state.tree, &projected_tree) {
                 (Some(index_tree), Some(projected)) => index_tree == projected,
@@ -2520,8 +2706,9 @@ fn verify() -> CliResult<ShimSnapshot> {
                     "Git stage-0 index tree matches the manifest projection".to_string()
                 } else {
                     format!(
-                        "index tree {:?} does not match manifest projection {:?}",
-                        index_state.tree, projected_tree
+                        "index tree {} does not match manifest projection {}",
+                        format_opt_git_object_id(index_state.tree.as_ref()),
+                        format_opt_git_object_id(projected_tree.as_ref()),
                     )
                 },
             ));
@@ -2532,22 +2719,23 @@ fn verify() -> CliResult<ShimSnapshot> {
     }
 
     // Layer 4 — worktree: physical bytes match under the conversion policy.
+    // Observes only paths tracked by the projection or stage-0 index so
+    // ignored build trees (e.g. target/, node_modules/) are never traversed.
+    let mut cached_observed: Option<atomic_repository::WorktreeObservation> = None;
     let worktree_verdict = (|| -> Result<bool, String> {
-        let index_state = atomic_repository::observe_git_index(&root, &policy)
-            .map_err(|error| error.to_string())?;
-        let observed =
-            atomic_repository::observe_worktree(&root, Some(&index_state), &filter, &policy)
-                .map_err(|error| error.to_string())?;
-        let project = repo
-            .project_tree(&view_name, &policy)
+        let index_state = index_result.as_ref().map_err(|error| error.to_string())?;
+        let project = project_result.as_ref().map_err(|error| error.to_string())?;
+        let observed = observe_worktree_tracked(&root, project, index_state, &filter, &policy)
             .map_err(|error| error.to_string())?;
         let report = atomic_repository::compare_project_to_worktree_with_index(
-            &project,
+            project,
             &observed,
-            &index_state,
+            index_state,
             &policy,
         );
-        Ok(report.is_equivalent())
+        let ok = report.is_equivalent();
+        cached_observed = Some(observed);
+        Ok(ok)
     })();
     match worktree_verdict {
         Ok(true) => verdicts.push((
@@ -2622,15 +2810,27 @@ fn verify() -> CliResult<ShimSnapshot> {
     }
 
     // CB-8A/§7.5: an attached HEAD follows the branch rule; a detached HEAD
-    // aligns with the desired view's projection.
-    let (branch, head, tree) = workspace_head_aligned(&repo, working_copy, &git)?;
+    // aligns with the desired view's projection. Reuse the projection, index,
+    // and tracked worktree observation already computed above.
+    let project = project_result.expect("manifest verdict passed");
+    let index_state = index_result.expect("index verdict passed");
+    let observed = cached_observed.expect("worktree verdict passed");
+    let (branch, head, tree) = workspace_head_aligned_with_project(
+        &repo,
+        working_copy,
+        &git,
+        Some((&view_name, &project)),
+    )?;
     require_clean_git_worktree(&git)?;
-    verify_complete_equivalence(&repo, &branch, &root, &git, "Git shim verification")?;
-    let atomic_state = repo
-        .get_view_info(&branch)
-        .map_err(CliError::from)?
-        .state
-        .to_string();
+    super::parallel::verify_complete_equivalence_with_observed(
+        &project,
+        &index_state,
+        &observed,
+        &policy,
+        &git,
+        "Git shim verification",
+    )?;
+    let atomic_state = view_info.state.to_string();
 
     Ok(ShimSnapshot {
         view: branch,
@@ -2740,6 +2940,15 @@ pub(crate) fn workspace_head_aligned(
     working_copy: WorkingCopyId,
     git: &GitRepository,
 ) -> CliResult<(String, git2::Oid, git2::Oid)> {
+    workspace_head_aligned_with_project(repo, working_copy, git, None)
+}
+
+fn workspace_head_aligned_with_project(
+    repo: &Repository,
+    working_copy: WorkingCopyId,
+    git: &GitRepository,
+    cached_project: Option<(&str, &ProjectTree)>,
+) -> CliResult<(String, git2::Oid, git2::Oid)> {
     let head_obs = observe_head(git).map_err(observation_error)?;
     match &head_obs {
         HeadObservation::Attached { symref, .. } => {
@@ -2777,13 +2986,21 @@ pub(crate) fn workspace_head_aligned(
                 git_error(format!("cannot read detached Git HEAD commit: {error}"))
             })?;
             let tree_id = commit.tree_id();
-            let policy = conversion_policy(git)?;
-            let project = repo.project_tree(&desired_view, &policy).map_err(|error| {
-                git_error(format!(
-                    "cannot project Atomic view '{desired_view}': {error}"
-                ))
-            })?;
-            if project.git.root.as_bytes() != tree_id.as_bytes() {
+            let projected_root = match cached_project {
+                Some((view, project)) if view == desired_view => project.git.root.clone(),
+                _ => {
+                    let policy = conversion_policy(git)?;
+                    repo.project_tree(&desired_view, &policy)
+                        .map_err(|error| {
+                            git_error(format!(
+                                "cannot project Atomic view '{desired_view}': {error}"
+                            ))
+                        })?
+                        .git
+                        .root
+                }
+            };
+            if projected_root.as_bytes() != tree_id.as_bytes() {
                 return Err(git_error(format!(
                     "detached Git HEAD tree {tree_id} does not match the projection of view '{desired_view}'"
                 )));
@@ -2998,7 +3215,7 @@ pub(crate) fn project_atomic_to_git(
     let index = observe_git_index(root, &policy)
         .map_err(|error| git_error(format!("cannot observe Git index: {error}")))?;
     let filter = GitAttributesFilter::for_repository(root);
-    let worktree = observe_worktree(root, Some(&index), &filter, &policy)
+    let worktree = observe_worktree_tracked(root, &project, &index, &filter, &policy)
         .map_err(|error| git_error(format!("cannot observe Git worktree: {error}")))?;
     let report = compare_project_to_worktree_with_index(&project, &worktree, &index, &policy);
     if !report.is_equivalent() {

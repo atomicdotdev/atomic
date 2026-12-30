@@ -159,14 +159,49 @@ impl review_service_server::ReviewService for ReviewImpl {
                         source: request.source_intent,
                         change: request.change,
                         findings: request.findings,
+                        fresh: request.fresh,
                     },
                 )
                 .map_err(error)?;
+                let existing_review = plan
+                    .existing_review
+                    .as_ref()
+                    .map(|retained| bundle(workflow::RETAINED_SCHEMA, retained))
+                    .transpose()?
+                    .flatten();
                 Ok(PrepareSourceReviewResponse {
                     subject_ref: plan.subject.urn().map_err(repository_error)?,
                     report_hash: plan.subject.report_hash.clone(),
                     subject: bundle(workflow::SUBJECT_SCHEMA, &plan.subject)?,
                     markdown: plan.template,
+                    existing_review,
+                })
+            },
+        )
+        .await
+    }
+
+    async fn find_source_reviews(
+        &self,
+        request: Request<FindSourceReviewsRequest>,
+    ) -> Result<Response<FindSourceReviewsResponse>, Status> {
+        let request = request.into_inner();
+        if request.source_intent.trim().is_empty() {
+            return Err(Status::invalid_argument("source intent is required"));
+        }
+        self.run(
+            request.repository,
+            "FindSourceReviews",
+            false,
+            move |repo| {
+                let reviews = workflow::find_source_reviews(
+                    repo,
+                    &request.source_intent,
+                    request.change.as_deref(),
+                )
+                .map_err(error)?;
+                Ok(FindSourceReviewsResponse {
+                    reviews: bundle(workflow::LOOKUP_SCHEMA, &reviews)?,
                 })
             },
         )

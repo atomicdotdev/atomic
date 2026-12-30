@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::{ReviewError, ReviewReport, ReviewRequest, ReviewResult};
 pub use atomic_repository::repository::review_workflow::{
-    ApprovalResult, OpenReview, ReopenResult, ReviewSubject,
+    ApprovalResult, OpenReview, ReopenResult, RetainedSourceReview, ReviewSubject,
 };
 
 pub const SUBJECT_SCHEMA: &str = "atomic.review.subject.v1";
@@ -19,6 +19,8 @@ pub const OPEN_SCHEMA: &str = "atomic.review.open.v1";
 pub const DETAIL_SCHEMA: &str = "atomic.review.detail.v1";
 pub const APPROVAL_SCHEMA: &str = "atomic.review.approval-result.v1";
 pub const INVENTORY_SCHEMA: &str = "atomic.review.inventory.v1";
+pub const RETAINED_SCHEMA: &str = "atomic.review.retained.v1";
+pub const LOOKUP_SCHEMA: &str = "atomic.review.lookup.v1";
 pub const JOB_SCHEMA: &str = "atomic.review.legacy-job.v1";
 pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024 * 1024;
 
@@ -35,6 +37,10 @@ pub struct SourceReviewRequest {
     pub change: Option<String>,
     /// Client-owned JSON bytes, never a host filesystem path.
     pub findings: Option<Vec<u8>>,
+    /// Explicitly prepare a fresh review for a signed-done source after recorded
+    /// content drift makes old signed coverage inapplicable. Never rewrites history.
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,6 +48,8 @@ pub struct ReviewPlan {
     pub schema: &'static str,
     pub subject: ReviewSubject,
     pub template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_review: Option<RetainedSourceReview>,
     pub human_approval: bool,
     pub insertion: bool,
     pub push: bool,
@@ -71,8 +79,26 @@ pub struct ReviewApprovalRequest {
     pub accepted_findings: BTreeMap<String, String>,
 }
 
-/// Read-only preview against the source's recorded view or exact governed change.
-/// The returned subject, not a regenerated report, is the input to [`open`].
+/// Shared retained-review lookup for a source intent and optional governed change.
+/// Matches exact change-pinned reviews as well as verified signed view-snapshot
+/// reviews whose retained membership includes that governed change.
+pub fn find_source_reviews(
+    repo: &Repository,
+    source: &str,
+    change: Option<&str>,
+) -> ReviewResult<Vec<RetainedSourceReview>> {
+    if source.trim().is_empty() {
+        return Err(invalid("source intent is required"));
+    }
+    let source = repo.resolve_intent_key(source)?;
+    Ok(repo.find_source_reviews(&source, change)?)
+}
+
+/// Read-only preview against the source's unambiguous governed change (or
+/// recorded view snapshot fallback when zero, multiple, or ambiguous governing
+/// changes exist). For a signed-done source without `fresh`, returns the
+/// matching retained review without rewriting history. The returned subject,
+/// not a regenerated report, is the input to [`open`].
 pub fn prepare(repo: &Repository, request: &SourceReviewRequest) -> ReviewResult<ReviewPlan> {
     if request.source.trim().is_empty() || (request.findings.is_some() && request.change.is_none())
     {
@@ -82,30 +108,80 @@ pub fn prepare(repo: &Repository, request: &SourceReviewRequest) -> ReviewResult
     }
     let source = repo.resolve_intent_key(&request.source)?;
     let inputs = bridge::read_intent(repo, &source)?;
+    let source_node = bridge::lift(&inputs)?;
     let view = inputs
         .frontmatter
         .get("view")
         .and_then(Value::as_str)
         .unwrap_or(repo.current_view());
+    if source_node.kind == "review" {
+        let report = super::incremental::resolve(
+            repo,
+            &ReviewRequest {
+                view: Some(view.to_string()),
+                ..Default::default()
+            },
+        )?;
+        let _ = repo.prepare_source_review_subject(
+            &source,
+            review_decision::normalize_report(serde_json::to_value(report).map_err(invalid)?),
+        )?;
+    }
+    let resolved_change = if let Some(change) = request.change.as_deref() {
+        Some(repo.verify_change_governs_source(&source, change)?)
+    } else {
+        repo.unambiguous_governed_change_for_source(&source, repo.current_view())?
+    };
+    if source_node.status == "done" && !request.fresh {
+        let source_hash = bridge::source_content_hash(&inputs);
+        if repo.has_signed_review_approval(&source, &source_node, Some(&source_hash))? {
+            if request.findings.is_some() {
+                return Err(invalid(format!(
+                    "{} is already done with a signed review approval; --findings requires a new review (use --fresh if recorded content drifted)",
+                    source_node.human_key
+                )));
+            }
+            if let Some(existing) = repo
+                .find_source_reviews(&source, resolved_change.as_deref())?
+                .into_iter()
+                .next()
+            {
+                let subject = repo.review_intent_subject(&existing.intent)?;
+                let existing_inputs = bridge::read_intent(repo, &existing.intent)?;
+                return Ok(ReviewPlan {
+                    schema: PLAN_SCHEMA,
+                    template: existing_inputs.body,
+                    subject,
+                    existing_review: Some(existing),
+                    human_approval: false,
+                    insertion: false,
+                    push: false,
+                });
+            }
+        }
+    }
     let report = super::incremental::resolve(
         repo,
         &ReviewRequest {
-            view: request.change.is_none().then(|| view.to_string()),
-            change: request.change.clone(),
+            view: resolved_change.is_none().then(|| view.to_string()),
+            change: resolved_change.clone(),
             findings: request.findings.clone(),
             ..Default::default()
         },
     )?;
-    let subject = repo.prepare_source_review_subject(
-        &source,
-        review_decision::normalize_report(serde_json::to_value(report).map_err(invalid)?),
-    )?;
+    let normalized =
+        review_decision::normalize_report(serde_json::to_value(report).map_err(invalid)?);
+    let subject = if request.fresh {
+        repo.prepare_fresh_source_review_subject(&source, normalized)?
+    } else {
+        repo.prepare_source_review_subject(&source, normalized)?
+    };
     if subject.work.len() != 1 || subject.work[0].key != source {
         return Err(invalid(
             "selected evidence must bind exactly the named source intent",
         ));
     }
-    if request.change.is_some() {
+    if resolved_change.is_some() {
         let criteria = subject.report["graph"]["criteria"]
             .as_array()
             .ok_or_else(|| invalid("selected change has no governing criterion evidence"))?;
@@ -121,6 +197,7 @@ pub fn prepare(repo: &Repository, request: &SourceReviewRequest) -> ReviewResult
         schema: PLAN_SCHEMA,
         template: subject.markdown("REVIEW")?,
         subject,
+        existing_review: None,
         human_approval: false,
         insertion: false,
         push: false,

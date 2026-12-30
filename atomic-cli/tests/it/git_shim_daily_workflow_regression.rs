@@ -1429,9 +1429,10 @@ fn recording_beside_a_committed_file_with_conflict_markers_projects_to_git() {
     fs::write(root.join("tracked.txt"), b"base\nedit\n").unwrap();
     atomic_ok(&root, &home, &["record", "-am", "edit beside the lockfile"]);
     assert_eq!(git(&root, &["show", "HEAD:tracked.txt"]), "base\nedit");
+    let commit_msg = git(&root, &["log", "-1", "--format=%B"]);
     assert!(
-        git(&root, &["log", "-1", "--format=%B"]).contains("Atomic record projection"),
-        "the record projected a Git commit"
+        commit_msg.contains("edit beside the lockfile") && commit_msg.contains("Atomic-Changes:"),
+        "the record projected a Git commit with the change message and trailers:\n{commit_msg}"
     );
     assert_clean(&root, &home);
 

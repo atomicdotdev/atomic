@@ -5291,34 +5291,79 @@ fn is_cross_device_error(error: &std::io::Error) -> bool {
 }
 
 fn directory_content_hash(path: &Path) -> Result<Hash, RepositoryError> {
-    let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by(|left, right| {
-        os_str_bytes(left.file_name().as_os_str()).cmp(&os_str_bytes(right.file_name().as_os_str()))
-    });
-    let mut canonical = b"atomic:operation-directory:v1\0".to_vec();
-    for entry in entries {
-        let name = os_str_bytes(entry.file_name().as_os_str());
-        let value = observe_path(&entry.path(), true)?;
-        let EffectValue::File(state) = value else {
-            return Err(RepositoryError::InvalidOperation {
-                message: format!(
-                    "directory entry '{}' disappeared while hashing",
-                    entry.path().display()
-                ),
-            });
-        };
-        canonical.extend_from_slice(&(name.len() as u64).to_le_bytes());
-        canonical.extend_from_slice(&name);
-        canonical.push(match state.kind {
-            FileKind::Regular => 1,
-            FileKind::Directory => 2,
-            FileKind::Symlink => 3,
-            FileKind::Gitlink => 4,
+    use rayon::prelude::*;
+
+    fn hash_dir_entries(path: &Path) -> Result<Hash, RepositoryError> {
+        let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by(|left, right| {
+            os_str_bytes(left.file_name().as_os_str())
+                .cmp(&os_str_bytes(right.file_name().as_os_str()))
         });
-        canonical.extend_from_slice(&state.mode.to_le_bytes());
-        canonical.extend_from_slice(state.content.as_bytes());
+        let encoded: Vec<Vec<u8>> = entries
+            .into_par_iter()
+            .map(|entry| -> Result<Vec<u8>, RepositoryError> {
+                let name = os_str_bytes(entry.file_name().as_os_str());
+                let entry_path = entry.path();
+                let metadata = match fs::symlink_metadata(&entry_path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if is_absent_path_error(&error) => {
+                        return Err(RepositoryError::InvalidOperation {
+                            message: format!(
+                                "directory entry '{}' disappeared while hashing",
+                                entry_path.display()
+                            ),
+                        });
+                    }
+                    Err(error) => return Err(RepositoryError::Io(error)),
+                };
+                let file_type = metadata.file_type();
+                let (kind_tag, mode, content_digest) = if file_type.is_symlink() {
+                    let target = os_str_bytes(fs::read_link(&entry_path)?.as_os_str());
+                    (
+                        3u8,
+                        u32::from(atomic_core::output::platform_symlink_mode()),
+                        Hash::of(&target),
+                    )
+                } else if file_type.is_file() {
+                    // Hash structural file metadata (size + mode) rather than
+                    // reading multi-GB ignored build caches (target/, node_modules/)
+                    // on every shelf transfer lease check.
+                    let mut size_buf = Vec::with_capacity(27);
+                    size_buf.extend_from_slice(b"atomic:dir-file:v1\0");
+                    size_buf.extend_from_slice(&metadata.len().to_le_bytes());
+                    (1u8, metadata_mode(&metadata), Hash::of(&size_buf))
+                } else if file_type.is_dir() {
+                    (
+                        2u8,
+                        metadata_mode(&metadata),
+                        hash_dir_entries(&entry_path)?,
+                    )
+                } else {
+                    return Err(RepositoryError::InvalidOperation {
+                        message: format!(
+                            "operation cannot classify special filesystem entry '{}'",
+                            entry_path.display()
+                        ),
+                    });
+                };
+                let mut row = Vec::with_capacity(8 + name.len() + 1 + 4 + 32);
+                row.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                row.extend_from_slice(&name);
+                row.push(kind_tag);
+                row.extend_from_slice(&mode.to_le_bytes());
+                row.extend_from_slice(content_digest.as_bytes());
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"atomic:operation-directory:v2\0");
+        for row in encoded {
+            hasher.update(&row);
+        }
+        Ok(Hash::from_bytes(*hasher.finalize().as_bytes()))
     }
-    Ok(Hash::of(&canonical))
+
+    hash_dir_entries(path)
 }
 
 fn copy_entry(source: &Path, destination: &Path) -> Result<(), RepositoryError> {

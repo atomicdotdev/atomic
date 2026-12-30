@@ -15,17 +15,30 @@ repository reference. Reads require `review.read`.
 | --- | --- | --- |
 | `GenerateReview` | `review --json` with any existing selector | `atomic.review.report.v1` AST |
 | `RenderReview` | `review [selectors] [--details|--html]` | text or self-contained offline HTML |
-| `PrepareSourceReview` | `review publish --source ID --dry-run --json` | pinned subject, template, subject reference/report hash |
-| `OpenReview` | storing the prepared source review | `atomic.review.open.v1` |
+| `PrepareSourceReview` | `review publish --source ID [--change H] [--fresh] --dry-run --json` | pinned subject, template, subject reference/report hash, optional `existing_review` |
+| `FindSourceReviews` | shared retained-review lookup for `(source, optional change)` | `atomic.review.lookup.v1` (matches exact change reviews and signed view-snapshot reviews covering that change) |
+| `OpenReview` | storing the prepared source review (or reusing an existing signed/open review) | `atomic.review.open.v1` |
 | `GetReview` | reading the generated review intent and retained subject | `atomic.review.detail.v1`, current source hash, subject reference |
 | `ApproveReview` | `review publish REVIEW --approve --identity NAME` | `atomic.review.approval-result.v1` |
 | `InspectReviews` | `review publish inspect` | `atomic.review.inventory.v1` |
 | `CancelReviewJob` | `review publish --cancel UUID` | `atomic.review.legacy-job.v1` |
 
-`PrepareSourceReview` accepts `source_intent`, optional `change`, and optional
-findings JSON **bytes** (1 MiB; requires a change). It selects the named source's
-original ACs, using its assigned recorded view as evidence by default. An explicit
-change must have unambiguous matching governance. It never creates review work.
+`PrepareSourceReview` accepts `source_intent`, optional `change`, optional
+findings JSON **bytes** (1 MiB; requires a change), and optional `fresh`
+(default `false`). When `change` is omitted and the source has a single
+unambiguous recorded governing change on its assigned active view, it binds to
+that change; otherwise it falls back to the source's assigned recorded view
+snapshot without fabricating change authorship. An explicit `change` always
+requires unambiguous matching governance. For a signed-done source with
+`fresh: false`, `PrepareSourceReview` returns the matching retained review's
+immutable subject plus `existing_review` (`atomic.review.retained.v1`) rather
+than failing "already done"; forwarding that subject to `OpenReview` returns
+the retained signed review with zero mutations. When later content drift makes
+old signed coverage inapplicable, pass `fresh: true` to prepare and open a new
+review while retaining all prior signed artifacts unchanged. `FindSourceReviews`
+exposes the same shared lookup rules (matching exact change-pinned reviews and
+verified signed view-snapshot reviews whose `members` contain the governed
+change, together with `signature_verified` and `currently_applicable`).
 `OpenReview` takes the exact returned subject, not a new set of selectors, so
 the persisted review cannot silently differ from the preview. Unsupported
 schemas, duplicate-key JSON and documents above 256 MiB fail explicitly.

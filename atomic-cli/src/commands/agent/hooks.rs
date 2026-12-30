@@ -317,11 +317,13 @@ impl Command for Hooks {
             )
             .map(drop);
             if let Err(refusal) = entered {
-                // The redb handle must be released before the adoption opens
-                // its own; a workspace that is still unanchored keeps the
-                // original refusal.
+                // The redb handle must be released before recovery/reconcile
+                // opens its own; an unanchored, dirty, locked, or diverged
+                // workspace keeps the original refusal.
                 drop(repo);
-                if !recover_interrupted_adoption(&repo_root) {
+                let recovered = recover_interrupted_adoption(&repo_root)
+                    || try_reconcile_clean_git_for_agent_start(&repo_root);
+                if !recovered {
                     return Err(refusal);
                 }
                 let mut repo = Repository::open_for_workspace_transaction_wait(
@@ -718,6 +720,51 @@ fn recover_interrupted_adoption(repository_root: &std::path::Path) -> bool {
         Ok(adopted) => adopted,
         Err(error) => {
             log::debug!("hooks: detached HEAD is not adoptable as '{view}': {error}");
+            false
+        }
+    }
+}
+
+/// Auto-reconcile clean Git branch movement before an agent session starts.
+///
+/// When a developer uses normal Git commands between agent sessions (for
+/// example `git checkout main && git pull` after a PR merges, or a clean
+/// `git commit`), the workspace checkpoint points at the old commit. On an
+/// already-anchored repository with a clean worktree, clean index, no active
+/// Git lock/sequence operation, and an attached branch HEAD, reconciling here
+/// imports the clean Git movement so the next agent session starts seamlessly.
+/// Any unanchored, dirty, locked, in-progress-sequence, or genuinely diverged
+/// state returns `false` so the caller preserves its fail-closed refusal.
+fn try_reconcile_clean_git_for_agent_start(repository_root: &std::path::Path) -> bool {
+    let Ok(Some(_checkpoint)) = crate::commands::git::checkpoint::read_checkpoint(repository_root)
+    else {
+        return false;
+    };
+    let Ok(git) = git2::Repository::open(repository_root) else {
+        return false;
+    };
+    if git.path().join("index.lock").exists() || git.state() != git2::RepositoryState::Clean {
+        return false;
+    }
+    let attached_branch = git
+        .head()
+        .ok()
+        .and_then(|head| head.name().ok().map(ToString::to_string))
+        .is_some_and(|name| name.starts_with("refs/heads/"));
+    if !attached_branch {
+        return false;
+    }
+    if crate::commands::git::shim::require_clean_git_worktree(&git).is_err() {
+        return false;
+    }
+    drop(git);
+    match crate::commands::git::shim::reconcile_at(repository_root) {
+        Ok(()) => {
+            log::info!("hooks: reconciled clean Git branch movement before agent session startup");
+            true
+        }
+        Err(error) => {
+            log::debug!("hooks: clean Git auto-reconcile before agent start declined: {error}");
             false
         }
     }

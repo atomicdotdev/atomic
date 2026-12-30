@@ -8,6 +8,7 @@
 
 use crate::commands::git::shim::{
     journal_and_create_branch_cas_with_mapping, journal_and_move_branch,
+    journal_and_update_branch_cas_with_mapping,
 };
 use crate::commands::workspace_txn::enter_workspace;
 use atomic_core::pristine::{RefMapping, RefSyncStatus, ViewScope, ViewTxnT, REF_MAPPING_VERSION};
@@ -427,7 +428,7 @@ pub(crate) fn remediation_for(status: RefSyncStatus) -> &'static str {
         }
         RefSyncStatus::Synchronized => "no action needed",
         RefSyncStatus::Unrepresentable => {
-            "the view no longer maps to a Git ref; republish via 'atomic git shim publish' or 'git switch -c'"
+            "the view no longer maps to a Git ref; create a branch via 'atomic git shim branch <name>' or 'git switch -c'"
         }
     }
 }
@@ -462,6 +463,50 @@ pub(crate) fn print_divergence_notices(repo: &Repository) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// Return a concise one-line Git shim sync summary for `view_name`, used by
+/// `atomic status` when the Git shim is enabled. Read-only and best-effort.
+pub(crate) fn current_view_shim_summary(
+    repo: &Repository,
+    root: &std::path::Path,
+    view_name: &str,
+) -> CliResult<Option<String>> {
+    let shim_enabled = atomic_config::RepoConfig::load(&root.join(".atomic/config.toml"))
+        .map(|config| config.git.shim.enabled)
+        .unwrap_or(false);
+    if !shim_enabled {
+        return Ok(None);
+    }
+    if !repo.view_exists(view_name).map_err(CliError::from)? {
+        return Ok(None);
+    }
+    let Ok(git) = GitRepository::open(root) else {
+        return Ok(None);
+    };
+    let mapping = match repo.get_ref_mapping(view_name).map_err(CliError::from)? {
+        Some(existing) => existing,
+        None => unpersisted_mapping(repo, view_name)?,
+    };
+    let decision = classify_mapping_direction(repo, &git, view_name, &mapping)?;
+    let display_status = match decision.action {
+        ThreeWayAction::Diverged => RefSyncStatus::Diverged,
+        ThreeWayAction::Import => RefSyncStatus::GitAhead,
+        ThreeWayAction::Export => RefSyncStatus::AtomicAhead,
+        ThreeWayAction::Noop => mapping.status,
+        ThreeWayAction::Unrepresentable => RefSyncStatus::Unrepresentable,
+    };
+    let ref_label = mapping.local_ref.as_deref().unwrap_or("<none>");
+    let summary = match display_status {
+        RefSyncStatus::Synchronized => format!("synchronized ({ref_label})"),
+        RefSyncStatus::GitAhead | RefSyncStatus::AtomicAhead => {
+            format!("{display_status} ({ref_label}) — run 'atomic git shim sync'")
+        }
+        RefSyncStatus::Diverged | RefSyncStatus::Unrepresentable => {
+            format!("{display_status} ({ref_label}) — run 'atomic git shim status'")
+        }
+    };
+    Ok(Some(summary))
 }
 
 /// `atomic git shim status`: read-only per-view ref-mapping reconciliation
@@ -502,7 +547,7 @@ pub(crate) fn run_status() -> CliResult<()> {
         let (display_status, remediation) = if !view_exists {
             (
                 RefSyncStatus::Unrepresentable,
-                "view no longer exists; its Git ref was left untouched. republish via 'git switch -c' or 'atomic git shim publish'",
+                "view no longer exists; its Git ref was left untouched. create a new branch via 'git switch -c' or 'atomic git shim branch <name>'",
             )
         } else {
             let decision = classify_mapping_direction(&repo, &git, &mapping.view_name, &mapping)?;
@@ -526,35 +571,26 @@ pub(crate) fn run_status() -> CliResult<()> {
                 ),
             }
         };
+        let scope_label = ViewScope::from_u8(mapping.scope)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("unknown({})", mapping.scope));
+        let persistence_tag = if persisted { "" } else { ", unpersisted" };
+        let ref_name = mapping.local_ref.as_deref().unwrap_or("<none>");
+        let tip = mapping
+            .last_observed_local
+            .as_deref()
+            .or(mapping.last_exported.as_deref());
         println!(
-            "{} {}",
-            if persisted { "mapping" } else { "unpersisted" },
+            "{} [{scope_label}{persistence_tag}] · {display_status}",
             mapping.view_name
         );
-        println!(
-            "  scope:       {}",
-            ViewScope::from_u8(mapping.scope)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("unknown({})", mapping.scope))
-        );
-        println!(
-            "  local ref:   {}",
-            mapping.local_ref.as_deref().unwrap_or("<none>")
-        );
-        println!(
-            "  last observed local:   {}",
-            mapping.last_observed_local.as_deref().unwrap_or("<none>")
-        );
-        println!(
-            "  last observed atomic:  {}",
-            mapping.last_observed_atomic.as_deref().unwrap_or("<none>")
-        );
-        println!(
-            "  last exported:         {}",
-            mapping.last_exported.as_deref().unwrap_or("<none>")
-        );
-        println!("  status:      {display_status}");
-        println!("  remediation: {remediation}");
+        match tip {
+            Some(oid) => println!("  ref:    {ref_name} @ {oid}"),
+            None => println!("  ref:    {ref_name}"),
+        }
+        if display_status != RefSyncStatus::Synchronized {
+            println!("  next:   {remediation}");
+        }
     }
     Ok(())
 }
@@ -593,9 +629,18 @@ fn unpersisted_mapping(repo: &Repository, view: &str) -> CliResult<RefMapping> {
 /// ref write goes through a real Git reference transaction — the ref is
 /// locked and re-compared under Git's own ref lock — behind a journaled
 /// expected-absent operation with leased receipts.
-pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
+pub(crate) fn run_publish(view: Option<&str>, branch: Option<&str>) -> CliResult<()> {
     let root = crate::commands::find_repository_root()?;
     let mut repo = Repository::open(&root).map_err(CliError::from)?;
+    let view = match view {
+        Some(name) => name.to_string(),
+        None => {
+            let working_copy = repo.require_working_copy_id().map_err(CliError::from)?;
+            repo.desired_view_name(working_copy)
+                .map_err(CliError::from)?
+        }
+    };
+    let view = view.as_str();
     let info = repo.get_view_info(view).map_err(CliError::from)?;
     if !matches!(info.scope, ViewScope::Draft) {
         return Err(CliError::GitError {
@@ -609,10 +654,22 @@ pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
             ),
         });
     }
-    if is_ephemeral_view_name(view) {
-        // Publishing an ephemeral view gives it a branch; the mapping policy
-        // moves from "no extra ref" to the branch-backed mapping.
-    }
+    let existing_mapping = repo.get_ref_mapping(view).map_err(CliError::from)?;
+    let branch = match branch {
+        Some(name) => name.to_string(),
+        None => existing_mapping
+            .as_ref()
+            .and_then(|mapping| mapping.local_ref.as_deref())
+            .and_then(|local_ref| local_ref.strip_prefix("refs/heads/"))
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                git_error(format!(
+                    "draft view '{view}' has no local Git branch yet; pass a branch name \
+                     (e.g. 'atomic git shim branch feat/my-change')"
+                ))
+            })?,
+    };
+    let branch = branch.as_str();
 
     // Review R3: the workspace preflight runs BEFORE any baseline or ref
     // mutation; a refused publication mutates nothing.
@@ -624,19 +681,34 @@ pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
     crate::commands::git::shim::require_clean_git_worktree(&git)?;
 
     let target_ref = format!("refs/heads/{branch}");
-    // Review R3: publication is create-only. An occupied target is never a
-    // permissible update — moving existing history requires explicit
-    // authorization that this command does not have.
-    if let Ok(reference) = git.find_reference(&target_ref) {
-        let tip = reference
-            .target()
-            .map(|oid| oid.to_string())
-            .unwrap_or_else(|| "<symbolic>".to_string());
-        return Err(git_error(format!(
-            "refusing to publish view '{view}': target branch 'refs/heads/{branch}' already \
-             exists at {tip}; publication is create-only — delete or rename the branch first"
-        )));
-    }
+    let owns_existing_branch = existing_mapping
+        .as_ref()
+        .and_then(|mapping| mapping.local_ref.as_deref())
+        == Some(target_ref.as_str());
+
+    // Review R3: an occupied target belonging to another branch/view is never
+    // overwritten. If the branch already belongs to THIS draft view, we allow
+    // an idempotent check or expected-old fast-forward update below.
+    let existing_target_oid = match git.find_reference(&target_ref) {
+        Ok(reference) => {
+            let live_oid = reference.target();
+            if !owns_existing_branch {
+                let tip = live_oid
+                    .map(|oid| oid.to_string())
+                    .unwrap_or_else(|| "<symbolic>".to_string());
+                return Err(git_error(format!(
+                    "refusing to publish view '{view}': target branch 'refs/heads/{branch}' already \
+                     exists at {tip}; publication is create-only — delete or rename the branch first"
+                )));
+            }
+            Some(live_oid.ok_or_else(|| {
+                git_error(format!(
+                    "refusing to update '{target_ref}': symbolic references cannot be updated"
+                ))
+            })?)
+        }
+        Err(_) => None,
+    };
 
     let (baseline, _) = ensure_baseline_mapping(&repo, working_copy, &git, view)?;
     let draft_ref = baseline
@@ -661,14 +733,7 @@ pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
 
     // CB-10A review R1: the publication source is the VERIFIED projection
     // commit — the exact Git HEAD the verified workspace checkpoint names —
-    // never the live tip of the draft's private ref. A foreign writer can
-    // move `refs/atomic/views/<view>` without touching the aligned workspace
-    // (the workspace verifies HEAD, cleanliness and alignment; the private
-    // ref is not part of that invariant), so a publication that trusted the
-    // live ref tip would export unverified history and then claim
-    // `Synchronized` for it. The stale-source probe — external
-    // `git update-ref refs/atomic/views/topic refs/heads/main`, then
-    // `git shim publish topic --branch …` — refuses here instead.
+    // never the live tip of the draft's private ref.
     let checkpoint = crate::commands::git::shim::read_workspace_metadata(&root)?;
     let checkpoint = checkpoint.ok_or_else(|| {
         git_error(format!(
@@ -693,14 +758,15 @@ pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
         )));
     }
 
-    // Review R3: the durable MAPPING INTENT travels IN the same journaled
-    // operation as the ref effect. The target mapping is built here — from
-    // the verified state the R1 checkpoint check just proved — and leased
-    // against the baseline row; the intent is durable before the ref write
-    // and applied exactly once, after the ref receipt. A crash window can
-    // therefore never leave a published branch without recoverable mapping
-    // intent.
     let tip = commit.to_string();
+    if existing_target_oid == Some(commit) {
+        crate::output::print_success(&format!(
+            "Draft view '{view}' is already published on branch '{branch}' at {tip}"
+        ));
+        crate::output::print_info(&format!("Push with: git push -u origin {branch}"));
+        return Ok(());
+    }
+
     let state = info.state.to_base32();
     let mapping = RefMapping {
         version: REF_MAPPING_VERSION,
@@ -716,8 +782,6 @@ pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
         last_observed_atomic: Some(state),
         status: RefSyncStatus::Synchronized,
     };
-    // The baseline row is always present here (ensure_baseline_mapping
-    // created it); its canonical bytes are the expected-old lease.
     let expected_old = atomic_core::operation::MetadataValue::Bytes(
         baseline
             .encode()
@@ -734,18 +798,50 @@ pub(crate) fn run_publish(view: &str, branch: &str) -> CliResult<()> {
                 .map_err(|error| git_error(error.to_string()))?,
         ),
     };
-    journal_and_create_branch_cas_with_mapping(
-        &repo,
-        working_copy,
-        &git,
-        &target_ref,
-        commit,
-        "atomic view publish",
-        mapping_intent,
-    )?;
-    crate::output::print_success(&format!(
-        "Published draft view '{view}' on branch '{branch}' at {tip}; the view remains a Draft in Atomic"
-    ));
+    if let Some(old_oid) = existing_target_oid {
+        if baseline.last_observed_local.as_deref() != Some(old_oid.to_string().as_str()) {
+            return Err(git_error(format!(
+                "refusing to update branch '{branch}': it moved outside Atomic (expected {:?}, \
+                 found {old_oid}); inspect 'git log {branch}' before continuing",
+                baseline.last_observed_local
+            )));
+        }
+        let is_ff = git
+            .graph_descendant_of(commit, old_oid)
+            .map_err(|error| git_error(format!("cannot check fast-forward ancestry: {error}")))?;
+        if !is_ff {
+            return Err(git_error(format!(
+                "refusing to non-fast-forward branch '{branch}' from {old_oid} to {commit}"
+            )));
+        }
+        journal_and_update_branch_cas_with_mapping(
+            &repo,
+            working_copy,
+            &git,
+            &target_ref,
+            old_oid,
+            commit,
+            "atomic view publish update",
+            mapping_intent,
+        )?;
+        crate::output::print_success(&format!(
+            "Updated branch '{branch}' for draft view '{view}' to {tip}; the view remains a Draft in Atomic"
+        ));
+    } else {
+        journal_and_create_branch_cas_with_mapping(
+            &repo,
+            working_copy,
+            &git,
+            &target_ref,
+            commit,
+            "atomic view publish",
+            mapping_intent,
+        )?;
+        crate::output::print_success(&format!(
+            "Published draft view '{view}' on branch '{branch}' at {tip}; the view remains a Draft in Atomic"
+        ));
+    }
+    crate::output::print_info(&format!("Push with: git push -u origin {branch}"));
     Ok(())
 }
 

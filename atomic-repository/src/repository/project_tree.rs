@@ -1248,68 +1248,73 @@ impl Repository {
                 paths.join(", ")
             )));
         }
-        let mut entries = Vec::new();
-        let spans = super::content::SharedSpanContext::new(&txn, &self.change_store, &closure);
-        for item in projection
+        use rayon::prelude::*;
+        let file_items: Vec<_> = projection
             .present
             .values()
             .filter(|item| !item.is_directory)
-        {
-            // Manifest fold keys are canonical identities: the graph stores a
-            // name raw (native tracking, current imports) or already escaped
-            // (earlier imports); the Git side always folds the escaped form.
-            let path = RepoPath::from_bytes(canonical_path_identity(&item.path).as_bytes())?;
-            let disposition = policy
-                .exclusions
-                .exclusion(&path)
-                .map(ManifestDisposition::Excluded)
-                .unwrap_or(ManifestDisposition::Included);
-            let attrs_start = std::time::Instant::now();
-            let attrs =
-                project_inode_attributes(&txn, item.position, closure.attribute_visibility())
-                    .map_err(repo_error)?;
-            if debug_tree && attrs_start.elapsed().as_millis() > 100 {
-                eprintln!(
-                    "PTREE attrs slow path={} ms={}",
-                    path.escaped(),
-                    attrs_start.elapsed().as_millis()
-                );
-            }
-            if attrs.is_conflicted() {
-                return Err(ProjectTreeError::Repository(format!(
-                    "inode attributes conflict at '{}'",
-                    path.escaped()
-                )));
-            }
-            let materialization = attrs.materialization;
-            let bytes = match spans
-                .render_if_present(item.inode)
-                .map_err(ProjectTreeError::from)?
-            {
-                Some(content) => content,
-                None => super::content::retrieve_content_with_filter_fast(
-                    &txn,
-                    &self.change_store,
-                    item.inode,
-                    item.position,
-                    RetrieveOptions::new().with_graph_visibility(closure.clone()),
+            .collect();
+        let spans = super::content::SharedSpanContext::new(&txn, &self.change_store, &closure);
+        spans.prime(file_items.iter().map(|item| item.inode));
+        let entries: Vec<RepositoryEntry> = file_items
+            .par_iter()
+            .map(|item| -> Result<RepositoryEntry, ProjectTreeError> {
+                // Manifest fold keys are canonical identities: the graph stores a
+                // name raw (native tracking, current imports) or already escaped
+                // (earlier imports); the Git side always folds the escaped form.
+                let path = RepoPath::from_bytes(canonical_path_identity(&item.path).as_bytes())?;
+                let disposition = policy
+                    .exclusions
+                    .exclusion(&path)
+                    .map(ManifestDisposition::Excluded)
+                    .unwrap_or(ManifestDisposition::Included);
+                let attrs_start = std::time::Instant::now();
+                let attrs =
+                    project_inode_attributes(&txn, item.position, closure.attribute_visibility())
+                        .map_err(repo_error)?;
+                if debug_tree && attrs_start.elapsed().as_millis() > 100 {
+                    eprintln!(
+                        "PTREE attrs slow path={} ms={}",
+                        path.escaped(),
+                        attrs_start.elapsed().as_millis()
+                    );
+                }
+                if attrs.is_conflicted() {
+                    return Err(ProjectTreeError::Repository(format!(
+                        "inode attributes conflict at '{}'",
+                        path.escaped()
+                    )));
+                }
+                let materialization = attrs.materialization;
+                let bytes = match spans
+                    .render_if_present(item.inode)
+                    .map_err(ProjectTreeError::from)?
+                {
+                    Some(content) => content,
+                    None => super::content::retrieve_content_with_filter_fast(
+                        &txn,
+                        &self.change_store,
+                        item.inode,
+                        item.position,
+                        RetrieveOptions::new().with_graph_visibility(closure.clone()),
+                    )
+                    .map_err(|error| ProjectTreeError::Repository(error.to_string()))?,
+                };
+                let gitlink = if materialization.kind == InodeKind::Gitlink {
+                    Some(parse_gitlink_bytes(policy.object_format, &bytes)?)
+                } else {
+                    None
+                };
+                RepositoryEntry::new(
+                    path,
+                    bytes,
+                    materialization.mode,
+                    materialization.kind,
+                    gitlink,
+                    disposition,
                 )
-                .map_err(|error| ProjectTreeError::Repository(error.to_string()))?,
-            };
-            let gitlink = if materialization.kind == InodeKind::Gitlink {
-                Some(parse_gitlink_bytes(policy.object_format, &bytes)?)
-            } else {
-                None
-            };
-            entries.push(RepositoryEntry::new(
-                path,
-                bytes,
-                materialization.mode,
-                materialization.kind,
-                gitlink,
-                disposition,
-            )?);
-        }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let manifest =
             RepositoryManifest::new(identity.set_id, policy.root().content_key, entries)?;
         ProjectTree::from_manifest(manifest, policy)

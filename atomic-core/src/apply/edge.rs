@@ -44,7 +44,7 @@
 
 use crate::change::{Change, EdgeUpdate, NewEdge, VerifiedCausalFrontier};
 use crate::pristine::GraphTxnT;
-use crate::types::{ChangePosition, EdgeKind, GraphNode, Hash, Inode, NodeId, Position};
+use crate::types::{ChangePosition, EdgeKind, GraphNode, Hash, NodeId, Position};
 
 use super::error::LocalApplyError;
 use super::graph_batch::{add_edge_with_reverse, CachedWriteGraphTxn};
@@ -207,18 +207,12 @@ fn write_new_edge(
         resolve_vertex(txn, target_pos, false)?
     };
 
-    // Resolve inode for indexing and for inode-scoped source resolution
+    // Resolve inode for indexing
     let resolved_inode = resolve_inode(txn, inode, change_id)?;
 
     let source_pos = resolve_position(txn, &edge.from, change_id)?;
-    let source = resolve_exact_source_edge(
-        txn,
-        resolved_inode,
-        source_pos,
-        target,
-        edge.previous,
-        previous_introducer,
-    )?;
+    let source =
+        resolve_exact_source_edge(txn, source_pos, target, edge.previous, previous_introducer)?;
 
     // Parse the edge kind for semantic dispatch.
     // `edge.flag` is still `EdgeFlags` (wire format from the change), so we
@@ -273,13 +267,12 @@ fn write_new_edge(
 /// Resolve the source vertex of an edge update: the vertex at `position`
 /// that holds exactly the `previous` edge into `target`.
 ///
-/// Candidates come from the file's own vertex index first (a zero-length
-/// vertex of a neighbouring file can sit at the same position; see
-/// `CachedWriteGraphTxn::find_block_end_in_inode`), then from the global
-/// span lookups; only candidates carrying the exact prior edge qualify.
+/// Candidates come from the in-memory per-change span index (covering any
+/// empty marker at `position`, any non-empty span ending at or containing
+/// `position`, and any non-empty span starting at `position`); only candidates
+/// carrying the exact prior edge qualify.
 fn resolve_exact_source_edge(
     txn: &CachedWriteGraphTxn<'_, '_>,
-    inode: Option<Inode>,
     position: Position<NodeId>,
     target: GraphNode<NodeId>,
     previous: crate::types::EdgeFlags,
@@ -298,18 +291,14 @@ fn resolve_exact_source_edge(
         });
     }
 
-    let mut candidates = Vec::with_capacity(4);
-    let mut consider = |candidate: Option<GraphNode<NodeId>>| {
-        if let Some(candidate) = candidate.filter(|candidate| !candidates.contains(candidate)) {
-            candidates.push(candidate);
-        }
-    };
-    if let Some(inode) = inode {
-        consider(txn.find_block_end_in_inode(inode, position).ok().flatten());
-        consider(txn.find_block_in_inode(inode, position).ok().flatten());
-    }
-    consider(txn.find_block_end(position).ok());
-    consider(txn.find_block(position).ok());
+    let candidates =
+        txn.candidate_vertices_at(position)
+            .map_err(|error| LocalApplyError::Internal {
+                message: format!(
+                    "failed to locate candidate sources at {}: {}",
+                    position, error
+                ),
+            })?;
 
     let mut matching = Vec::new();
     for candidate in candidates {

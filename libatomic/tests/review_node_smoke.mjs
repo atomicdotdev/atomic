@@ -13,7 +13,7 @@ const native = addon.exports;
 const root = protobuf.Root.fromDescriptor(native.descriptor()).resolveAll();
 const review = root.lookupService('atomic.ReviewService');
 assert.deepEqual(Object.keys(review.methods).sort(), [
-  'ApproveReview', 'CancelReviewJob', 'GenerateReview', 'GetReview',
+  'ApproveReview', 'CancelReviewJob', 'FindSourceReviews', 'GenerateReview', 'GetReview',
   'InspectReviews', 'OpenReview', 'PrepareSourceReview', 'RenderReview',
 ].sort());
 
@@ -42,6 +42,11 @@ const id = JSON.parse(Buffer.from(opened.review.payload).toString('utf8')).inten
 const detail = await call('ReviewService', 'GetReview', { repository, reviewIntent: id });
 assert.equal(detail.subjectRef, prepared.subjectRef);
 assert.ok(detail.sourceHash);
+const lookup = await call('ReviewService', 'FindSourceReviews', {
+  repository, sourceIntent: process.env.ATOMIC_REVIEW_TEST_SOURCE,
+});
+assert.equal(lookup.reviews.schema, 'atomic.review.lookup.v1');
+assert.equal(JSON.parse(Buffer.from(lookup.reviews.payload).toString('utf8'))[0].intent, id);
 const html = await call('ReviewService', 'RenderReview', {
   repository, selection: { view: process.env.ATOMIC_REVIEW_TEST_VIEW }, format: 2,
 });

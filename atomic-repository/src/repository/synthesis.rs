@@ -880,10 +880,30 @@ pub(crate) fn finalize_classified_change(
     let hash = change
         .serialize(&mut v3_bytes)
         .map_err(|error| RepositoryError::Database(error.to_string()))?;
-    let (final_change, verified_hash) = Change::deserialize(&mut v3_bytes.as_slice())
+    // Pin the resolved wire encodings from the serialized 64-byte FileHeader so
+    // any later re-serialization is byte-identical without paying for a full
+    // zstd-decompress + JSON/graph deserialize round-trip on every commit.
+    let header_bytes: &[u8; atomic_core::change::format_v3::FileHeader::SIZE] = v3_bytes
+        .get(..atomic_core::change::format_v3::FileHeader::SIZE)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            RepositoryError::Database("serialized change shorter than V3 file header".into())
+        })?;
+    let file_header = atomic_core::change::format_v3::FileHeader::from_bytes(header_bytes)
         .map_err(|error| RepositoryError::Database(error.to_string()))?;
-    debug_assert_eq!(hash, verified_hash);
-    Ok((final_change, v3_bytes, hash))
+    change.graph_encoding = if file_header.has_graph_fields() {
+        atomic_core::change::format_v3::graph_fields::GraphEncoding::FieldsV1
+    } else {
+        atomic_core::change::format_v3::graph_fields::GraphEncoding::Raw
+    };
+    change.semantic_encoding = if file_header.has_predictive_semantics() {
+        atomic_core::change::format_v3::semantic::SemanticEncoding::PredictiveV2
+    } else if file_header.has_compact_semantics() {
+        atomic_core::change::format_v3::semantic::SemanticEncoding::Compact
+    } else {
+        atomic_core::change::format_v3::semantic::SemanticEncoding::Raw
+    };
+    Ok((change, v3_bytes, hash))
 }
 
 /// One replayed branch of the expected semantic domain for one path
@@ -1282,6 +1302,13 @@ fn change_wrote_leaf(
         }
     }
     false
+}
+
+/// Amortized per-batch caches shared across commits inside one
+/// `GitGraphImportSession::publish` write transaction.
+pub(super) struct BatchSynthesisState<'a> {
+    pub(super) graph_cache: &'a mut atomic_core::apply::ApplyGraphCache,
+    pub(super) tree_projection: &'a mut super::deferred_tree::BatchTreeProjection,
 }
 
 impl Repository {
@@ -2954,7 +2981,89 @@ impl Repository {
         parent_interpretation_closure: &[Hash],
         supersede: &[Hash],
     ) -> Result<ImportWriteOutcome, RepositoryError> {
-        use crate::apply::write_change_to_graph;
+        self.apply_synthesized_change_in_txn_inner(
+            txn,
+            view_name,
+            hash,
+            v3_bytes,
+            final_change,
+            deleted_paths,
+            preserve_existing_tree_paths,
+            options,
+            assembly_excluded,
+            expectation,
+            git_commit_sha,
+            parent_interpretation_closure,
+            supersede,
+            None,
+        )
+    }
+
+    /// Batch variant of [`Self::apply_synthesized_change_in_txn`] for multi-commit
+    /// private-stage transactions (`GitGraphImportSession::publish`).
+    ///
+    /// Shares the monotonic `ApplyGraphCache` and `BatchTreeProjection` across
+    /// commits in the batch so `VertexSpanIndex`, ID lookups, conflict-cache
+    /// refresh, and `deferred-tree-ops.json` flushing are amortized per batch
+    /// instead of repeated per commit. The caller MUST finish the
+    /// `BatchTreeProjection` before committing the transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_synthesized_change_in_batch_txn(
+        &self,
+        txn: &mut atomic_core::pristine::WriteTxn<'_>,
+        view_name: &str,
+        hash: &Hash,
+        v3_bytes: &[u8],
+        final_change: &Change,
+        deleted_paths: &[String],
+        preserve_existing_tree_paths: bool,
+        options: &crate::InsertOptions,
+        assembly_excluded: &[Hash],
+        expectation: &StagedExpectation,
+        git_commit_sha: Option<&str>,
+        parent_interpretation_closure: &[Hash],
+        supersede: &[Hash],
+        batch: &mut BatchSynthesisState<'_>,
+    ) -> Result<ImportWriteOutcome, RepositoryError> {
+        self.apply_synthesized_change_in_txn_inner(
+            txn,
+            view_name,
+            hash,
+            v3_bytes,
+            final_change,
+            deleted_paths,
+            preserve_existing_tree_paths,
+            options,
+            assembly_excluded,
+            expectation,
+            git_commit_sha,
+            parent_interpretation_closure,
+            supersede,
+            Some(batch),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_synthesized_change_in_txn_inner(
+        &self,
+        txn: &mut atomic_core::pristine::WriteTxn<'_>,
+        view_name: &str,
+        hash: &Hash,
+        v3_bytes: &[u8],
+        final_change: &Change,
+        deleted_paths: &[String],
+        preserve_existing_tree_paths: bool,
+        options: &crate::InsertOptions,
+        assembly_excluded: &[Hash],
+        expectation: &StagedExpectation,
+        git_commit_sha: Option<&str>,
+        parent_interpretation_closure: &[Hash],
+        supersede: &[Hash],
+        mut batch: Option<&mut BatchSynthesisState<'_>>,
+    ) -> Result<ImportWriteOutcome, RepositoryError> {
+        use crate::apply::{
+            write_change_to_graph_with_cache, write_span_hunks_with_index_and_cache,
+        };
         use atomic_core::apply::compute_new_state;
 
         let span_change = final_change.hashed.span.is_some();
@@ -3060,7 +3169,7 @@ impl Repository {
                 crate::InsertStats::new(),
             )
         } else if span_change {
-            crate::apply::write_span_hunks_with_index(
+            write_span_hunks_with_index_and_cache(
                 txn,
                 view_name,
                 change_id,
@@ -3068,10 +3177,11 @@ impl Repository {
                 final_change,
                 options,
                 false,
+                batch.as_deref_mut().map(|state| &mut *state.graph_cache),
             )
             .map_err(|error| RepositoryError::Apply(error.to_string()))?
         } else {
-            write_change_to_graph(
+            write_change_to_graph_with_cache(
                 txn,
                 view_name,
                 change_id,
@@ -3079,6 +3189,7 @@ impl Repository {
                 final_change,
                 options,
                 false,
+                batch.as_deref_mut().map(|state| &mut *state.graph_cache),
             )
             .map_err(|e| RepositoryError::Apply(e.to_string()))?
         };
@@ -3203,12 +3314,20 @@ impl Repository {
             failpoints::semantic_corrupt_leaf_owner(&mut *txn, &untouched_paths)?;
             failpoints::semantic_corrupt_trunk_deleted(&mut *txn, &untouched_paths)?;
         }
-        self.apply_tree_projection(
-            txn,
-            &tree_projection,
-            view_name,
-            preserve_existing_tree_paths,
-        )?;
+        if let Some(state) = batch {
+            debug_assert!(
+                preserve_existing_tree_paths,
+                "batch tree projection is only valid when preserving existing TREE paths"
+            );
+            self.record_batch_tree_projection(state.tree_projection, txn, &tree_projection)?;
+        } else {
+            self.apply_tree_projection(
+                txn,
+                &tree_projection,
+                view_name,
+                preserve_existing_tree_paths,
+            )?;
+        }
         let projection_done = commit_start.elapsed();
 
         // CB-9B review B4 + C4: align the published target to the exact
@@ -3448,6 +3567,29 @@ impl Repository {
         staged_hash: &Hash,
         verify_effective: bool,
     ) -> Result<(), RepositoryError> {
+        self.verify_staged_projection_returning_tree(
+            txn,
+            view_name,
+            final_change,
+            assembly_excluded,
+            expectation,
+            staged_hash,
+            verify_effective,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_staged_projection_returning_tree(
+        &self,
+        txn: &atomic_core::pristine::WriteTxn<'_>,
+        view_name: &str,
+        final_change: &Change,
+        assembly_excluded: &[Hash],
+        expectation: &StagedExpectation,
+        staged_hash: &Hash,
+        verify_effective: bool,
+    ) -> Result<Option<super::deferred_tree::TreeProjection>, RepositoryError> {
         use atomic_core::pristine::TreeTxnT;
 
         // 1. Resolution frontier verification against the dependency index.
@@ -3489,7 +3631,9 @@ impl Repository {
         };
 
         if let Some(tree) = &expectation.tree {
-            return self.verify_staged_full_tree(txn, &visibility, final_change, tree, staged_hash);
+            return self
+                .verify_staged_full_tree(txn, &visibility, final_change, tree, staged_hash)
+                .map(Some);
         }
 
         // 3. Staged per-path projection equality (legacy touched-path check;
@@ -3580,7 +3724,7 @@ impl Repository {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Full staged tree equivalence (review R3): the complete staged
@@ -3605,7 +3749,7 @@ impl Repository {
         final_change: &Change,
         expected_tree: &StagedTreeExpectation,
         staged_hash: &Hash,
-    ) -> Result<(), RepositoryError> {
+    ) -> Result<super::deferred_tree::TreeProjection, RepositoryError> {
         let verify_start = std::time::Instant::now();
         let projection = self.project_tree_for_visibility(txn, visibility)?;
         use atomic_core::pristine::{CapabilityTxnT, SPAN_RANGE_CAPABILITY};
@@ -3666,12 +3810,13 @@ impl Repository {
                     ),
                 });
             }
-            let rendered = if super::content::has_visible_span_root(
-                txn,
-                &self.change_store,
-                item.inode,
-                visibility,
-            )? {
+            let rendered = if span_context.is_some()
+                && super::content::has_visible_span_root(
+                    txn,
+                    &self.change_store,
+                    item.inode,
+                    visibility,
+                )? {
                 span_context
                     .as_ref()
                     .ok_or_else(|| {
@@ -3965,6 +4110,22 @@ impl Repository {
                     .ok_or_else(|| RepositoryError::InvalidOperation {
                         message: format!("closure change {change_id:?} has no external hash"),
                     })?;
+                // Graph-only changes carry zero semantic sections; skip reading
+                // and decompressing their full payload when the 64-byte V3
+                // FileHeader already confirms semantic_section_count == 0.
+                let change_path = self.change_store.change_path(&change_hash);
+                let header_confirms_no_semantics = std::fs::File::open(&change_path)
+                    .ok()
+                    .and_then(|mut file| {
+                        use std::io::Read;
+                        let mut buf = [0u8; atomic_core::change::format_v3::FileHeader::SIZE];
+                        file.read_exact(&mut buf).ok()?;
+                        atomic_core::change::format_v3::FileHeader::from_bytes(&buf).ok()
+                    })
+                    .is_some_and(|header| header.semantic_section_count == 0);
+                if header_confirms_no_semantics {
+                    continue;
+                }
                 let change = self.load_change(&change_hash).map_err(|e| {
                     RepositoryError::InvalidOperation {
                         message: format!("cannot load closure change: {e}"),
@@ -4031,7 +4192,7 @@ impl Repository {
                 });
             }
         }
-        Ok(())
+        Ok(projection)
     }
 
     /// Exact semantic closure verification (review B2 / B4): replay every

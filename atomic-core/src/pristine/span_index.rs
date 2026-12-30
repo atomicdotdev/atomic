@@ -26,6 +26,13 @@ impl VertexSpanIndex {
         self.spans.contains_key(&change_id)
     }
 
+    /// Register a newly applied change that has no pre-existing rows in GRAPH
+    /// so every vertex written for it is tracked in memory without needing a
+    /// later GRAPH range scan.
+    pub(crate) fn init_new_change(&mut self, change_id: u64) {
+        self.spans.entry(change_id).or_default();
+    }
+
     /// Install the full span set for a change (called once after a range scan).
     pub(crate) fn insert_change(&mut self, change_id: u64, set: BTreeSet<(u64, u64)>) {
         self.spans.insert(change_id, set);
@@ -39,6 +46,41 @@ impl VertexSpanIndex {
         if let Some(set) = self.spans.get_mut(&change_id) {
             set.insert((start, end));
         }
+    }
+
+    /// Whether the exact span `(start, end)` is present for an already-loaded change.
+    pub(crate) fn contains_span(&self, change_id: u64, start: u64, end: u64) -> bool {
+        self.spans
+            .get(&change_id)
+            .is_some_and(|set| set.contains(&(start, end)))
+    }
+
+    /// All spans in an already-loaded change that touch `target`:
+    /// an empty marker at `target`, a non-empty span ending at or containing
+    /// `target`, and any non-empty span starting at `target`.
+    pub(crate) fn candidates_at(&self, change_id: u64, target: u64) -> Vec<(u64, u64)> {
+        let Some(set) = self.spans.get(&change_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(3);
+        if set.contains(&(target, target)) {
+            out.push((target, target));
+        }
+        for &(s, e) in set.range(..(target, 0u64)).rev() {
+            if s == e {
+                continue;
+            }
+            if e == target || (s <= target && target < e) {
+                out.push((s, e));
+            }
+            break;
+        }
+        for &(s, e) in set.range((target, 0u64)..=(target, u64::MAX)) {
+            if s != e {
+                out.push((s, e));
+            }
+        }
+        out
     }
 
     /// Resolve the span containing `target` (preferring a non-empty span over

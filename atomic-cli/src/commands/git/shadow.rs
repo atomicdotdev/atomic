@@ -26,8 +26,8 @@ use atomic_objects::content_key;
 use atomic_repository::{
     compare_project_state, compare_project_state_tolerating_untracked, compare_project_to_index,
     compare_project_to_worktree, compare_project_to_worktree_with_index, observe_git_index,
-    observe_worktree, ConversionPolicy, EquivalenceClaims, GitAttributesFilter, GitObjectKind,
-    ManifestRoot, MismatchKind, ProjectTree, Repository,
+    observe_worktree_tracked, ConversionPolicy, EquivalenceClaims, GitAttributesFilter,
+    GitObjectKind, ManifestRoot, MismatchKind, ProjectTree, Repository,
 };
 
 use crate::error::{CliError, CliResult};
@@ -326,7 +326,7 @@ fn verify_git_publication_with_policy(
     let filter = GitAttributesFilter::new(repo_root, filters);
     let index = observe_git_index(repo_root, &policy)
         .map_err(|error| git_error(format!("cannot observe Git index: {error}")))?;
-    let worktree = observe_worktree(repo_root, Some(&index), &filter, &policy)
+    let worktree = observe_worktree_tracked(repo_root, &project, &index, &filter, &policy)
         .map_err(|error| git_error(format!("cannot observe Git worktree: {error}")))?;
     let report = if require_index_equivalence {
         let claims = EquivalenceClaims {
@@ -1803,7 +1803,7 @@ fn build_switch_projection(
         &projected_tree,
         atomic_repository::ProjectionParents::Single { parent },
         &atomic_repository::ProjectionCommitInput {
-            message: projection_message_for(record_metadata, view, state),
+            message: projection_message_for(repo, record_metadata, view, state),
             set_id,
             state: state_merkle,
             binding_id: None,
@@ -1827,15 +1827,24 @@ fn build_switch_projection(
 }
 
 fn projection_message_for(
+    repo: &Repository,
     record_metadata: Option<&RecordProjectionMetadata>,
     view: &str,
     state: &str,
 ) -> String {
     match record_metadata {
-        Some(RecordProjectionMetadata { change_hash }) => format!(
-            "Atomic record projection\n\nAtomic-View: {view}\nAtomic-State: {state}\nAtomic-Changes: {}\n",
-            atomic_core::types::Base32::to_base32(change_hash)
-        ),
+        Some(RecordProjectionMetadata { change_hash }) => {
+            let subject = repo
+                .load_change(change_hash)
+                .ok()
+                .map(|change| change.hashed.header.message.trim().to_string())
+                .filter(|msg| !msg.is_empty())
+                .unwrap_or_else(|| "Atomic record projection".to_string());
+            format!(
+                "{subject}\n\nAtomic-View: {view}\nAtomic-State: {state}\nAtomic-Changes: {}\n",
+                atomic_core::types::Base32::to_base32(change_hash)
+            )
+        }
         None => format!(
             "Atomic shadow switch projection\n\nAtomic-View: {view}\nAtomic-State: {state}\n"
         ),

@@ -82,7 +82,7 @@ use atomic_core::types::{
 };
 use atomic_repository::{
     compare_project_state, compare_project_state_tolerating_untracked, git_resolution_metadata,
-    git_synthesis_metadata, graph_visibility_closure, observe_git_index, observe_worktree,
+    git_synthesis_metadata, graph_visibility_closure, observe_git_index, observe_worktree_tracked,
     verify_prospective_equivalence, ContentFilter, ConversionPolicy, EquivalenceClaims,
     EquivalenceReport, ExclusionPolicy, GitAttributesFilter, GitResolutionOrigin,
     GitSynthesisOrigin, LossNote, ManifestDisposition, MoveBasis, MoveEvidence,
@@ -132,6 +132,9 @@ pub struct ImportStats {
     pub phase2_duration: std::time::Duration,
     /// Files processed across all commits.
     pub files_processed: usize,
+    /// Verified final `ProjectTree` and view Merkle state from direct stream
+    /// promotion, reusable by checkpoint refresh when the view has not moved.
+    pub verified_project: Option<(atomic_core::types::Merkle, atomic_repository::ProjectTree)>,
 }
 
 /// CB-13C F4: the shared import aggregate emitter. `failed_after_landed`
@@ -182,6 +185,7 @@ impl Default for ImportStats {
             phase1_duration: std::time::Duration::ZERO,
             phase2_duration: std::time::Duration::ZERO,
             files_processed: 0,
+            verified_project: None,
         }
     }
 }
@@ -2061,7 +2065,11 @@ fn validate_import_tree_capabilities(
     git: &GitRepository,
     tree: &Tree<'_>,
     prefix: &str,
+    seen_trees: &mut HashSet<Oid>,
 ) -> CliResult<()> {
+    if !seen_trees.insert(tree.id()) {
+        return Ok(());
+    }
     for entry in tree.iter() {
         // CB-9C path fidelity (review R7): names are RAW bytes, canonicalized
         // through the reversible escape for display; non-UTF-8 names no
@@ -2075,10 +2083,13 @@ fn validate_import_tree_capabilities(
         };
         match (entry.kind(), entry.filemode()) {
             (Some(ObjectType::Tree), 0o040000) => {
+                if seen_trees.contains(&entry.id()) {
+                    continue;
+                }
                 let child = git.find_tree(entry.id()).map_err(|error| {
                     git_error(format!("cannot read Git tree '{path}': {error}"))
                 })?;
-                validate_import_tree_capabilities(git, &child, &path)?;
+                validate_import_tree_capabilities(git, &child, &path, seen_trees)?;
             }
             // CB-9C: the supported corpus now covers executable regular
             // files, symlinks, and gitlinks. Gitlinks are synthesized as
@@ -2115,8 +2126,19 @@ pub(crate) fn verify_complete_equivalence(
     let index = observe_git_index(root, &policy)
         .map_err(|error| git_error(format!("cannot observe Git index: {error}")))?;
     let filter = GitAttributesFilter::for_repository(root);
-    let observed = observe_worktree(root, Some(&index), &filter, &policy)
+    let observed = observe_worktree_tracked(root, &project, &index, &filter, &policy)
         .map_err(|error| git_error(format!("cannot observe Git worktree: {error}")))?;
+    verify_complete_equivalence_with_observed(&project, &index, &observed, &policy, git, context)
+}
+
+pub(crate) fn verify_complete_equivalence_with_observed(
+    project: &ProjectTree,
+    index: &atomic_repository::GitIndexState,
+    observed: &atomic_repository::WorktreeObservation,
+    policy: &ConversionPolicy,
+    git: &GitRepository,
+    context: &str,
+) -> CliResult<()> {
     let tree = git
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -2128,7 +2150,7 @@ pub(crate) fn verify_complete_equivalence(
         ..EquivalenceClaims::default()
     };
     let report =
-        compare_project_state_tolerating_untracked(&project, &index, &observed, &policy, &claims);
+        compare_project_state_tolerating_untracked(project, index, observed, policy, &claims);
     if report.is_equivalent() {
         Ok(())
     } else {
@@ -4355,12 +4377,13 @@ impl ParallelImporter {
             });
         }
 
+        let mut seen_trees = HashSet::new();
         for oid in &commit_oids {
             let tree = git
                 .find_commit(*oid)
                 .and_then(|commit| commit.tree())
                 .map_err(|error| git_error(format!("cannot read Git tree for {oid}: {error}")))?;
-            validate_import_tree_capabilities(&git, &tree, "")?;
+            validate_import_tree_capabilities(&git, &tree, "", &mut seen_trees)?;
         }
 
         let step = Instant::now();

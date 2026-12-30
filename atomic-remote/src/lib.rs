@@ -148,9 +148,10 @@ pub use http::{HttpRemote, HttpRemoteConfig};
 // Storage management client
 pub use storage::StorageClient;
 pub use storage_types::{
-    AgentIdentityInfo, ApiError, ApiResponse, CreateProjectRequest, CreateWorkspaceRequest,
-    DelegationInfo, DelegationStatusInfo, EnrollAgentRequest, EpochInfo, IdentityInfo, ProjectInfo,
-    PushDelegationRequest, ResponseMetadata, RevokeDelegationRequest, UpdateProjectRequest,
+    AgentIdentityInfo, ApiError, ApiResponse, CreateHookRequest, CreateProjectRequest,
+    CreateWorkspaceRequest, DelegationInfo, DelegationStatusInfo, EnrollAgentRequest, EpochInfo,
+    HookInfo, HookSecretInfo, IdentityInfo, ProjectInfo, PushDelegationRequest, ResponseMetadata,
+    RevokeDelegationRequest, RotatedHookInfo, UpdateHookRequest, UpdateProjectRequest,
     UpdateWorkspaceRequest, Visibility, WorkspaceInfo,
 };
 
