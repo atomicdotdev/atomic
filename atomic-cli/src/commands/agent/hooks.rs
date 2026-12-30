@@ -760,15 +760,11 @@ fn try_reconcile_clean_git_for_agent_start(repository_root: &std::path::Path) ->
     drop(git);
     match crate::commands::git::shim::reconcile_at(repository_root) {
         Ok(()) => {
-            log::info!(
-                "hooks: reconciled clean Git branch movement before agent session startup"
-            );
+            log::info!("hooks: reconciled clean Git branch movement before agent session startup");
             true
         }
         Err(error) => {
-            log::debug!(
-                "hooks: clean Git auto-reconcile before agent start declined: {error}"
-            );
+            log::debug!("hooks: clean Git auto-reconcile before agent start declined: {error}");
             false
         }
     }

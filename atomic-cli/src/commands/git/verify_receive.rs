@@ -559,7 +559,14 @@ mod tests {
         let tree = git.find_tree(builder.write().unwrap()).unwrap();
         let sig = git2::Signature::now("Attacker", "a@example.com").unwrap();
         let stacked = git
-            .commit(None, &sig, &sig, "plain unprojected commit", &tree, &[&parent])
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "plain unprojected commit",
+                &tree,
+                &[&parent],
+            )
             .unwrap();
 
         let error = verify_receive_updates(

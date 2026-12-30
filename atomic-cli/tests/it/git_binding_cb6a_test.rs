@@ -527,7 +527,12 @@ fn verify_resolves_fetched_binding_ref_without_local_store() {
     let receiver = temp.path().join("receiver");
     assert!(
         Command::new("git")
-            .args(["clone", "-q", remote.to_str().unwrap(), receiver.to_str().unwrap()])
+            .args([
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                receiver.to_str().unwrap()
+            ])
             .status()
             .expect("clone")
             .success(),
@@ -568,11 +573,18 @@ fn verify_resolves_fetched_binding_ref_without_local_store() {
 
     // Verify by full hex AND by short prefix even though the local redb store
     // holds zero bindings.
-    let verified = atomic(&receiver, &home, &["git", "shim", "binding", "verify", &id_hex]);
+    let verified = atomic(
+        &receiver,
+        &home,
+        &["git", "shim", "binding", "verify", &id_hex],
+    );
     assert_success(&verified, "verify fetched binding by full id");
     let verified_out = String::from_utf8_lossy(&verified.stdout);
     assert!(verified_out.contains("recomputed-ok"), "{verified_out}");
-    assert!(verified_out.contains("provenance: trusted"), "{verified_out}");
+    assert!(
+        verified_out.contains("provenance: trusted"),
+        "{verified_out}"
+    );
 
     let verified_prefix = atomic(
         &receiver,

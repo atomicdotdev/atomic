@@ -565,7 +565,9 @@ impl Command for Shim {
                 };
                 hooks::enable_shim(&root, *mirror_ignores)?;
                 if record_shim_opt_in(&root, true)? {
-                    print_info("Enabled Git shim in .atomic/config.toml ([git.shim] enabled = true).");
+                    print_info(
+                        "Enabled Git shim in .atomic/config.toml ([git.shim] enabled = true).",
+                    );
                 }
                 enroll_local_signing_identities_in_trust(&root)?;
                 if let Err(refusal) = shim_config(&root)?.git.shim.default_enablement() {

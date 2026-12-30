@@ -613,15 +613,46 @@ fn enable_trusts_host_identity_so_completed_agent_session_pushes_cleanly() {
     );
 
     // Initialize bare remote + plain Git checkout.
-    assert!(run_git_in(temp.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]).status.success());
-    assert!(run_git_in(&repo_dir, &["init", "-q", "-b", "main"]).status.success());
-    assert!(run_git_in(&repo_dir, &["config", "user.name", "Dev"]).status.success());
-    assert!(run_git_in(&repo_dir, &["config", "user.email", "dev@example.invalid"]).status.success());
-    assert!(run_git_in(&repo_dir, &["remote", "add", "origin", remote.to_str().unwrap()]).status.success());
+    assert!(run_git_in(
+        temp.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap()
+        ]
+    )
+    .status
+    .success());
+    assert!(run_git_in(&repo_dir, &["init", "-q", "-b", "main"])
+        .status
+        .success());
+    assert!(run_git_in(&repo_dir, &["config", "user.name", "Dev"])
+        .status
+        .success());
+    assert!(
+        run_git_in(&repo_dir, &["config", "user.email", "dev@example.invalid"])
+            .status
+            .success()
+    );
+    assert!(run_git_in(
+        &repo_dir,
+        &["remote", "add", "origin", remote.to_str().unwrap()]
+    )
+    .status
+    .success());
     fs::write(repo_dir.join("app.txt"), b"base\n").unwrap();
     assert!(run_git_in(&repo_dir, &["add", "app.txt"]).status.success());
-    assert!(run_git_in(&repo_dir, &["commit", "-qm", "initial"]).status.success());
-    assert!(run_git_in(&repo_dir, &["push", "-q", "-u", "origin", "main"]).status.success());
+    assert!(run_git_in(&repo_dir, &["commit", "-qm", "initial"])
+        .status
+        .success());
+    assert!(
+        run_git_in(&repo_dir, &["push", "-q", "-u", "origin", "main"])
+            .status
+            .success()
+    );
 
     // One-command enable: auto-imports, installs hooks, anchors, and trusts
     // the host's configured identity DID in [git.trust] signers.
