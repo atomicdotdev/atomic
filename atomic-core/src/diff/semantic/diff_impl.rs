@@ -296,6 +296,8 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
 
     let old_tokens = word_result.old_tokens();
     let new_tokens = word_result.new_tokens();
+    let old_ranges = token_byte_ranges(old_tokens);
+    let new_ranges = token_byte_ranges(new_tokens);
 
     for op in word_result.ops() {
         match op {
@@ -307,8 +309,8 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
                 for (old_idx, new_idx) in old_range.clone().zip(new_range.clone()) {
                     if old_idx < old_tokens.len() && new_idx < new_tokens.len() {
                         let token = old_tokens[old_idx].clone();
-                        let old_byte_range = token_byte_range(old_tokens, old_idx);
-                        let new_byte_range = token_byte_range(new_tokens, new_idx);
+                        let old_byte_range = old_ranges[old_idx].clone();
+                        let new_byte_range = new_ranges[new_idx].clone();
 
                         changes.push(TokenChange::Unchanged {
                             token,
@@ -327,7 +329,7 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
                 for new_idx in new_range.clone() {
                     if new_idx < new_tokens.len() {
                         let token = new_tokens[new_idx].clone();
-                        let new_byte_range = token_byte_range(new_tokens, new_idx);
+                        let new_byte_range = new_ranges[new_idx].clone();
 
                         changes.push(TokenChange::Inserted {
                             token,
@@ -345,7 +347,7 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
                 for old_idx in old_range.clone() {
                     if old_idx < old_tokens.len() {
                         let token = old_tokens[old_idx].clone();
-                        let old_byte_range = token_byte_range(old_tokens, old_idx);
+                        let old_byte_range = old_ranges[old_idx].clone();
 
                         changes.push(TokenChange::Deleted {
                             token,
@@ -371,8 +373,8 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
                         if old_idx < old_tokens.len() && new_idx < new_tokens.len() {
                             let old_token = old_tokens[old_idx].clone();
                             let new_token = new_tokens[new_idx].clone();
-                            let old_byte_range = token_byte_range(old_tokens, old_idx);
-                            let new_byte_range = token_byte_range(new_tokens, new_idx);
+                            let old_byte_range = old_ranges[old_idx].clone();
+                            let new_byte_range = new_ranges[new_idx].clone();
 
                             changes.push(TokenChange::Replaced {
                                 old_token,
@@ -387,7 +389,7 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
                     for old_idx in old_range.clone() {
                         if old_idx < old_tokens.len() {
                             let token = old_tokens[old_idx].clone();
-                            let old_byte_range = token_byte_range(old_tokens, old_idx);
+                            let old_byte_range = old_ranges[old_idx].clone();
 
                             changes.push(TokenChange::Deleted {
                                 token,
@@ -399,7 +401,7 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
                     for new_idx in new_range.clone() {
                         if new_idx < new_tokens.len() {
                             let token = new_tokens[new_idx].clone();
-                            let new_byte_range = token_byte_range(new_tokens, new_idx);
+                            let new_byte_range = new_ranges[new_idx].clone();
 
                             changes.push(TokenChange::Inserted {
                                 token,
@@ -415,16 +417,18 @@ pub(super) fn convert_word_diff_to_token_changes<'a>(
     changes
 }
 
-/// Calculate the byte range for a token at a given index.
-pub(super) fn token_byte_range(tokens: &[Token<'_>], index: usize) -> Range<usize> {
+/// The byte range of each token, counting the tokens given from zero.
+///
+/// Worked out in one pass: asking for one token at a time walks the line
+/// again for every token, which a line of a million tokens never finishes.
+pub(super) fn token_byte_ranges(tokens: &[Token<'_>]) -> Vec<Range<usize>> {
     let mut offset = 0;
-    for (i, token) in tokens.iter().enumerate() {
-        let len = token.content().len();
-        if i == index {
-            return offset..(offset + len);
-        }
-        offset += len;
-    }
-    // Fallback (shouldn't happen with valid indices)
-    offset..offset
+    tokens
+        .iter()
+        .map(|token| {
+            let start = offset;
+            offset += token.content().len();
+            start..offset
+        })
+        .collect()
 }
