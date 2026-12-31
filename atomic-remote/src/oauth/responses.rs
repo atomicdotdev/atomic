@@ -3,38 +3,13 @@
 //! Split out of `oauth::mod` to keep files small: refuse redirects, read
 //! and check the status, then unwrap the `ApiResponse` envelope — both the
 //! data-carrying shape and the unit shape whose `data` is null. Unexpected
-//! bodies are never logged whole, only a bounded preview.
+//! bodies are not logged: even a short preview can contain credentials.
 
 use serde::de::DeserializeOwned;
 
 use crate::error::RemoteError;
 use crate::oauth::OAuthClient;
 use crate::storage_types::ApiResponse;
-
-/// How much of an undeserializable response body to quote at debug level.
-///
-/// Bounded — and never the whole body — because an unexpected response is
-/// exactly the payload a confused or hostile endpoint controls.
-const DEBUG_BODY_PREVIEW_BYTES: usize = 256;
-
-/// Truncate `s` to at most `max` bytes without splitting a UTF-8 character.
-///
-/// Same shape as `storage::preview`; kept local because that one is private.
-fn preview(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}… ({} bytes total)", &s[..end], s.len())
-}
-
-/// Bounded debug preview of an unexpected response body.
-fn body_preview(body: &str) -> String {
-    preview(body, DEBUG_BODY_PREVIEW_BYTES)
-}
 
 impl OAuthClient {
     /// Refuse redirects, check the status, and read the body. Shared by the
@@ -83,11 +58,7 @@ impl OAuthClient {
         let body = self.preflight(resp).await?;
 
         let api_resp: ApiResponse<T> = serde_json::from_str(&body).map_err(|e| {
-            log::debug!(
-                "Undeserializable response body ({} bytes): {}",
-                body.len(),
-                body_preview(&body)
-            );
+            log::debug!("Undeserializable OAuth response ({} bytes)", body.len());
             RemoteError::other(format!("invalid response JSON: {e}"))
         })?;
 
@@ -105,11 +76,7 @@ impl OAuthClient {
 
         let api_resp: ApiResponse<serde_json::Value> =
             serde_json::from_str(&body).map_err(|e| {
-                log::debug!(
-                    "Undeserializable response body ({} bytes): {}",
-                    body.len(),
-                    body_preview(&body)
-                );
+                log::debug!("Undeserializable OAuth response ({} bytes)", body.len());
                 RemoteError::other(format!("invalid response JSON: {e}"))
             })?;
 
