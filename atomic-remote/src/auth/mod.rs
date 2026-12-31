@@ -48,6 +48,7 @@ pub enum AuthError {
 pub type AuthResult<T> = Result<T, AuthError>;
 
 pub mod delegation;
+pub mod human;
 pub mod token;
 
 /// Environment override naming the agent identity to authenticate as.

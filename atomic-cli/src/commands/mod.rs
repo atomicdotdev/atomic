@@ -70,6 +70,7 @@ use crate::error::{CliError, CliResult};
 
 // Phase 2: Core Local Commands
 pub mod add;
+pub mod auth;
 pub mod change;
 pub mod compact;
 pub mod complete;
@@ -145,6 +146,7 @@ pub mod team;
 // Re-export command structs for convenience
 pub use add::Add;
 pub use agent::Agent;
+pub use auth::AuthCmd;
 pub use blame::Blame;
 pub use change::ChangeCmd;
 pub use clone::Clone;

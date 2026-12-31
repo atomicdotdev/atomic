@@ -68,6 +68,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use commands::{
     Add,
     Agent,
+    AuthCmd,
     Blame,
     ChangeCmd,
     Clone,
@@ -596,6 +597,27 @@ enum Commands {
     /// ```
     Identity(Identity),
 
+    /// Approve and manage application access to your account (OAuth).
+    ///
+    /// The human half of the OAuth device flow: applications show you a
+    /// user code, and `atomic auth connect` displays what approving means
+    /// before recording your explicit yes or no. `connections` and `revoke`
+    /// manage the grants you have already given.
+    ///
+    /// # Examples
+    ///
+    /// ```text
+    /// # Approve a pending device authorization
+    /// atomic auth connect ABCD-1234 --server-url https://atomic.storage
+    ///
+    /// # List active application grants
+    /// atomic auth connections --server-url https://atomic.storage
+    ///
+    /// # Revoke a grant
+    /// atomic auth revoke 11111111-2222-3333-4444-555555555555 --server-url https://atomic.storage
+    /// ```
+    Auth(AuthCmd),
+
     /// Manage remote repositories.
     ///
     /// Add, remove, list, and modify named remotes that can be used
@@ -1113,6 +1135,8 @@ fn main() {
         Commands::Clone(clone) => clone.run(),
 
         Commands::Identity(identity) => identity.run(),
+
+        Commands::Auth(auth) => auth.run(),
 
         Commands::Remote(remote) => remote.run(),
 

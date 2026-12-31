@@ -124,6 +124,7 @@
 pub mod auth;
 pub mod error;
 pub mod http;
+pub mod oauth;
 pub mod storage;
 pub mod storage_types;
 pub mod streaming;
@@ -153,6 +154,11 @@ pub use storage_types::{
     HookInfo, HookSecretInfo, IdentityInfo, ProjectInfo, PushDelegationRequest, ResponseMetadata,
     RevokeDelegationRequest, RotatedHookInfo, UpdateHookRequest, UpdateProjectRequest,
     UpdateWorkspaceRequest, Visibility, WorkspaceInfo,
+};
+
+// OAuth device approval and application grants
+pub use oauth::{
+    ApplicationGrantResponse, DeviceApprovalRequest, DeviceAuthorizationDetails, OAuthClient,
 };
 
 // Protocol types
