@@ -71,7 +71,7 @@ impl HumanIdentityResolution {
 ///
 /// Reads the local identity store and the global config's server profiles;
 /// `ATOMIC_AGENT_IDENTITY` is never consulted. See the module docs for the
-/// precedence, and [`select_human_identity`] for the testable core.
+/// precedence.
 ///
 /// # Errors
 ///

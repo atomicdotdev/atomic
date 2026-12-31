@@ -42,7 +42,7 @@ pub struct AuthConnect {
     #[arg(required = true)]
     pub user_code: String,
 
-    /// Absolute URL of the server (e.g. https://atomic.storage), exactly as
+    /// Absolute URL of the server (e.g. <https://atomic.storage>), exactly as
     /// the application gave it. Never defaulted.
     #[arg(long, required = true)]
     pub server_url: Option<String>,

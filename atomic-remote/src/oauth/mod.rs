@@ -10,7 +10,7 @@
 //! tokens are redeemed by the confidential UI backend, not by this client.
 //! This module only reads pending requests, posts approval/denial, lists the
 //! caller's grants, and revokes them — all wrapped in the standard
-//! [`ApiResponse`] envelope.
+//! [`ApiResponse`](crate::storage_types::ApiResponse) envelope.
 //!
 //! # URL safety
 //!

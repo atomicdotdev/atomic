@@ -24,7 +24,7 @@ use crate::output::{print_hint, print_section, Column, Table};
 #[derive(Debug, Parser, Default)]
 #[command(name = "connections", visible_alias = "grants")]
 pub struct AuthConnections {
-    /// Absolute URL of the server (e.g. https://atomic.storage). Never
+    /// Absolute URL of the server (e.g. <https://atomic.storage>). Never
     /// defaulted.
     #[arg(long, required = true)]
     pub server_url: Option<String>,

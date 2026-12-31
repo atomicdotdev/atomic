@@ -29,7 +29,7 @@ pub struct AuthRevoke {
     #[arg(required = true)]
     pub grant_id: String,
 
-    /// Absolute URL of the server (e.g. https://atomic.storage). Never
+    /// Absolute URL of the server (e.g. <https://atomic.storage>). Never
     /// defaulted.
     #[arg(long, required = true)]
     pub server_url: Option<String>,
