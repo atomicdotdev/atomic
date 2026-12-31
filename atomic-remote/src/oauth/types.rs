@@ -68,10 +68,12 @@ pub struct ApplicationGrantResponse {
 
 /// Body for approve/deny: the request ID fetched from the pending request,
 /// proving the client saw the same request it is deciding on.
+///
+/// Serialized as `{"request_id":"…"}` exactly as the approval contract
+/// specifies; the camelCase spelling is accepted on read for tolerance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DeviceApprovalRequest {
-    #[serde(alias = "request_id")]
+    #[serde(alias = "requestId")]
     pub request_id: uuid::Uuid,
 }
 
@@ -153,12 +155,22 @@ mod tests {
     }
 
     #[test]
-    fn approval_request_serializes_camel_case_request_id() {
+    fn approval_request_serializes_the_contract_field() {
         let body = DeviceApprovalRequest {
             request_id: "11111111-2222-3333-4444-555555555555".parse().unwrap(),
         };
+        // The contract's JSON is `{"request_id": UUID}` — asserted against a
+        // literal, not against this struct's own derive.
         let json = serde_json::to_string(&body).unwrap();
-        assert!(json.contains("\"requestId\""), "{json}");
+        assert_eq!(
+            json,
+            r#"{"request_id":"11111111-2222-3333-4444-555555555555"}"#
+        );
+        // The camelCase spelling is tolerated on read.
+        let back: DeviceApprovalRequest =
+            serde_json::from_str(r#"{"requestId":"11111111-2222-3333-4444-555555555555"}"#)
+                .unwrap();
+        assert_eq!(back.request_id, body.request_id);
         let back: DeviceApprovalRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.request_id, body.request_id);
     }

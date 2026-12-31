@@ -270,11 +270,12 @@ fn connect_yes_approves_as_the_profile_bound_human() {
         "{}",
         log[1]
     );
+    // The body is checked against the contract's literal JSON
+    // `{"request_id": UUID}` — not against this crate's own serialization.
     let body = log[1].split("\r\n\r\n").nth(1).unwrap_or_default();
-    let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(
-        parsed["requestId"].as_str().unwrap(),
-        "11111111-2222-3333-4444-555555555555"
+        body.trim(),
+        r#"{"request_id":"11111111-2222-3333-4444-555555555555"}"#
     );
 
     // The credential is the bound human's key — not the default identity's,

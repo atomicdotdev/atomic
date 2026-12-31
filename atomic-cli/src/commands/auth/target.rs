@@ -134,10 +134,10 @@ pub async fn resolve_auth_target(
 
 /// Prompt for an identity when none resolved unambiguously.
 ///
-/// Lists the local **human** identities (agent identities are never offered
-/// for these commands) and reads a numbered choice. Fails when stdin is not
-/// a terminal (nothing to prompt), when no human identity exists, or when
-/// the input is not a valid choice.
+/// Lists the local **user** identities (`is_user()`: neither `Agent` nor
+/// `Delegated` identities are ever offered for these commands) and reads a
+/// numbered choice. Fails when stdin is not a terminal (nothing to prompt),
+/// when no user identity exists, or when the input is not a valid choice.
 fn prompt_identity_selection(reason: &str) -> CliResult<Identity> {
     if !std::io::stdin().is_terminal() {
         return Err(CliError::InvalidArgument {
@@ -154,7 +154,7 @@ fn prompt_identity_selection(reason: &str) -> CliResult<Identity> {
         .list()
         .map_err(|e| CliError::Internal(anyhow::anyhow!("Failed to list identities: {e}")))?
         .into_iter()
-        .filter(|identity| !identity.identity_type.is_delegated())
+        .filter(|identity| identity.identity_type.is_user())
         .collect();
     humans.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -186,24 +186,34 @@ fn prompt_identity_selection(reason: &str) -> CliResult<Identity> {
         .read_line(&mut input)
         .map_err(|e| CliError::Internal(anyhow::anyhow!("Failed to read input: {e}")))?;
 
-    let choice: usize = input
-        .trim()
-        .parse()
-        .map_err(|_| CliError::InvalidArgument {
-            message: format!(
-                "Invalid choice '{}'; pass --identity to select non-interactively.",
-                input.trim()
-            ),
-        })?;
+    let index = parse_menu_choice(input.trim(), humans.len())?;
     humans
         .into_iter()
-        .nth(choice - 1)
-        .ok_or_else(|| CliError::InvalidArgument {
+        .nth(index)
+        .ok_or_else(|| CliError::Internal(anyhow::anyhow!("choice lost after validation")))
+}
+
+/// Parse a numbered-menu answer into a 0-based index.
+///
+/// The menu offers `1..=count`; anything else — non-numeric, zero, or past
+/// the end — is an error naming `--identity` as the noninteractive way out.
+/// Split from the prompt so the boundary cases (0, count, count + 1, junk)
+/// are unit-testable without owning stdin.
+fn parse_menu_choice(answer: &str, count: usize) -> CliResult<usize> {
+    let invalid = || CliError::InvalidArgument {
+        message: format!("Invalid choice '{answer}'; pass --identity to select non-interactively."),
+    };
+    let choice: usize = answer.trim().parse().map_err(|_| invalid())?;
+    let index = choice.checked_sub(1).ok_or_else(invalid)?;
+    if index >= count {
+        return Err(CliError::InvalidArgument {
             message: format!(
                 "Choice {choice} is out of range; pass --identity to select \
                  non-interactively."
             ),
-        })
+        });
+    }
+    Ok(index)
 }
 
 /// Whether the approval prompt can be asked interactively.
@@ -272,5 +282,25 @@ mod tests {
             ..bound
         };
         assert_eq!(prompted.identity_provenance(), "selected interactively");
+    }
+
+    #[test]
+    fn menu_choice_boundaries_are_errors_not_panics() {
+        // In-bounds answers map to 0-based indices.
+        assert_eq!(parse_menu_choice("1", 3).unwrap(), 0);
+        assert_eq!(parse_menu_choice(" 2 ", 3).unwrap(), 1);
+        assert_eq!(parse_menu_choice("3", 3).unwrap(), 2);
+        // Zero once underflowed `choice - 1` in debug builds; it must be an
+        // error like every other out-of-range answer.
+        for bad in ["0", "4", "99", "-1", "abc", "", "1 2"] {
+            let err = parse_menu_choice(bad, 3).unwrap_err();
+            assert!(err.to_string().contains("--identity"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn menu_choice_with_a_single_candidate_still_validates() {
+        assert_eq!(parse_menu_choice("1", 1).unwrap(), 0);
+        assert!(parse_menu_choice("2", 1).is_err());
     }
 }

@@ -34,9 +34,20 @@ const MAX_USER_CODE_LEN: usize = 128;
 ///
 /// [`RemoteError::other`] with an actionable message when the URL is unusable.
 pub fn validate_server_url(raw: &str) -> Result<Url, RemoteError> {
-    let invalid = |message: String| RemoteError::other(format!("invalid --server-url: {message}"));
-    let url =
-        Url::parse(raw.trim()).map_err(|e| invalid(format!("could not parse '{raw}': {e}")))?;
+    let url = Url::parse(raw.trim()).map_err(|e| {
+        RemoteError::other(format!(
+            "invalid --server-url: could not parse '{raw}': {e}"
+        ))
+    })?;
+    check_url_rules(&url, "--server-url")?;
+    Ok(url)
+}
+
+/// The URL rules shared by the requested `--server-url` and the canonical
+/// URL a device authorization reports: absolute `https` (or `http` on a
+/// loopback host for development), no userinfo, no query, no fragment.
+fn check_url_rules(url: &Url, label: &str) -> Result<(), RemoteError> {
+    let invalid = |message: String| RemoteError::other(format!("invalid {label}: {message}"));
     match url.scheme() {
         "https" => {}
         "http" => {
@@ -65,7 +76,7 @@ pub fn validate_server_url(raw: &str) -> Result<Url, RemoteError> {
     if url.fragment().is_some() {
         return Err(invalid("must not contain a fragment".to_string()));
     }
-    Ok(url)
+    Ok(())
 }
 
 /// Whether a host is loopback (development) — plain HTTP may target it.
@@ -109,28 +120,28 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
 }
 
 /// Parse the canonical server URL reported in a device authorization and
-/// check it against the origin the request actually went to.
+/// check it against the URL the request actually went to.
 ///
 /// The displayed destination must match the real one: an approval is a
 /// security decision made against what the screen says, so a server whose
-/// canonical URL points at a different origin than the one serving the
-/// request is refused rather than papered over.
+/// canonical URL points anywhere other than the exact deployment being
+/// approved — a different origin, or the same origin with a different
+/// path prefix — is refused rather than papered over. The canonical URL is
+/// held to the same rules as `--server-url` itself (scheme, no userinfo,
+/// query, or fragment).
 ///
 /// # Errors
 ///
-/// [`RemoteError::other`] when the canonical URL is missing/malformed or
-/// names a different origin than `request_base`.
+/// [`RemoteError::other`] when the canonical URL is malformed, breaks
+/// those rules, or names a different origin or deployment path than
+/// `request_base`.
 pub fn check_canonical_server_url(request_base: &Url, canonical: &str) -> Result<Url, RemoteError> {
     let parsed = Url::parse(canonical.trim()).map_err(|e| {
         RemoteError::other(format!(
             "server reported an invalid canonical URL '{canonical}': {e}"
         ))
     })?;
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        return Err(RemoteError::other(format!(
-            "server reported a canonical URL with unsupported scheme '{canonical}'"
-        )));
-    }
+    check_url_rules(&parsed, "canonical server URL")?;
     if !same_origin(&parsed, request_base) {
         return Err(RemoteError::other(format!(
             "server reported its canonical URL as '{canonical}', which does not match \
@@ -138,7 +149,21 @@ pub fn check_canonical_server_url(request_base: &Url, canonical: &str) -> Result
             base_url_string(request_base)
         )));
     }
+    if deployment_path(&parsed) != deployment_path(request_base) {
+        return Err(RemoteError::other(format!(
+            "server reported its canonical URL as '{canonical}', which does not match \
+             the deployment path of '{}'; refusing to approve against a different \
+             destination",
+            base_url_string(request_base)
+        )));
+    }
     Ok(parsed)
+}
+
+/// The deployment path of a URL: its path with trailing slashes ignored, so
+/// `/`, an empty path, and `/atomic` vs `/atomic/` all compare equal.
+fn deployment_path(url: &Url) -> &str {
+    url.path().trim_end_matches('/')
 }
 
 /// Validate a user code for use as a single URL path segment.
@@ -247,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_server_url_must_match_origin() {
+    fn canonical_server_url_must_match_origin_and_deployment_path() {
         let base = Url::parse("https://atomic.storage").unwrap();
         assert!(check_canonical_server_url(&base, "https://atomic.storage").is_ok());
         assert!(check_canonical_server_url(&base, "https://atomic.storage:443/").is_ok());
@@ -256,6 +281,35 @@ mod tests {
         assert!(check_canonical_server_url(&base, "not-a-url").is_err());
         let err = check_canonical_server_url(&base, "https://evil.test").unwrap_err();
         assert!(err.to_string().contains("evil.test"), "{err}");
+
+        // Same origin, different deployment path: a different deployment.
+        let err = check_canonical_server_url(&base, "https://atomic.storage/atomic").unwrap_err();
+        assert!(err.to_string().contains("deployment path"), "{err}");
+        let prefixed = Url::parse("https://host.test/atomic").unwrap();
+        assert!(check_canonical_server_url(&prefixed, "https://host.test/atomic/").is_ok());
+        assert!(check_canonical_server_url(&prefixed, "https://host.test").is_err());
+        assert!(check_canonical_server_url(&prefixed, "https://host.test/other").is_err());
+    }
+
+    #[test]
+    fn canonical_server_url_honors_the_same_rules_as_the_request() {
+        let base = Url::parse("https://atomic.storage").unwrap();
+        for bad in [
+            "https://alice@atomic.storage",
+            "https://:secret@atomic.storage",
+            "https://atomic.storage?next=1",
+            "https://atomic.storage#frag",
+            "ftp://atomic.storage",
+        ] {
+            let err = check_canonical_server_url(&base, bad).unwrap_err();
+            assert!(
+                err.to_string().contains("canonical server URL"),
+                "{bad}: {err}"
+            );
+        }
+        // Loopback http stays acceptable for development.
+        let loopback = Url::parse("http://127.0.0.1:8912").unwrap();
+        assert!(check_canonical_server_url(&loopback, "http://127.0.0.1:8912").is_ok());
     }
 
     // -- path parameter validation --
