@@ -777,4 +777,73 @@ mod tests {
         // Should handle unicode without crashing
         assert!(!lines[0].tokens().is_empty());
     }
+
+    // ------------------------------------------------------------------------
+    // Over-long lines
+    // ------------------------------------------------------------------------
+
+    /// One line of minified JSON, `len` bytes long.
+    fn minified_json(len: usize) -> Vec<u8> {
+        let mut line = Vec::with_capacity(len);
+        while line.len() < len {
+            line.extend_from_slice(br#"{"key":"value","n":42},"#);
+        }
+        line.truncate(len);
+        line
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_one_token() {
+        let line = minified_json(TokenizeOptions::DEFAULT_MAX_LINE_LENGTH + 1);
+        let tokenized = ContentTokenizer::tokenize_line(&line, &TokenizeOptions::default());
+
+        assert_eq!(tokenized.token_count(), 1);
+        let token = &tokenized.tokens()[0];
+        assert_eq!(token.kind(), TokenKind::Other);
+        assert_eq!(token.content(), line.as_slice());
+        assert_eq!(token.byte_range(), 0..line.len());
+        assert_eq!(tokenized.content(), line.as_slice());
+    }
+
+    #[test]
+    fn a_line_at_the_limit_is_still_split_into_tokens() {
+        let line = minified_json(TokenizeOptions::DEFAULT_MAX_LINE_LENGTH);
+        let tokenized = ContentTokenizer::tokenize_line(&line, &TokenizeOptions::default());
+
+        assert!(tokenized.token_count() > 1);
+        let rebuilt: Vec<u8> = tokenized
+            .tokens()
+            .iter()
+            .flat_map(|token| token.content().to_vec())
+            .collect();
+        assert_eq!(rebuilt, line);
+    }
+
+    #[test]
+    fn the_line_limit_follows_the_options() {
+        let line = b"let total = price * quantity;";
+        let short_limit = TokenizeOptions::default().with_max_line_length(8);
+
+        let capped = ContentTokenizer::tokenize_line(line, &short_limit);
+        assert_eq!(capped.token_count(), 1);
+        assert_eq!(capped.tokens()[0].content(), line);
+
+        let split = ContentTokenizer::tokenize_line(line, &TokenizeOptions::default());
+        assert!(split.token_count() > 1);
+    }
+
+    #[test]
+    fn only_the_over_long_line_of_a_file_is_kept_whole() {
+        let long = minified_json(TokenizeOptions::DEFAULT_MAX_LINE_LENGTH * 4);
+        let mut content = b"---\nentry_type: attestation\n---\n".to_vec();
+        content.extend_from_slice(&long);
+        content.push(b'\n');
+
+        let lines: Vec<_> = ContentTokenizer::new(&content).lines().collect();
+
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].token_count() > 1, "a short line keeps its tokens");
+        assert_eq!(lines[3].token_count(), 1);
+        assert_eq!(lines[3].tokens()[0].content(), long.as_slice());
+    }
 }

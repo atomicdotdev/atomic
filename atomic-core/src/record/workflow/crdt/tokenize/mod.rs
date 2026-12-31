@@ -163,6 +163,19 @@ impl<'a> ContentTokenizer<'a> {
             return TokenizedLine::empty(line_number);
         }
 
+        // A line this long is generated data (minified JSON, a lockfile
+        // entry), not something read token by token. Every token costs two
+        // rows in the pristine, so a megabyte of it would be a million of
+        // them; it is kept as the single token it is to a reader.
+        if line_content.len() > options.get_max_line_length() {
+            let whole = TokenizedToken::new(
+                TokenKind::Other,
+                line_content.to_vec(),
+                0..line_content.len(),
+            );
+            return TokenizedLine::new(line_number, line_content.to_vec(), vec![whole]);
+        }
+
         let config = options.to_tokenizer_config();
         let tokenizer = Tokenizer::with_config(line_content, config);
 
