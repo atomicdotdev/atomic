@@ -60,6 +60,12 @@
 use super::token::{Token, Tokenizer, TokenizerConfig};
 use std::ops::Range;
 
+/// Largest LCS table the word diff builds, in cells (old tokens × new tokens).
+///
+/// A table is eight bytes a cell, so this is 8 MB. Lines of a few hundred
+/// tokens are far below it; one minified megabyte against another is not.
+const MAX_LCS_CELLS: usize = 1_000_000;
+
 /// A word-level diff operation.
 ///
 /// These operations describe how to transform the old token sequence
@@ -647,6 +653,89 @@ fn compute_word_diff<'a>(
     old_tokens: Vec<Token<'a>>,
     new_tokens: Vec<Token<'a>>,
 ) -> WordDiffResult<'a> {
+    let ops = if fits_lcs_budget(old_tokens.len(), new_tokens.len()) {
+        lcs_ops(&old_tokens, &new_tokens, 0, 0)
+    } else {
+        bounded_ops(&old_tokens, &new_tokens)
+    };
+
+    // Merge adjacent operations of the same type and convert delete+insert pairs to replace
+    let merged_ops = merge_operations(ops);
+
+    WordDiffResult {
+        ops: merged_ops,
+        old_tokens,
+        new_tokens,
+    }
+}
+
+/// Whether an LCS table for `n` old and `m` new tokens is within budget.
+fn fits_lcs_budget(n: usize, m: usize) -> bool {
+    n.checked_mul(m).is_some_and(|cells| cells <= MAX_LCS_CELLS)
+}
+
+/// Diff of two token sequences too long for one LCS table.
+///
+/// The tokens the two share at their start and end are equal as they stand,
+/// so only what lies between them is compared. If that is still over budget
+/// it is reported as replaced whole: the table for one megabyte-long line
+/// against another would need terabytes.
+fn bounded_ops(old_tokens: &[Token<'_>], new_tokens: &[Token<'_>]) -> Vec<WordDiffOp> {
+    let prefix = old_tokens
+        .iter()
+        .zip(new_tokens)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let suffix = old_tokens[prefix..]
+        .iter()
+        .rev()
+        .zip(new_tokens[prefix..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let old_middle = prefix..old_tokens.len() - suffix;
+    let new_middle = prefix..new_tokens.len() - suffix;
+
+    let mut ops = Vec::new();
+    if prefix > 0 {
+        ops.push(WordDiffOp::Equal {
+            old_range: 0..prefix,
+            new_range: 0..prefix,
+        });
+    }
+    if fits_lcs_budget(old_middle.len(), new_middle.len()) {
+        ops.extend(lcs_ops(
+            &old_tokens[old_middle.clone()],
+            &new_tokens[new_middle.clone()],
+            prefix,
+            prefix,
+        ));
+    } else {
+        ops.push(WordDiffOp::Delete {
+            old_range: old_middle.clone(),
+            new_pos: new_middle.start,
+        });
+        ops.push(WordDiffOp::Insert {
+            old_pos: old_middle.end,
+            new_range: new_middle.clone(),
+        });
+    }
+    if suffix > 0 {
+        ops.push(WordDiffOp::Equal {
+            old_range: old_middle.end..old_tokens.len(),
+            new_range: new_middle.end..new_tokens.len(),
+        });
+    }
+    ops
+}
+
+/// Token-by-token LCS diff, in order. `old_base` and `new_base` are where the
+/// two slices start in the sequences the result's positions refer to.
+fn lcs_ops(
+    old_tokens: &[Token<'_>],
+    new_tokens: &[Token<'_>],
+    old_base: usize,
+    new_base: usize,
+) -> Vec<WordDiffOp> {
     let n = old_tokens.len();
     let m = new_tokens.len();
 
@@ -673,38 +762,30 @@ fn compute_word_diff<'a>(
         if i > 0 && j > 0 && old_tokens[i - 1] == new_tokens[j - 1] {
             // Equal
             ops.push(WordDiffOp::Equal {
-                old_range: (i - 1)..i,
-                new_range: (j - 1)..j,
+                old_range: (old_base + i - 1)..(old_base + i),
+                new_range: (new_base + j - 1)..(new_base + j),
             });
             i -= 1;
             j -= 1;
         } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
             // Insert
             ops.push(WordDiffOp::Insert {
-                old_pos: i,
-                new_range: (j - 1)..j,
+                old_pos: old_base + i,
+                new_range: (new_base + j - 1)..(new_base + j),
             });
             j -= 1;
         } else {
             // Delete
             ops.push(WordDiffOp::Delete {
-                old_range: (i - 1)..i,
-                new_pos: j,
+                old_range: (old_base + i - 1)..(old_base + i),
+                new_pos: new_base + j,
             });
             i -= 1;
         }
     }
 
     ops.reverse();
-
-    // Merge adjacent operations of the same type and convert delete+insert pairs to replace
-    let merged_ops = merge_operations(ops);
-
-    WordDiffResult {
-        ops: merged_ops,
-        old_tokens,
-        new_tokens,
-    }
+    ops
 }
 
 /// Merge adjacent operations of the same type and convert delete+insert to replace.
@@ -1272,5 +1353,89 @@ mod tests {
         // A single word change should ideally be a Replace
         // But the exact operation depends on merging
         assert!(result.has_changes());
+    }
+
+    /// `count` words named `stem0`, `stem1`, … on one line.
+    fn numbered_words(stem: &str, count: usize) -> String {
+        (0..count)
+            .map(|index| format!("{stem}{index}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_small_edit_in_a_very_long_line_is_still_found() {
+        let words = 20_000;
+        let old = numbered_words("word", words);
+        let new = old.replacen("word10000 ", "edited ", 1);
+        assert_ne!(old, new);
+
+        let result = word_diff(old.as_bytes(), new.as_bytes());
+
+        let [WordDiffOp::Equal { .. }, WordDiffOp::Replace {
+            old_range,
+            new_range,
+        }, WordDiffOp::Equal { .. }] = result.ops()
+        else {
+            panic!("expected equal, replace, equal; got {:?}", result.ops());
+        };
+        let old_text: Vec<_> = result.old_tokens_in_range(old_range).to_vec();
+        let new_text: Vec<_> = result.new_tokens_in_range(new_range).to_vec();
+        assert_eq!(old_text.len(), 1);
+        assert_eq!(old_text[0].content(), b"word10000");
+        assert_eq!(new_text.len(), 1);
+        assert_eq!(new_text[0].content(), b"edited");
+    }
+
+    #[test]
+    fn a_rewrite_too_long_to_compare_is_one_replace() {
+        // The two middles share every space between their words, so a full
+        // comparison would report each word on its own.
+        let old = format!("keep this {} and this", numbered_words("old", 1_100));
+        let new = format!("keep this {} and this", numbered_words("new", 1_100));
+        let kept_before = Tokenizer::new(b"keep this ").count();
+        let kept_after = Tokenizer::new(b" and this").count();
+
+        let result = word_diff(old.as_bytes(), new.as_bytes());
+
+        let old_len = result.old_tokens().len();
+        let new_len = result.new_tokens().len();
+        assert!(!fits_lcs_budget(
+            old_len - kept_before - kept_after,
+            new_len - kept_before - kept_after
+        ));
+        assert_eq!(
+            result.ops(),
+            &[
+                WordDiffOp::Equal {
+                    old_range: 0..kept_before,
+                    new_range: 0..kept_before,
+                },
+                WordDiffOp::Replace {
+                    old_range: kept_before..old_len - kept_after,
+                    new_range: kept_before..new_len - kept_after,
+                },
+                WordDiffOp::Equal {
+                    old_range: old_len - kept_after..old_len,
+                    new_range: new_len - kept_after..new_len,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_line_against_nothing_in_common_is_one_replace() {
+        let old = numbered_words("old", 1_100);
+        let new = numbered_words("new", 1_100).replace(' ', "\t");
+
+        let result = word_diff(old.as_bytes(), new.as_bytes());
+
+        assert_eq!(
+            result.ops(),
+            &[WordDiffOp::Replace {
+                old_range: 0..result.old_tokens().len(),
+                new_range: 0..result.new_tokens().len(),
+            }]
+        );
     }
 }

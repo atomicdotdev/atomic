@@ -440,21 +440,54 @@ mod tests {
     }
 
     #[test]
-    fn test_token_byte_range() {
+    fn test_token_byte_ranges() {
         let content = b"hello world";
         let tokens: Vec<Token> = Tokenizer::new(content).collect();
 
-        // First token "hello" should be at 0..5
-        let range0 = token_byte_range(&tokens, 0);
-        assert_eq!(range0, 0..5);
+        let ranges = token_byte_ranges(&tokens);
 
-        // Space should be at 5..6
-        let range1 = token_byte_range(&tokens, 1);
-        assert_eq!(range1, 5..6);
+        // "hello", the space, "world"
+        assert_eq!(ranges, vec![0..5, 5..6, 6..11]);
+    }
 
-        // "world" should be at 6..11
-        let range2 = token_byte_range(&tokens, 2);
-        assert_eq!(range2, 6..11);
+    #[test]
+    fn test_token_changes_of_a_very_long_line_keep_their_byte_ranges() {
+        let words = 100_000;
+        let old: String = (0..words).map(|index| format!("word{index} ")).collect();
+        let new = old.replacen("word50000 ", "edited ", 1);
+        let before = SemanticLine::new(old.as_bytes(), 1);
+        let after = SemanticLine::new(new.as_bytes(), 1);
+
+        let changes = compute_token_changes(&before, &after, &WordDiffConfig::default());
+
+        assert_eq!(changes.len(), 2 * words);
+        let replaced: Vec<_> = changes
+            .iter()
+            .filter(|change| !matches!(change, TokenChange::Unchanged { .. }))
+            .collect();
+        let [TokenChange::Replaced {
+            old_token,
+            new_token,
+            old_range,
+            new_range,
+        }] = replaced.as_slice()
+        else {
+            panic!("expected one replaced token, got {replaced:?}");
+        };
+        assert_eq!(old_token.content(), b"word50000");
+        assert_eq!(new_token.content(), b"edited");
+        assert_eq!(&old.as_bytes()[old_range.clone()], b"word50000");
+        assert_eq!(&new.as_bytes()[new_range.clone()], b"edited");
+        let Some(TokenChange::Unchanged {
+            old_range,
+            new_range,
+            ..
+        }) = changes.last()
+        else {
+            panic!("the line ends in an unchanged space");
+        };
+        assert_eq!(old_range.end, old.len());
+        assert_eq!(new_range.end, new.len());
     }
 
     #[test]
